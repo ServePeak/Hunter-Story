@@ -76,6 +76,21 @@ fn main() {
         std::hint::black_box(renderer.render(&sim_menu, &pack, Panel::Menu, 0, &mut fb));
     }, &mut results);
 
+    // cont789 NEW-11a: per-panel scenarios (rich save, same sim).
+    for (pname, panel) in [
+        ("render_shop", Panel::Shop),
+        ("render_skills", Panel::Skills),
+        ("render_options", Panel::Options),
+        ("render_badges", Panel::Badges),
+        ("render_curiosity", Panel::Curiosity),
+        ("render_totalstats", Panel::TotalStats),
+        ("render_intro", Panel::Intro),
+    ] {
+        bench(pname, reps, || {
+            std::hint::black_box(renderer.render(&sim_menu, &pack, panel, 0, &mut fb));
+        }, &mut results);
+    }
+
     // combat scenario: mission 1, 90 ticks to spawn, fire at monsters
     let mut sim = Sim::new(rich);
     sim.start_mission("1");

@@ -18,6 +18,12 @@ use winit::window::{Window, WindowId};
 const STEP: f64 = 1.0 / 30.0;
 
 fn save_path() -> std::path::PathBuf {
+    // cont789 NEW-37a: resolve once (env read at first call - same semantics);
+    // was create_dir_all + 2 exists() stats per edge-triggered save.
+    static CACHED: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::new(resolve_save_path);
+    return CACHED.clone();
+}
+fn resolve_save_path() -> std::path::PathBuf {
     // HS_SAVE_DIR override (tests/automation)
     if let Ok(d) = std::env::var("HS_SAVE_DIR") {
         return std::path::PathBuf::from(d).join("hunterstory_save.json");
@@ -132,6 +138,8 @@ struct App {
     zones: Vec<Zone>,
     mouse: (f64, f64),
     win_size: (f64, f64),
+    // cont789 NEW-30a: cached letterbox (scale, ox, oy) - recomputed on resize only.
+    lb_scale: f64, lb_ox: f64, lb_oy: f64,
     last: Instant,
     acc: f64,
     // cont686 H1: render only when the scene can have changed (tick in an
@@ -156,16 +164,22 @@ struct App {
     active_pointer: Option<u64>, // single-pointer like Flash (cont544); mouse = u64::MAX sentinel
     pending_action: Option<UiAction>,
     cursor_pointer: bool, // hover-cursor latch: only call set_cursor_icon on change (cont641 #9)
+    // cont789 NEW-29a: last hover fingerprint; CursorMoved dirties only on change.
+    hover_fp: Option<UiAction>,
     dirty_save: bool,
 }
 
 impl App {
     fn to_game(&self, px: f64, py: f64) -> (f64, f64) {
-        let (ww, wh) = self.win_size;
+        // cont789 NEW-30a: cached letterbox from resize sites (same f64 ops).
+        ((px - self.lb_ox) / self.lb_scale, (py - self.lb_oy) / self.lb_scale)
+    }
+    fn set_win_size(&mut self, ww: f64, wh: f64) {
+        self.win_size = (ww, wh);
         let scale = (ww / W as f64).min(wh / H as f64).max(0.01);
-        let ox = (ww - W as f64 * scale) / 2.0;
-        let oy = (wh - H as f64 * scale) / 2.0;
-        ((px - ox) / scale, (py - oy) / scale) // unclamped like Flash _xmouse/_ymouse outside stage (cont526)
+        self.lb_scale = scale;
+        self.lb_ox = (ww - W as f64 * scale) / 2.0;
+        self.lb_oy = (wh - H as f64 * scale) / 2.0;
     }
 
     fn apply(&mut self, a: UiAction) {
@@ -284,7 +298,7 @@ impl App {
 
     fn ensure_surface(&mut self, window: Arc<Window>) {
         let size = window.inner_size();
-        self.win_size = (size.width as f64, size.height as f64);
+        self.set_win_size(size.width as f64, size.height as f64);
         let instance = wgpu::Instance::default();
         let surface = match instance.create_surface(window.clone()) {
             Ok(s) => s,
@@ -324,7 +338,7 @@ impl App {
             present_mode: caps.present_modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo),
             alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1, // cont789 NEW-80a: 2->1 A/B on device only (pixels identical)
         };
         surface.configure(&device, &config);
 
@@ -438,9 +452,18 @@ impl App {
                 return;
             }
         };
-        if let Some(buf) = &self.uni_buf {
-            let data: [f32; 8] = [config.width as f32, config.height as f32, W as f32, H as f32, 0.0, 0.0, 0.0, 0.0];
-            queue.write_buffer(buf, 0, bytemuck::cast_slice(&data));
+        // cont789 NEW-47a: uniform values only change on resize; skip the
+        // 32B write_buffer when (width,height) match the last upload.
+        {
+            static LAST_UNI: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
+            let mut last = LAST_UNI.lock().unwrap();
+            if *last != (config.width, config.height) {
+                if let Some(buf) = &self.uni_buf {
+                    let data: [f32; 8] = [config.width as f32, config.height as f32, W as f32, H as f32, 0.0, 0.0, 0.0, 0.0];
+                    queue.write_buffer(buf, 0, bytemuck::cast_slice(&data));
+                }
+                *last = (config.width, config.height);
+            }
         }
         // cont686 H1: upload only the dirty scanline band when possible.
         // Row stride 640*4=2560 is a multiple of the 256B alignment, so the
@@ -525,9 +548,14 @@ impl ApplicationHandler for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() { return; }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("HunterStory")
             .with_inner_size(LogicalSize::new(960.0, 450.0));
+        // cont790: assets/icon.png as window/taskbar icon (embedded bytes;
+        // decoded with the same PNG path as the pack - no new deps).
+        if let Some((px, w, h)) = hs_assets::decode_png(include_bytes!("../../../assets/icon.png")) {
+            if let Ok(icon) = winit::window::Icon::from_rgba(px, w, h) { attrs = attrs.with_window_icon(Some(icon)); }
+        }
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         self.ensure_surface(window);
         if let Some(w) = &self.window { w.request_redraw(); }
@@ -554,7 +582,7 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 self.scene_dirty = true; self.full_upload = true; // cont686: resize repaints (letterbox change)
-                self.win_size = (size.width as f64, size.height as f64);
+                self.set_win_size(size.width as f64, size.height as f64);
                 if let (Some(s), Some(cfg), Some(dev)) = (&self.surface, &mut self.config, &self.device) {
                     cfg.width = size.width.max(1);
                     cfg.height = size.height.max(1);
@@ -566,7 +594,7 @@ impl ApplicationHandler for App {
                 // adopt the window's new physical inner size (re-letterbox mapping).
                 if let Some(w) = &self.window {
                     let sz = w.inner_size();
-                    self.win_size = (sz.width as f64, sz.height as f64);
+                    self.set_win_size(sz.width as f64, sz.height as f64);
                     if let (Some(s), Some(cfg), Some(dev)) = (&self.surface, &mut self.config, &self.device) {
                         cfg.width = sz.width.max(1);
                         cfg.height = sz.height.max(1);
@@ -649,12 +677,26 @@ impl ApplicationHandler for App {
                 self.blur_release();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.scene_dirty = true; // cont686 H1: hover changes pixels
                 let (gx, gy) = self.to_game(position.x, position.y);
                 self.mouse = (gx, gy);
                 self.renderer.mouse = (gx as f32, gy as f32);
                 self.sim.cursor_x = gx;
                 self.sim.cursor_y = gy;
+                // cont789 NEW-29a: hover-gated dirty. Pixels change only when
+                // the hovered zone identity changes (zone-driven panels), so
+                // move floods coalesce. Exempt: Combat (cursor sprite follows
+                // mouse; also animated ticks), Options (curhotkey follow icon
+                // + digit states poll mouse), Curiosity/AscendNag/Alloc
+                // (rect-hover fills + latch polling), dynascoretype hub hover.
+                let exempt = self.sim.phase == Phase::Combat
+                    || matches!(self.panel, Panel::Options | Panel::Curiosity | Panel::AscendNag | Panel::AscendAlloc)
+                    || self.sim.save.dynascoretype;
+                if exempt {
+                    self.scene_dirty = true;
+                } else {
+                    let fp = hit_test(&self.zones, gx as f32, gy as f32);
+                    if fp != self.hover_fp { self.hover_fp = fp; self.scene_dirty = true; }
+                }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 self.scene_dirty = true; // cont686
@@ -732,7 +774,7 @@ fn default_app() -> App {
         page: 0,
         zones: Vec::new(),
         mouse: (320.0, 150.0),
-        win_size: (960.0, 450.0),
+        win_size: (960.0, 450.0), lb_scale: (960.0 / W as f64).min(450.0 / H as f64).max(0.01), lb_ox: 0.0, lb_oy: 0.0,
         last: Instant::now(),
         acc: 0.0,
         scene_dirty: true, // cont686: first frame always renders
@@ -755,7 +797,7 @@ fn default_app() -> App {
         active_pointer: None,
         pending_action: None,
         dirty_save: false,
-        cursor_pointer: false,
+        cursor_pointer: false, hover_fp: None,
     }
 }
 

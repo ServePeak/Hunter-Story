@@ -301,21 +301,41 @@ impl Framebuffer {
         let hw = sw * 0.5;
         let x0 = (x - hw).floor() as i32; let x1 = (x + w + hw).ceil() as i32;
         let y0 = (y - hw).floor() as i32; let y1 = (y + h + hw).ceil() as i32;
-        for py in y0..y1 { for px in x0..x1 {
-            let a_out = cov(px, py, x - hw, y - hw, w + sw, h + sw);
-            if a_out <= 0.003 { continue; }
-            let a_in = cov(px, py, x + hw, y + hw, w - sw, h - sw);
-            let a_path = cov(px, py, x, y, w, h);
-            let i = match self.idx(px, py) { Some(i) => i, None => continue };
-            let band = a_out - a_in;
-            let mut v = [self.pixels[i] as f32, self.pixels[i + 1] as f32, self.pixels[i + 2] as f32];
-            for c in 0..3 { v[c] = fill[c] as f32 * a_path + v[c] * (1.0 - a_path); } // fill path first
-            for c in 0..3 { v[c] = stroke[c] as f32 * band + v[c] * (1.0 - band); } // stroke band over
-            self.pixels[i] = v[0].round() as u8;
-            self.pixels[i + 1] = v[1].round() as u8;
-            self.pixels[i + 2] = v[2].round() as u8;
-            self.pixels[i + 3] = 255;
-        }}
+        for py in y0..y1 {
+            let mut px = x0;
+            while px < x1 {
+                let a_out = cov(px, py, x - hw, y - hw, w + sw, h + sw);
+                if a_out <= 0.003 { px += 1; continue; }
+                let a_in = cov(px, py, x + hw, y + hw, w - sw, h - sw);
+                let a_path = cov(px, py, x, y, w, h);
+                // cont789 #2: deep interior (full path coverage, zero band)
+                // -> solid fill copy. Extend the run while the same holds.
+                if a_path == 1.0 && a_out - a_in == 0.0 && fill[3] == 255 {
+                    let mut xend = px + 1;
+                    while xend < x1 {
+                        let ao2 = cov(xend, py, x - hw, y - hw, w + sw, h + sw);
+                        if ao2 <= 0.003 { break; }
+                        let ai2 = cov(xend, py, x + hw, y + hw, w - sw, h - sw);
+                        let ap2 = cov(xend, py, x, y, w, h);
+                        if !(ap2 == 1.0 && ao2 - ai2 == 0.0) { break; }
+                        xend += 1;
+                    }
+                    self.fill_rect(px, py, xend - px, 1, fill);
+                    px = xend;
+                    continue;
+                }
+                let i = match self.idx(px, py) { Some(i) => i, None => { px += 1; continue; } };
+                let band = a_out - a_in;
+                let mut v = [self.pixels[i] as f32, self.pixels[i + 1] as f32, self.pixels[i + 2] as f32];
+                for c in 0..3 { v[c] = fill[c] as f32 * a_path + v[c] * (1.0 - a_path); } // fill path first
+                for c in 0..3 { v[c] = stroke[c] as f32 * band + v[c] * (1.0 - band); } // stroke band over
+                self.pixels[i] = v[0].round() as u8;
+                self.pixels[i + 1] = v[1].round() as u8;
+                self.pixels[i + 2] = v[2].round() as u8;
+                self.pixels[i + 3] = 255;
+                px += 1;
+            }
+        }
     }
     /// Solid rect fill with exact per-pixel area coverage (no stroke) -
     /// for SWF shape fills at fractional origins (cont685; hard fill_rect
@@ -323,18 +343,36 @@ impl Framebuffer {
     pub fn fill_rect_cov(&mut self, x: f32, y: f32, w: f32, h: f32, c: [u8; 4]) {
         let x0 = x.floor() as i32; let x1 = (x + w).ceil() as i32;
         let y0 = y.floor() as i32; let y1 = (y + h).ceil() as i32;
-        for py in y0..y1 { for px in x0..x1 {
-            let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
+        // cont789 #2: interior pixels have ox==1 && oy==1 exactly -> a==1.0
+        // when c[3]==255, so the blend degenerates to a solid copy. Consume
+        // maximal interior runs with one fill_rect row call (exact same bytes).
+        let opaque = c[3] == 255;
+        let af = c[3] as f32 / 255.0;
+        for py in y0..y1 {
             let oy = ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).max(0.0);
-            let a = ox * oy * (c[3] as f32 / 255.0);
-            if a <= 0.003 { continue; }
-            let i = match self.idx(px, py) { Some(i) => i, None => continue };
-            let inv = 1.0 - a;
-            self.pixels[i] = (c[0] as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
-            self.pixels[i + 1] = (c[1] as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
-            self.pixels[i + 2] = (c[2] as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
-            self.pixels[i + 3] = 255;
-        }}
+            let mut px = x0;
+            while px < x1 {
+                let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
+                if opaque && ox == 1.0 && oy == 1.0 {
+                    let mut xend = px + 1;
+                    while xend < x1 && (((xend as f32 + 1.0).min(x + w) - (xend as f32).max(x)).max(0.0)) == 1.0 { xend += 1; }
+                    self.fill_rect(px, py, xend - px, 1, c);
+                    px = xend;
+                    continue;
+                }
+                let a = ox * oy * af;
+                if a > 0.003 {
+                    if let Some(i) = self.idx(px, py) {
+                        let inv = 1.0 - a;
+                        self.pixels[i] = (c[0] as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
+                        self.pixels[i + 1] = (c[1] as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
+                        self.pixels[i + 2] = (c[2] as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
+                        self.pixels[i + 3] = 255;
+                    }
+                }
+                px += 1;
+            }
+        }
     }
     /// Stroke band only (path rect, width sw) with exact area coverage -
     /// for border shapes painted over fills (combat bars, cont685).
@@ -347,17 +385,31 @@ impl Framebuffer {
         let hw = sw * 0.5;
         let x0 = (x - hw).floor() as i32; let x1 = (x + w + hw).ceil() as i32;
         let y0 = (y - hw).floor() as i32; let y1 = (y + h + hw).ceil() as i32;
-        for py in y0..y1 { for px in x0..x1 {
-            let band = cov(px, py, x - hw, y - hw, w + sw, h + sw) - cov(px, py, x + hw, y + hw, w - sw, h - sw);
-            let a = band * (c[3] as f32 / 255.0);
-            if a <= 0.003 { continue; }
-            let i = match self.idx(px, py) { Some(i) => i, None => continue };
-            let inv = 1.0 - a;
-            self.pixels[i] = (c[0] as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
-            self.pixels[i + 1] = (c[1] as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
-            self.pixels[i + 2] = (c[2] as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
-            self.pixels[i + 3] = 255;
-        }}
+        for py in y0..y1 {
+            let mut px = x0;
+            while px < x1 {
+                let band = cov(px, py, x - hw, y - hw, w + sw, h + sw) - cov(px, py, x + hw, y + hw, w - sw, h - sw);
+                // cont789 #2: full-band interior with opaque color -> solid copy run.
+                if band == 1.0 && c[3] == 255 {
+                    let mut xend = px + 1;
+                    while xend < x1 && (cov(xend, py, x - hw, y - hw, w + sw, h + sw) - cov(xend, py, x + hw, y + hw, w - sw, h - sw)) == 1.0 { xend += 1; }
+                    self.fill_rect(px, py, xend - px, 1, c);
+                    px = xend;
+                    continue;
+                }
+                let a = band * (c[3] as f32 / 255.0);
+                if a > 0.003 {
+                    if let Some(i) = self.idx(px, py) {
+                        let inv = 1.0 - a;
+                        self.pixels[i] = (c[0] as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
+                        self.pixels[i + 1] = (c[1] as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
+                        self.pixels[i + 2] = (c[2] as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
+                        self.pixels[i + 3] = 255;
+                    }
+                }
+                px += 1;
+            }
+        }
     }
     /// Rounded-rect pill: 1px black stroke (SWF LINESTYLE width=1px centered on
     /// the path edge) + fill inset by the stroke's inner half. Path rect (x,y,w,h).
@@ -464,15 +516,57 @@ impl Framebuffer {
         let dy1 = oy + (r.h as f32 - r.oy) * sy;
         let exact11 = (sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6 && !flip
             && (dx0 - dx0.round()).abs() < 1e-6 && (dy0 - dy0.round()).abs() < 1e-6;
+        // cont789 LOOP3b: exact11 + alpha==1.0 -> consecutive texel-alpha==255
+        // pixels dest-copy the atlas row run verbatim (blend_u8 opaque path is
+        // already a direct copy; hoisting to row slices removes per-pixel
+        // idx()/dirty churn). Same bytes, exact.
+        if exact11 && alpha == 1.0 {
+            for py in dy0.floor() as i32..dy1.ceil() as i32 {
+                if py < 0 || py >= self.h as i32 { continue; }
+                let gy = r.y + (py as f32 - dy0) as u32;
+                if gy >= pack.atlas_h { continue; }
+                let row_start = (gy as usize) * (pack.atlas_w as usize) * 4;
+                let mut px = dx0.floor() as i32;
+                let px_end = dx1.ceil() as i32;
+                while px < px_end {
+                    let gx = r.x + (px as f32 - dx0) as u32;
+                    if gx >= pack.atlas_w { break; }
+                    let si = row_start + (gx as usize) * 4;
+                    if si + 3 >= pack.atlas.len() { break; }
+                    if pack.atlas[si + 3] != 255 {
+                        if pack.atlas[si + 3] > 0 { self.blend_u8(px, py, pack.atlas[si], pack.atlas[si + 1], pack.atlas[si + 2], pack.atlas[si + 3]); }
+                        px += 1; continue;
+                    }
+                    // extend opaque run
+                    let mut xend = px + 1;
+                    while xend < px_end {
+                        let gx2 = r.x + (xend as f32 - dx0) as u32;
+                        if gx2 >= pack.atlas_w { break; }
+                        let si2 = row_start + (gx2 as usize) * 4;
+                        if si2 + 3 >= pack.atlas.len() || pack.atlas[si2 + 3] != 255 { break; }
+                        xend += 1;
+                    }
+                    // clip run to framebuffer horizontally
+                    let cx0 = px.max(0); let cx1 = xend.min(self.w as i32);
+                    if cx1 > cx0 {
+                        let s0 = row_start + ((r.x + (cx0 as f32 - dx0) as u32) as usize) * 4;
+                        let d0 = ((py as u32 * self.w + cx0 as u32) * 4) as usize;
+                        let len = ((cx1 - cx0) as usize) * 4;
+                        self.mark_dirty(py, py + 1);
+                        self.pixels[d0..d0 + len].copy_from_slice(&pack.atlas[s0..s0 + len]);
+                    }
+                    px = xend;
+                }
+            }
+            return;
+        }
         for py in dy0.floor() as i32..dy1.ceil() as i32 {
             for px in dx0.floor() as i32..dx1.ceil() as i32 {
                 if exact11 {
-                    // exact 1:1 fast path (most sprites): dest pixel maps 1:1
                     let gx = r.x + (px as f32 - dx0) as u32; let gy = r.y + (py as f32 - dy0) as u32;
                     if gx >= pack.atlas_w || gy >= pack.atlas_h { continue; }
                     let si = ((gy * pack.atlas_w + gx) * 4) as usize;
                     if si + 3 >= pack.atlas.len() { continue; }
-                    // cont686 H9: alpha==1.0 -> a is exactly texel/255, integer path is bit-exact
                     if alpha == 1.0 {
                         if pack.atlas[si + 3] > 0 { self.blend_u8(px, py, pack.atlas[si], pack.atlas[si + 1], pack.atlas[si + 2], pack.atlas[si + 3]); }
                     } else {
@@ -481,7 +575,6 @@ impl Framebuffer {
                     }
                     continue;
                 }
-                // Source-space footprint: dest pixel ∩ dest rect, mapped back.
                 let ix0 = (px as f32).max(dx0); let ix1 = (px as f32 + 1.0).min(dx1);
                 let iy0 = (py as f32).max(dy0); let iy1 = (py as f32 + 1.0).min(dy1);
                 if ix1 <= ix0 || iy1 <= iy0 { continue; }
@@ -491,8 +584,6 @@ impl Framebuffer {
                     ((ix0 - dx0) / sx, (ix1 - dx0) / sx)
                 };
                 let sy0 = (iy0 - dy0) / sy; let sy1 = (iy1 - dy0) / sy;
-                // sample_poly normalizes by footprint area; scale alpha by the
-                // covered fraction of the full dest pixel so edge AA matches.
                 let corners = [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)];
                 let (sr, sg, sb, sa) = self.sample_poly(pack, &r, corners);
                 let cov = (ix1 - ix0) * (iy1 - iy0);
@@ -571,16 +662,26 @@ impl Framebuffer {
         let (sin, cos) = rad.sin_cos();
         // rotation is about the registration point (ox,oy): box must cover the farthest
         // slack-expanded corner from registration, not the bitmap-center radius (arrows:
-        // corner radius 19.3+slack vs center radius 17 - old box clipped diagonal extremes)
-        let rad_box = [(-1.0f32, -1.0f32), (r.w as f32 + 1.0, -1.0), (-1.0, r.h as f32 + 1.0), (r.w as f32 + 1.0, r.h as f32 + 1.0)]
-            .iter().map(|&(cx, cy)| (cx - r.ox).hypot(cy - r.oy)).fold(0.0f32, f32::max).ceil() as i32;
-        // Dest pixel centers are at integer+0.5 in screen space; the registration point
-        // (cx, cy) is fractional in SWF. Sample dest centers relative to (cx, cy) so
-        // subpixel placement is honored instead of truncating the center to i32.
-        let x0 = (cx - rad_box as f32).floor() as i32;
-        let y0 = (cy - rad_box as f32).floor() as i32;
-        for py in y0..=(cy + rad_box as f32).floor() as i32 {
-            for px in x0..=(cx + rad_box as f32).floor() as i32 {
+        // cont789 #3: oriented bbox - rotate the 4 slack corners (reg-relative)
+        // with the same forward rotation the pixel loop inverts; the dest box
+        // is their AABB (always within the old hypot radius box, never smaller
+        // than any pixel the old loop could paint: painted pixels need a
+        // source point in [-1,w+1]x[-1,h+1], whose dest image is inside this box).
+        let (mut mnx, mut mny, mut mxx, mxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut mxy2 = f32::MIN;
+        for &(lx, ly) in &[(-1.0f32, -1.0f32), (r.w as f32 + 1.0, -1.0), (-1.0, r.h as f32 + 1.0), (r.w as f32 + 1.0, r.h as f32 + 1.0)] {
+            let ex = lx - r.ox; let ey = ly - r.oy;
+            // forward (dest) rotation: inverse of the loop's inverse-rotate
+            let dx = ex * cos - ey * sin + cx; let dy = ex * sin + ey * cos + cy;
+            mnx = mnx.min(dx); mxx = mxx.max(dx); mny = mny.min(dy); mxy2 = mxy2.max(dy);
+        }
+        let _ = mxy;
+        let x0 = mnx.floor() as i32;
+        let y0 = mny.floor() as i32;
+        let x1 = mxx.floor() as i32;
+        let y1 = mxy2.floor() as i32;
+        for py in y0..=y1 {
+            for px in x0..=x1 {
                 let dx = px as f32 + 0.5 - cx;
                 let dy = py as f32 + 0.5 - cy;
                 // inverse rotate dest offset -> source offset
@@ -637,13 +738,22 @@ impl Framebuffer {
         }
     }
     pub fn blit_frame_bg(&mut self, pack: &AssetPack, frame_no: usize) {
-        if let Some(f) = pack.frame(frame_no) {
-            let n = (W * H * 4) as usize;
-            if f.len() >= n {
-                self.pixels[..n].copy_from_slice(&f[..n]); // alpha pre-forced at pack load (cont686 H10)
-                self.mark_dirty(0, self.h as i32);
+        // cont789 #7: decode into a thread-local scratch instead of cloning
+        // 768KB per panel paint via frame(). Same bytes (frame_into parity).
+        thread_local! { static BG_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
+        let ok = BG_SCRATCH.with(|s| {
+            let mut buf = s.borrow_mut();
+            if pack.frame_into(frame_no, &mut buf) {
+                let n = (W * H * 4) as usize;
+                if buf.len() >= n {
+                    self.pixels[..n].copy_from_slice(&buf[..n]);
+                    self.mark_dirty(0, self.h as i32);
+                    return true;
+                }
             }
-        } else {
+            false
+        });
+        if !ok {
             self.fill_rect(0, 0, W as i32, H as i32, [32, 32, 40, 255]);
         }
     }
@@ -683,6 +793,9 @@ pub struct Renderer {
     // detached before drawing so this borrow never overlaps framebuffer writes
     // or glyph-cache borrows.
     layout_scratch: std::cell::RefCell<Vec<PlacedGlyph>>,
+    // cont789 LOOP2b: per-font [u16;128] ASCII GlyphId tables built once in
+    // new(); same gid values as cmap lookups (pure function of font).
+    ascii_gid: [[u16; 128]; 4],
 }
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -743,7 +856,15 @@ impl Renderer {
             match f.units_per_em() { Some(u) if u > 0.0 => f.height_unscaled() / u, _ => 1.0 }
         }
         let (fscale, fscale_bold, fscale_bold_sub, fscale_full) = (scale_of(&font), scale_of(&font_bold), scale_of(&font_bold_sub), scale_of(&font_full));
-        Self { font, font_bold, font_bold_sub, font_full, fscale, fscale_bold, fscale_bold_sub, fscale_full, mouse: (-100.0, -100.0), mouse_down: false, digit_dy: [const { std::cell::Cell::new(0) }; 6], digit_press: std::cell::Cell::new(0), digit_prev_down: std::cell::Cell::new(false), digit_prev_hover: std::cell::Cell::new(0), asc_cost_one: std::cell::Cell::new(false), asc_prev_down: std::cell::Cell::new(false), asc_prev_hover: std::cell::Cell::new(false), last_panel: std::cell::Cell::new(Panel::Intro), glyph_cache: std::cell::RefCell::new(std::collections::HashMap::new()), layout_scratch: std::cell::RefCell::new(Vec::new()) }
+        // cont789 LOOP2b: ASCII gid tables per slot font (cmap once at boot).
+        let ascii_gid: [[u16; 128]; 4] = {
+            let mut t = [[0u16; 128]; 4];
+            for (i, f) in [&font, &font_bold, &font_bold_sub, &font_full].iter().enumerate() {
+                for c in 0..128u8 { t[i][c as usize] = f.glyph_id(c as char).0; }
+            }
+            t
+        };
+        Self { font, font_bold, font_bold_sub, font_full, fscale, fscale_bold, fscale_bold_sub, fscale_full, mouse: (-100.0, -100.0), mouse_down: false, digit_dy: [const { std::cell::Cell::new(0) }; 6], digit_press: std::cell::Cell::new(0), digit_prev_down: std::cell::Cell::new(false), digit_prev_hover: std::cell::Cell::new(0), asc_cost_one: std::cell::Cell::new(false), asc_prev_down: std::cell::Cell::new(false), asc_prev_hover: std::cell::Cell::new(false), last_panel: std::cell::Cell::new(Panel::Intro), glyph_cache: std::cell::RefCell::new(std::collections::HashMap::new()), layout_scratch: std::cell::RefCell::new(Vec::new()), ascii_gid }
     }
 
     fn font_for_slot(&self, slot: FontSlot) -> &FontArc {
@@ -753,6 +874,11 @@ impl Renderer {
             FontSlot::BoldSub => &self.font_bold_sub,
             FontSlot::Full => &self.font_full,
         }
+    }
+
+    /// cont789 LOOP2b: ASCII chars hit the prebuilt table; others cmap.
+    fn gid_of(&self, slot: FontSlot, ch: char) -> ab_glyph::GlyphId {
+        if (ch as u32) < 128 { ab_glyph::GlyphId(self.ascii_gid[slot.index()][ch as usize]) } else { self.font_for_slot(slot).glyph_id(ch) }
     }
 
     fn slot_for_font(&self, font: &FontArc) -> FontSlot {
@@ -830,9 +956,9 @@ impl Renderer {
         for ch in s.chars() {
             if ch == '\n' { prev = None; width = 0.0; continue; }
             let mut active_slot = slot;
-            let mut gid = self.font_for_slot(slot).glyph_id(ch);
+            let mut gid = self.gid_of(slot, ch);
             if slot == FontSlot::Regular && gid.0 == 0 && ch != ' ' {
-                let fgid = self.font_full.glyph_id(ch);
+                let fgid = self.gid_of(FontSlot::Full, ch);
                 if fgid.0 != 0 { active_slot = FontSlot::Full; gid = fgid; }
             }
             let active_scaled = self.scaled_for(&mut fonts, active_slot, size);
@@ -870,19 +996,19 @@ impl Renderer {
             }
 
             let mut active_slot = slot;
-            let mut gid = self.font_for_slot(slot).glyph_id(ch);
+            let mut gid = self.gid_of(slot, ch);
             let mut outline_slot = slot;
             let mut outline_gid = gid;
 
             if slot == FontSlot::Bold && ch != ' ' {
-                let sgid = self.font_bold_sub.glyph_id(ch);
+                let sgid = self.gid_of(FontSlot::BoldSub, ch);
                 if sgid.0 != 0 {
                     outline_slot = FontSlot::BoldSub;
                     outline_gid = sgid;
                 }
             }
             if slot == FontSlot::Regular && gid.0 == 0 && ch != ' ' {
-                let fgid = self.font_full.glyph_id(ch);
+                let fgid = self.gid_of(FontSlot::Full, ch);
                 if fgid.0 != 0 {
                     active_slot = FontSlot::Full;
                     gid = fgid;
@@ -906,11 +1032,9 @@ impl Renderer {
 
             // BoldSub is outline-only; all advances remain with Bold. Regular
             // fallback advances and outlines both use Full.
-            let advance_gid = if slot == FontSlot::Bold {
-                self.font_for_slot(FontSlot::Bold).glyph_id(ch)
-            } else {
-                gid
-            };
+            // cont789 LOOP2b: gid IS the Bold device gid on the Bold path
+            // (only outline_gid diverges to BoldSub) - reuse, skip 2nd cmap.
+            let advance_gid = gid;
             let advance = active_scaled.h_advance(advance_gid);
             glyphs.push(PlacedGlyph {
                 slot: outline_slot,
@@ -986,11 +1110,11 @@ impl Renderer {
         let mut prev: Option<(ab_glyph::GlyphId, bool)> = None;
         for c in s.chars() {
             if c == '\n' { prev = None; continue; }
-            let gid = self.font.glyph_id(c);
+            let gid = self.gid_of(FontSlot::Regular, c);
             let mut use_full = false;
             let mut eff_gid = gid;
             if gid.0 == 0 && c != ' ' {
-                let fgid = self.font_full.glyph_id(c);
+                let fgid = self.gid_of(FontSlot::Full, c);
                 if fgid.0 != 0 { use_full = true; eff_gid = fgid; }
             }
             if let Some((pgid, pfull)) = prev {
@@ -1028,7 +1152,7 @@ impl Renderer {
         let mut prev: Option<ab_glyph::GlyphId> = None;
         for c in s.chars() {
             if c == '\n' { prev = None; continue; }
-            let gid = self.font_bold.glyph_id(c);
+            let gid = self.gid_of(FontSlot::Bold, c);
             if let Some(pgid) = prev { total += scaled.kern(pgid, gid); }
             total += scaled.h_advance(gid);
             prev = Some(gid);
@@ -1053,11 +1177,12 @@ impl Renderer {
         let dy = size - self.font_for_slot(slot).as_scaled(self.px_for_slot(slot, size)).ascent();
         let mut cy = y + dy;
         for line in s.split('\n') {
-            let w = self.layout_width_only(slot, size, line);
-            let sx = match align {
-                1 => x + (boxw as f32 - w) / 2.0,
-                2 => x + boxw as f32 - w,
-                _ => x,
+            // cont789 LOOP2a-lite: left-aligned fields never use the measured
+            // width (sx == x) - skip the whole second pass there. Center/right
+            // keep the device-gid width pass (dual accumulators differ, cont686).
+            let sx = if align == 0 { x } else {
+                let w = self.layout_width_only(slot, size, line);
+                if align == 1 { x + (boxw as f32 - w) / 2.0 } else { x + boxw as f32 - w }
             };
             let baseline_y = cy + self.font_for_slot(slot).as_scaled(self.px_for_slot(slot, size)).ascent();
             let (mut glyphs, _w2) = self.layout_line(slot, size, sx, baseline_y, line);
@@ -1267,26 +1392,40 @@ impl Renderer {
         let exppct = if s.exptnl > 0.0 { (100.0 * s.exptotal / s.exptnl).round() as i64 } else { 0 };
         let mpr = (s.mprecov * 300.0).round() / 10.0;
         let spd = if s.bowwindup > 0.0 { (100.0 * s.bowwindmax / (30.0 * s.bowwindup)).round() / 100.0 } else { 0.0 };
-        let dex_txt = if s.dexbonus > 0.0 { format!("{} ({}+{})", as_i(s.dex), as_i(s.level * 5.0), as_i(s.dexbonus * 5.0)) } else { format!("{}", as_i(s.dex)) };
+        // (dex_txt formatted into the row scratch below; placeholder freed after)
+        let dex_txt_owned: String = {
+            let mut t = String::with_capacity(32);
+            if s.dexbonus > 0.0 { use std::fmt::Write as _; let _ = write!(t, "{} ({}+{})", as_i(s.dex), as_i(s.level * 5.0), as_i(s.dexbonus * 5.0)); }
+            else { use std::fmt::Write as _; let _ = write!(t, "{}", as_i(s.dex)); }
+            t
+        };
+        let dex_txt: &str = &dex_txt_owned;
         // abs y = 13 + relY: lvl 8, exp 29, atk 50, mp 70, mpr 89.7, spd 110.2, dex 130.2, fam 150.2; asc: xpb 188.2 meb 207.7 skb 227 spb 248.2
         // widths = SWF textw (bounds-4): 1344:107 1345:123(exp) 1346-1351:107 1359-1362:107 (cont367)
-        let rows: [(&str, i32, i32, u8, i32); 12] = [
-            (&format!("{}", as_i(s.level)), 96, 21, 1, 107),
-            (&format!("{} ({}%)", as_i(s.exptotal), exppct), 80, 42, 1, 123), // 1345 place x80 (cont641)
-            (&format!("{} ~ {}", as_i(sim.min_damage()), as_i(sim.max_damage())), 96, 63, 1, 107),
-            (&format!("{}", s.mp.round() as i64), 96, 83, 1, 107),
-            (&format!("{} MP/s", fmt_num(mpr)), 96, 103, 1, 107),
-            (&format!("{}s to 100% pow", fmt_num(spd)), 96, 123, 1, 107),
-            (&dex_txt, 96, 143, 1, 107),
-            (&format!("{}", as_i(s.ascents)), 96, 163, 1, 107),
-            (&format!("{}%", as_i(100.0 + s.expbonus * 7.0)), 96, 201, 2, 107),
-            (&format!("{}%", as_i(100.0 + s.mesobonus * 15.0)), 96, 221, 2, 107),
-            (&format!("+{} max sk. lvl.", as_i(s.skillmax)), 96, 240, 2, 107),
-            (&format!("+{} SP", as_i(s.spbonus * 3.0)), 96, 261, 2, 107),
-        ];
-        for (v, x, y, sec, bw) in rows.iter() {
-            if *sec == 2 && !asc { continue; }
-            self.draw_field_b(fb, *x as f32, *y as f32, 11.0, BLACK, v, 2, *bw, None); // 1344-1362 font1205 bold
+        // cont789 #4: rows formatted into one reused scratch (fmt::Write) -
+        // same bytes as the 12 format!()s, one allocation per stats render.
+        use std::fmt::Write as _;
+        let mut scratch = String::with_capacity(64);
+        let mut rows: [(&str, i32, i32, u8, i32); 12] = Default::default();
+        // (built below via closure writes into scratch; rows borrow it only
+        // transiently per draw - draw immediately per row instead)
+        let _ = &mut rows;
+        let mut draw_row = |txt: &str, x: i32, y: i32, bw: i32| {
+            self.draw_field_b(fb, x as f32, y as f32, 11.0, BLACK, txt, 2, bw, None); // 1344-1362 font1205 bold
+        };
+        scratch.clear(); write!(scratch, "{}", as_i(s.level)).unwrap(); draw_row(&scratch, 96, 21, 107);
+        scratch.clear(); write!(scratch, "{} ({}%)", as_i(s.exptotal), exppct).unwrap(); draw_row(&scratch, 80, 42, 123);
+        scratch.clear(); write!(scratch, "{} ~ {}", as_i(sim.min_damage()), as_i(sim.max_damage())).unwrap(); draw_row(&scratch, 96, 63, 107);
+        scratch.clear(); write!(scratch, "{}", s.mp.round() as i64).unwrap(); draw_row(&scratch, 96, 83, 107);
+        scratch.clear(); write!(scratch, "{} MP/s", fmt_num(mpr)).unwrap(); draw_row(&scratch, 96, 103, 107);
+        scratch.clear(); write!(scratch, "{}s to 100% pow", fmt_num(spd)).unwrap(); draw_row(&scratch, 96, 123, 107);
+        draw_row(dex_txt, 96, 143, 107);
+        scratch.clear(); write!(scratch, "{}", as_i(s.ascents)).unwrap(); draw_row(&scratch, 96, 163, 107);
+        if asc {
+            scratch.clear(); write!(scratch, "{}%", as_i(100.0 + s.expbonus * 7.0)).unwrap(); draw_row(&scratch, 96, 201, 107);
+            scratch.clear(); write!(scratch, "{}%", as_i(100.0 + s.mesobonus * 15.0)).unwrap(); draw_row(&scratch, 96, 221, 107);
+            scratch.clear(); write!(scratch, "+{} max sk. lvl.", as_i(s.skillmax)).unwrap(); draw_row(&scratch, 96, 240, 107);
+            scratch.clear(); write!(scratch, "+{} SP", as_i(s.spbonus * 3.0)).unwrap(); draw_row(&scratch, 96, 261, 107);
         }
         // label texts (static DefineText, white on maroon/blue): lvl/exp/atk/mp/mpr/spd/dex/fam at rel x~10
         // labels on maroon col (rel1363 x~10 => abs x36): rows at relY 10.1/30/50/70/90/110/130/150
@@ -1318,13 +1457,21 @@ impl Renderer {
         // (ground truth) over the sprite's frame columns/rows.
         if let Some(bg) = pack.frame(2) {
             let bw = W as usize;
-            let copy_px = |fb: &mut Framebuffer, x: u32, y: u32| {
-                let s = (y as usize * bw + x as usize) * 4;
-                if s + 4 <= bg.len() && s + 4 <= fb.pixels.len() { fb.pixels[s..s + 4].copy_from_slice(&bg[s..s + 4]); }
-            };
             fb.mark_dirty(39, 271); // cont686: direct writes bypass idx()
-            for y in 39..271u32 { copy_px(fb, 25, y); copy_px(fb, 26, y); copy_px(fb, 212, y); copy_px(fb, 213, y); }
-            for x in 25..214u32 { copy_px(fb, x, 39); copy_px(fb, x, 40); copy_px(fb, x, 269); copy_px(fb, x, 270); }
+            // cont789 NEW-58a: row-slice ring copies (vertical 2px columns are
+            // contiguous per-row 2px runs; horizontal rows are full runs).
+            // Bounds guards preserved per run (same copy set as copy_px).
+            let spans: [(u32, u32, u32, u32); 4] = [
+                (25, 39, 2, 232), (212, 39, 2, 232),           // left/right cols (x, y, w, h)
+                (25, 39, 189, 2), (25, 269, 189, 2),           // top/bottom rows
+            ];
+            for &(x0, y0, w, h) in spans.iter() {
+                for yy in y0..y0 + h {
+                    let s = (yy as usize * bw + x0 as usize) * 4;
+                    let e = s + (w as usize) * 4;
+                    if e <= bg.len() && e <= fb.pixels.len() { fb.pixels[s..e].copy_from_slice(&bg[s..e]); }
+                }
+            }
         }
         // spleft 1240 rel1331 (34,185) => abs (66,237)
         self.draw_field(fb, 66.0, 237.0, 14.0, BLACK, &format!("Skill points: {}", as_i(sim.save.skillpoints)), 0, 97, Some([153, 153, 153, 255])); // textw97 (cont641) // erase baked initialText "Skill Points: 90" in skillgrid export (cont480)
@@ -1375,7 +1522,7 @@ impl Renderer {
     fn render_skill_popup(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer, n: usize, mx: f32, my: f32) {
         // 1304 frame2: bg 1256 navy (0,0,102) 182x120 at (-4.3,-4.3) scale(1,1.304); fields rel below.
         let mut info = sim.save.skill_info(n);
-        if n == 24 && sim.popup_allows { info.info_a = "Allows you to take the ascendance".to_string(); } // btn1330 release rewrote skinfo (cont472)
+        if n == 24 && sim.popup_allows { info.info_a = "Allows you to take the ascendance".into(); } // btn1330 release rewrote skinfo (cont472)
         let pw = 182i32; let ph = 120i32;
         let ox = mx as i32; // SWF skillinfo_mc follows mouse unclamped (may draw offscreen; fb clips)
         let oy = my as i32;
@@ -1387,9 +1534,13 @@ impl Renderer {
             for yy in y0..y1 {
                 for xx in x0..x1 {
                     let i = (((yy as u32) * fb.w + xx as u32) * 4) as usize;
-                    fb.pixels[i] = (0.0f32 * 0.75 + fb.pixels[i] as f32 * 0.25).round() as u8;
-                    fb.pixels[i + 1] = (0.0f32 * 0.75 + fb.pixels[i + 1] as f32 * 0.25).round() as u8;
-                    fb.pixels[i + 2] = (102.0f32 * 0.75 + fb.pixels[i + 2] as f32 * 0.25).round() as u8;
+                    // cont789 NEW-72a: integer forms, exhaustive-verified vs the
+                    // f32 originals for all 256 inputs (test popup_blend_integer_exact):
+                    // round(v*0.25) == (v+2)>>2; round(76.5 + v*0.25) == 77 + (v>>2).
+                    let r = fb.pixels[i]; let g = fb.pixels[i + 1]; let b = fb.pixels[i + 2];
+                    fb.pixels[i] = ((r as u16 + 2) >> 2) as u8;
+                    fb.pixels[i + 1] = ((g as u16 + 2) >> 2) as u8;
+                    fb.pixels[i + 2] = 77 + (b >> 2);
                 }
             }
         }
@@ -1686,7 +1837,7 @@ impl Renderer {
         const P3: &str = "So, those are your options. Either voluntarily reset your file to 200BP and make the game fun again, or don't and be invincible and bored. If you love HunterStory, you'll click the green button.";
         if sim.nag_page == 4 {
             fb.fill_rect(0, 16, 640, 284, WHITE);
-            self.draw_field(fb, 18.0, 31.0, 13.0, BLACK, &sim.nag_text(), 1, 604, Some(WHITE)); // 1620 align2 textw603.95 (was align1!)
+            self.draw_field(fb, 18.0, 31.0, 13.0, BLACK, sim.nag_text(), 1, 604, Some(WHITE)); // 1620 align2 textw603.95 (was align1!)
             // Buttons 1626/1631 not baked in pack bg: shapes 1621 red / 1627 green, 307x40, black outline 4px(?) (width80 tw=4)
             let (nc, yc) = {
                 let hov = |x0: f32, y0: f32| self.mouse.0 >= x0 && self.mouse.0 < x0 + 309.0 && self.mouse.1 >= y0 && self.mouse.1 < y0 + 42.0;
@@ -1791,7 +1942,7 @@ impl Renderer {
             if (idx + 1) as i32 > highx { continue; } // 1600 load (frame11): bid>highbadge -> frame4 blank
             if s.badgx[idx] {
                 if let Some(b) = b {
-                    let seen = sim.badge_seen_snap.get(["x1", "x2", "x3", "x4"][idx]).copied().unwrap_or(false);
+                    let seen = sim.badge_seen_snap.get(idx).copied().unwrap_or(false);
                     // 1600 f2/f3: full-card bg shape 1593 navy(0,0,101)/red(204,0,20) at alpha192 over white; no black field rects
                     let bgc = if seen { [64, 64, 140, 255] } else { [217, 64, 79, 255] };
                     fb.fill_rect_cov(cx as f32 - 5.7, cy as f32 - 6.3, 275.5, 64.0, bgc); // cont685: shape1256 scaled true geometry (was fitted hard 262x60)
@@ -1835,7 +1986,7 @@ impl Renderer {
                 if bid > highbadge { continue; } // 1600 load: bid>highbadge -> gotoAndStop(4) blank card
                 // Card 1600 rel: icon (-5.7,-6.3) scale1.51; bname (39,-1.35) fh14; bdesc1 (39,18.25) fh11; bdesc2 (2.45,36.15) fh11. Earned texts white on black field bg.
                 if has {
-                    let seen = sim.badge_seen_snap.get(b.key).copied().unwrap_or(false);
+                    let seen = (1..=86).contains(&bid) && sim.badge_seen_snap.get(bid as usize).copied().unwrap_or(false);
                     let bgc = if seen { [64, 64, 140, 255] } else { [217, 64, 79, 255] }; // 1593 alpha192 navy/red over white
                     fb.fill_rect_cov(cx as f32 - 5.7, cy as f32 - 6.3, 275.5, 64.0, bgc); // cont685: shape1256 scaled true geometry (was fitted hard 262x60)
                     self.blit(fb, pack, if seen { "badgeicon" } else { "badgeicon3" }, 0, cx as f32 - 0.7, cy as f32 - 1.3, 1.0, false, 1.0); // pack art at display size; gold ink lands rel (3.3,1.7) (SWF 1593@0.5 ink)
@@ -1855,19 +2006,56 @@ impl Renderer {
     }
 
     fn draw_text_wrapped(&self, fb: &mut Framebuffer, x: i32, y: i32, size: f32, color: [u8; 3], s: &str, maxw: i32) {
-        // Float-cumulative line pitch (size*1.25 per line, no per-line rounding):
-        // matches Flash float layout (cont349: integer pitch drifted ~0.5px/line).
-        let mut cy = y as f32; let mut line = String::new();
-        for part in s.split('\n') {
-            for word in part.split(' ') {
-                let cand = if line.is_empty() { word.to_string() } else { format!("{} {}", line, word) };
-                if self.text_width(size, &cand) > maxw as f32 && !line.is_empty() {
-                    self.draw_text_font(fb, &self.font, x as f32, cy, size, color, &line, 1.0); cy += size * 1.25; line = word.to_string();
-                } else { line = cand; }
+        // Float-cumulative line pitch (cont349). cont789 #8: incremental
+        // candidate width with snapshot/rollback over text_width arithmetic
+        // (Regular slot, same kern/advance op order) - O(n) instead of O(n^2)
+        // candidate rescans. The `line` String is still built identically for
+        // the draw call, so breaks/carets are bit-identical.
+        let scaled = self.font.as_scaled(self.px_for_slot(FontSlot::Regular, size));
+        let scaled_full = self.font_full.as_scaled(self.px_for_slot(FontSlot::Full, size));
+        let fold = |total: &mut f32, prev: &mut Option<(ab_glyph::GlyphId, bool)>, c: char| {
+            if c == '\n' { *prev = None; return; }
+            let gid = self.gid_of(FontSlot::Regular, c);
+            let mut use_full = false;
+            let mut eff_gid = gid;
+            if gid.0 == 0 && c != ' ' {
+                let fgid = self.gid_of(FontSlot::Full, c);
+                if fgid.0 != 0 { use_full = true; eff_gid = fgid; }
             }
+            if let Some((pgid, pfull)) = *prev {
+                if pfull == use_full {
+                    *total += if use_full { scaled_full.kern(pgid, eff_gid) } else { scaled.kern(pgid, eff_gid) };
+                }
+            }
+            *total += if use_full { scaled_full.h_advance(eff_gid) } else { scaled.h_advance(eff_gid) };
+            *prev = Some((eff_gid, use_full));
+        };
+        let mut cy = y as f32; let mut line = String::new();
+        let mut total = 0.0f32;
+        let mut prev: Option<(ab_glyph::GlyphId, bool)> = None;
+        for part in s.split('\n') {
+            total = 0.0; prev = None;
+            for word in part.split(' ') {
+                let snap_prev = prev;
+                if !line.is_empty() {
+                    fold(&mut total, &mut prev, ' ');
+                    line.push(' ');
+                }
+                for c in word.chars() { fold(&mut total, &mut prev, c); }
+                if total > maxw as f32 && snap_prev.is_some() {
+                    let mut prior = line.clone();
+                    if prior.ends_with(' ') { prior.pop(); }
+                    self.draw_text_font(fb, &self.font, x as f32, cy, size, color, &prior, 1.0);
+                    cy += size * 1.25;
+                    line = word.to_string();
+                    total = 0.0; prev = None;
+                    for c in word.chars() { fold(&mut total, &mut prev, c); }
+                } else {
+                    line.push_str(word);
+                }
+                }
             if !line.is_empty() { self.draw_text_font(fb, &self.font, x as f32, cy, size, color, &line, 1.0); line.clear(); }
             cy += size * 1.25; // blank paragraph still occupies a line height (Flash)
-
         }
     }
     /// Nag pages 2/3: draw at SWF-stored DefineText record offsets (1617/1618 in 1632 @ (16,8.9)).
@@ -1875,15 +2063,22 @@ impl Renderer {
     fn draw_nag_records(&self, fb: &mut Framebuffer, s: &str, records: &[(f32, f32, usize)]) {
         use ab_glyph::Font as _;
         let ascent = self.font.as_scaled(self.px_for(&self.font, 13.0)).ascent();
-        let flat: Vec<char> = s.chars().filter(|c| *c != '\n').collect();
+        // cont789 #9: walk char byte-ranges once (skip '\n'), slicing record
+        // segments directly - no Vec<char> + per-segment String collects.
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(s.len());
+        for (bi, ch) in s.char_indices() { if ch != '\n' { ranges.push((bi, bi + ch.len_utf8())); } }
         let mut idx = 0usize;
         for &(xoff, yoff, count) in records {
-            let seg: String = flat.iter().skip(idx).take(count).collect();
+            let end = (idx + count).min(ranges.len());
+            if end > idx {
+                let b0 = ranges[idx].0; let b1 = ranges[end - 1].1;
+                let seg = s[b0..b1].trim_end();
+                if !seg.is_empty() {
+                    let baseline = 8.9 + yoff;
+                    self.draw_text_font(fb, &self.font, 16.0 + xoff, baseline - ascent, 13.0, [0, 0, 0], seg, 1.0);
+                }
+            }
             idx += count;
-            let seg = seg.trim_end();
-            if seg.is_empty() { continue; }
-            let baseline = 8.9 + yoff;
-            self.draw_text_font(fb, &self.font, 16.0 + xoff, baseline - ascent, 13.0, [0, 0, 0], seg, 1.0);
         }
     }
 
@@ -1955,28 +2150,21 @@ impl Renderer {
         // y168..270) from clean strip +140 before entities (cont651 #8 residual A).
         fb.mark_dirty(168, 270); // cont686: strip copies bypass idx()
         for yy in 168..270i32 {
-            for xx in 0..109i32 {
-                let si = (((yy as u32) * fb.w + (xx + 140) as u32) * 4) as usize;
-                if si + 3 < fb.pixels.len() {
-                    let px = [fb.pixels[si], fb.pixels[si + 1], fb.pixels[si + 2], fb.pixels[si + 3]];
-                    let di = (((yy as u32) * fb.w + xx as u32) * 4) as usize;
-                    fb.pixels[di..di + 4].copy_from_slice(&px);
-                }
-            }
+            let row = (yy as u32 * fb.w) as usize * 4;
+            let (s0, d0) = (row + 140 * 4, row);
+            let len = 109 * 4;
+            if s0 + len <= fb.pixels.len() { fb.pixels.copy_within(s0..s0 + len, d0); }
         }
         // patch baked markers in frame_3 bg (mend@12, mnow@354, mstart@464) with grass strip copy.
         // bx=462 copies from -180: +180 would exceed fb.w and wrap rows (cont651 #8 residual B).
         fb.mark_dirty(259, 282); // cont686: strip copies bypass idx()
         for (bx, bw, soff) in [(10i32, 22i32, 180i32), (352, 22, 180), (462, 22, -180)] {
             for yy in 259..282i32 {
-                for xx in bx..bx + bw {
-                    let si = (((yy as u32) * fb.w + (xx + soff) as u32) * 4) as usize;
-                    if si + 3 < fb.pixels.len() {
-                        let px = [fb.pixels[si], fb.pixels[si + 1], fb.pixels[si + 2], fb.pixels[si + 3]];
-                        let di = (((yy as u32) * fb.w + xx as u32) * 4) as usize;
-                        fb.pixels[di..di + 4].copy_from_slice(&px);
-                    }
-                }
+                let row = (yy as u32 * fb.w) as usize * 4;
+                let s0 = row + ((bx + soff) as usize) * 4;
+                let d0 = row + (bx as usize) * 4;
+                let len = (bw as usize) * 4;
+                if s0 + len <= fb.pixels.len() { fb.pixels.copy_within(s0..s0 + len, d0); }
             }
         }
 
@@ -2158,15 +2346,16 @@ pub fn hunter_frame_of(missionid: &str, level: f64) -> usize {
     // SWF load: stop() at frame1, then nextFrame() per threshold 20,30,...,110 (10 calls -> max idx 10).
     if missionid == "90" { 11 } else { (0..10usize).filter(|k| level >= 20.0 + 10.0 * *k as f64).count() }
 }
-fn skill_cells_for_tab(tab: usize) -> Vec<(usize, i32, i32)> {
+fn skill_cells_for_tab(tab: usize) -> &'static [(usize, i32, i32)] {
     // SWF 1331 frames: button -> sk number (from release scripts), cell rel1331 (32x32 icons, 64px pitch)
+    // cont789 NEW-15a: const slices (was fresh Vec per call, x2 per skills render).
     match tab {
-        1 => vec![(1, 0, 0), (6, 64, 0), (2, 128, 0), (4, 0, 64), (3, 64, 64)],
-        2 => vec![(7, 0, 0), (8, 64, 0), (5, 128, 0), (9, 0, 64), (10, 64, 64)],
-        3 => vec![(14, 0, 0), (11, 64, 0), (12, 0, 64), (13, 64, 64), (15, 128, 64)],
-        4 => vec![(16, 0, 0), (19, 128, 0), (20, 0, 64), (18, 64, 64), (17, 128, 64)],
-        5 => vec![(21, 1, 0), (23, 64, 0), (25, 0, 64), (22, 64, 64)],
-        _ => vec![(24, 0, 0)], // tab6: sk24 only (cont479; was sk25)
+        1 => &[(1, 0, 0), (6, 64, 0), (2, 128, 0), (4, 0, 64), (3, 64, 64)],
+        2 => &[(7, 0, 0), (8, 64, 0), (5, 128, 0), (9, 0, 64), (10, 64, 64)],
+        3 => &[(14, 0, 0), (11, 64, 0), (12, 0, 64), (13, 64, 64), (15, 128, 64)],
+        4 => &[(16, 0, 0), (19, 128, 0), (20, 0, 64), (18, 64, 64), (17, 128, 64)],
+        5 => &[(21, 1, 0), (23, 64, 0), (25, 0, 64), (22, 64, 64)],
+        _ => &[(24, 0, 0)], // tab6: sk24 only (cont479; was sk25)
     }
 }
 fn as_i(v: f64) -> i64 {
@@ -2184,6 +2373,20 @@ pub fn skill_row(r: &Renderer, fb: &mut Framebuffer, sim: &Sim, x: i32, y: i32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn popup_blend_integer_exact() {
+        // cont789 NEW-72a exhaustive gate: integer forms == f32 originals, all 256.
+        for v in 0u32..=255 {
+            let f = v as f32;
+            let r_old = (0.0f32 * 0.75 + f * 0.25).round() as u32;
+            let r_new = ((v as u16 + 2) >> 2) as u32;
+            assert_eq!(r_old, r_new, "R/G channel v={v}");
+            let b_old = (102.0f32 * 0.75 + f * 0.25).round() as u32;
+            let b_new = 77 + (v >> 2);
+            assert_eq!(b_old, b_new, "B channel v={v}");
+        }
+    }
+
     fn solid_pack() -> AssetPack {
         // 4x4 atlas, alpha 255 everywhere, pure red; rect covers all.
         let mut atlas = vec![0u8; 4 * 4 * 4];
@@ -2769,7 +2972,7 @@ mod tests {
         // zero gid0 (.notdef) mappings among game chars + printable ASCII (space excepted).
         use ab_glyph::Font as _;
         let pack = AssetPack::load();
-        let font = ab_glyph::FontVec::try_from_vec(pack.font_bold.clone()).expect("bold parse");
+        let font = pack.font_bold_arc().unwrap_or_else(|| ab_glyph::FontVec::try_from_vec(pack.font_bold.clone()).expect("bold parse").into());
         let mut chars: Vec<char> = Vec::new();
         let mut add = |s: &str| for c in s.chars() { if !chars.contains(&c) { chars.push(c); } };
         for b in hs_core::BADGES { add(b.name); add(b.desc); add(b.earn); }

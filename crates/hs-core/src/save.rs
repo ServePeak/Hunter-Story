@@ -258,7 +258,9 @@ impl Save {
         self.badges.get(k).copied().unwrap_or(false)
     }
     pub fn set_badge(&mut self, k: &str) {
-        self.badges.insert(k.to_string(), true);
+        // cont789 NEW-86a: entry API - repeat sets (hit-rate badges) skip the
+        // String clone; first insert allocates once. Exact same map state.
+        self.badges.entry(k.to_string()).or_insert(true);
     }
     fn set_badge_raw(&mut self, k: &str, v: bool) {
         self.badges.insert(k.to_string(), v);
@@ -396,11 +398,13 @@ impl Save {
 /// skillinfo_mc field contents for skill n (rollOver scripts of btns 1243..1330, verbatim).
 /// Returns (name, level_line, mp_cost, info_a, info_b, this_lv, next_lv, ismore, locked_red).
 pub struct SkillInfo {
-    pub name: String,
+    // cont789 NEW-69a: Cow fields - name/info_a/info_b/mp are &'static table
+    // literals (borrowed, zero alloc); level/this_lv/next_lv are formatted.
+    pub name: std::borrow::Cow<'static, str>,
     pub level: String,
-    pub mp: String,
-    pub info_a: String,
-    pub info_b: String,
+    pub mp: std::borrow::Cow<'static, str>,
+    pub info_a: std::borrow::Cow<'static, str>,
+    pub info_b: std::borrow::Cow<'static, str>,
     pub this_lv: String,
     pub next_lv: String,
     pub red: bool, // prereq-locked: header fields red (16729156), this_lv white
@@ -438,11 +442,11 @@ impl Save {
             25 => ("B55 S.PIKE", "A B55 arrow that spikes up", "upon hitting a monster.", false),
             _ => ("", "", "", true),
         };
-        let mut name_s = name.to_string();
-        let mut info_as = info_a.to_string();
-        let mut info_bs = info_b.to_string();
+        let mut name_s = std::borrow::Cow::Borrowed(name);
+        let mut info_as = std::borrow::Cow::Borrowed(info_a);
+        let mut info_bs = std::borrow::Cow::Borrowed(info_b);
         let active = !passive;
-        let mp_s = if n == 24 { "???".to_string() } else if active { "Active".to_string() } else { "Passive".to_string() };
+        let mp_s: std::borrow::Cow<'static, str> = if n == 24 { "???".into() } else if active { "Active".into() } else { "Passive".into() };
         let at_max = lv >= mx;
         let level_s = if at_max { format!("Level: {} (MAX)", r0(lv)) } else { format!("Level: {}/{}", r0(lv), r0(mx)) };
         let mut next_s = String::new();
@@ -469,7 +473,7 @@ impl Save {
                 20 => format!("{} MP; {}%+{}% damage/second", r0(lv + 16.0), r0((lv + 1.0) * 10.0 + 100.0), r0(30.0 + 6.0 * (lv + 1.0))),
                 22 => format!("{} MP; {}% damage", r0((lv + 1.0) * 1.5 + 15.0), r0((lv + 1.0) * 8.0 + 40.0)),
                 23 => format!("{} Judgment Arrows; 200% damage", r0((lv + 1.0) * 2.0)),
-                24 => outside_text((lv + 1.0) as i64),
+                24 => outside_text((lv + 1.0) as i64).to_string(),
                 25 => format!("{} MP; {}%+{}% damage/second", r0((lv + 1.0) * 2.0 + 40.0), r0((lv + 1.0) * 2.0 + 25.0), r0(20.0 + (2.15 * (lv + 1.0)).round())),
                 _ => String::new(),
             };
@@ -515,8 +519,8 @@ impl Save {
             25 => if lv > 0.0 { this_s = format!("{} MP; {}%+{}% damage/second", r0(self.sk_mp(25)), r0(self.sk_damage(25)), r0(self.sk25perf())); },
             23 => if lv > 0.0 { this_s = format!("{} Judgment Arrows; 200% damage", r0(self.sk_arrows(23))); }
                 else if self.sk(11) < 20.0 { red = true; this_s = "Level 20 Fury Arrows required.".to_string(); next_s.clear(); },
-            24 => { if lv > 0.0 { this_s = outside_text(lv as i64); }
-                if self.level >= 160.0 && lv >= 10.0 { name_s = "Ascend".to_string(); info_as = "Lets you take the ascendance".to_string(); info_bs = "test from the curiosity shop.".to_string(); } },
+            24 => { if lv > 0.0 { this_s = outside_text(lv as i64).to_string(); }
+                if self.level >= 160.0 && lv >= 10.0 { name_s = "Ascend".into(); info_as = "Lets you take the ascendance".into(); info_bs = "test from the curiosity shop.".into(); } },
             _ => {}
         }
         if n == 21 {
@@ -533,20 +537,20 @@ pub fn fmt_as2(v: f64) -> String {
     if v.is_nan() { return "NaN".into(); }
     if (v - v.round()).abs() < 0.001 { format!("{}", v.round() as i64) } else { format!("{}", v) }
 }
-pub fn outside_text(i: i64) -> String {
+pub fn outside_text(i: i64) -> &'static str {
     match i {
-        1 => "14% chance of making new friends".into(),
-        2 => "Passive Vitamin D recovery".into(),
-        3 => "MP -0; Calories -200".into(),
-        4 => "Increased Social EXP for 1 hour".into(),
-        5 => "Tan Level +2".into(),
-        6 => "67% chance of finding a 'Fresh Air'".into(),
-        7 => "Muscle Strength +10%".into(),
-        8 => "Bellyflop Splash -22%".into(),
-        9 => "+1 Life".into(),
-        10 => "</hunterstory>".into(),
-        11 => "<hunterstory>".into(),
-        _ => String::new(),
+        1 => "14% chance of making new friends",
+        2 => "Passive Vitamin D recovery",
+        3 => "MP -0; Calories -200",
+        4 => "Increased Social EXP for 1 hour",
+        5 => "Tan Level +2",
+        6 => "67% chance of finding a 'Fresh Air'",
+        7 => "Muscle Strength +10%",
+        8 => "Bellyflop Splash -22%",
+        9 => "+1 Life",
+        10 => "</hunterstory>",
+        11 => "<hunterstory>",
+        _ => "",
     }
 }
 

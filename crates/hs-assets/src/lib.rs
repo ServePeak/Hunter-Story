@@ -153,6 +153,20 @@ fn build(atlas_png: &[u8], manifest_json: &[u8], frame_pngs: &[&[u8]], font: &[u
     let font_bold_arc = FontArc::try_from_vec(font_bold.to_vec()).ok();
     let font_bold_sub_arc = if font_bold_sub.is_empty() { None } else { FontArc::try_from_vec(font_bold_sub.to_vec()).ok() };
     let font_full_arc = if font_full.is_empty() { None } else { FontArc::try_from_vec(font_full.to_vec()).ok() };
+    // cont789 (#6/LOOP5/LOOP8): when the arc parse succeeded, the retained
+    // byte Vec is dead weight - Renderer prefers arcs and only consults the
+    // Vecs on the parse-failure fallback path. Drop the copy in that case.
+    let (font_v, font_bold_v, font_bold_sub_v, font_full_v) = (
+        if font_arc.is_some() { Vec::new() } else { font.to_vec() },
+        if font_bold_arc.is_some() { Vec::new() } else { font_bold.to_vec() },
+        if font_bold_sub_arc.is_some() { Vec::new() } else { font_bold_sub.to_vec() },
+        if font_full_arc.is_some() { Vec::new() } else { font_full.to_vec() },
+    );
+    // cont789 (LOOP5): drop the String-keyed rect map payload once dense ids
+    // exist; rect() falls back to it only for manually-built packs (empty
+    // sprite_ids). Built packs never reach the fallback, so clear it.
+    let mut rects = rects;
+    if !sprite_ids.is_empty() { rects.clear(); }
     AssetPack {
         atlas,
         atlas_w: aw.max(man.w),
@@ -163,10 +177,10 @@ fn build(atlas_png: &[u8], manifest_json: &[u8], frame_pngs: &[&[u8]], font: &[u
         frames,
         frame_pngs: frame_pngs_owned,
         frame_cache: std::cell::RefCell::new(None),
-        font: font.to_vec(),
-        font_bold: font_bold.to_vec(),
-        font_bold_sub: font_bold_sub.to_vec(),
-        font_full: font_full.to_vec(),
+        font: font_v,
+        font_bold: font_bold_v,
+        font_bold_sub: font_bold_sub_v,
+        font_full: font_full_v,
         font_arc,
         font_bold_arc,
         font_bold_sub_arc,
@@ -196,6 +210,28 @@ impl AssetPack {
         *self.frame_cache.borrow_mut() = Some((n, px));
         Some(out)
     }
+    /// Decode frame `n` (1-based) into `out` (resized to FRAME_W*FRAME_H*4),
+    /// avoiding the owned Vec clone of `frame()`. Returns false on miss.
+    /// cont789: exact same bytes as frame() (same decode + alpha force).
+    pub fn frame_into(&self, n: usize, out: &mut Vec<u8>) -> bool {
+        if n == 0 { return false; }
+        if let Some(f) = self.frames.get(n - 1) { out.clear(); out.extend_from_slice(f); return true; }
+        {
+            let cache = self.frame_cache.borrow();
+            if let Some((cn, px)) = &*cache {
+                if *cn == n { out.clear(); out.extend_from_slice(px); return true; }
+            }
+        }
+        let Some(png) = self.frame_pngs.get(n - 1) else { return false };
+        let Some((mut px, w, h)) = decode_png(png) else { return false };
+        debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
+        for i in (3..px.len()).step_by(4) { px[i] = 255; }
+        out.clear();
+        out.extend_from_slice(&px);
+        *self.frame_cache.borrow_mut() = Some((n, px));
+        true
+    }
+
 
     pub fn frame_count_total(&self) -> usize {
         if !self.frame_pngs.is_empty() { self.frame_pngs.len() } else { self.frames.len() }
@@ -341,10 +377,14 @@ mod tests {
         assert_eq!(p.atlas.len(), (p.atlas_w * p.atlas_h * 4) as usize);
         assert_eq!(p.frame_count_total(), 17); // cont686: frames decode lazily
         assert_eq!(p.frame(2).map(|f| f.len()), Some((FRAME_W * FRAME_H * 4) as usize)); // cont686: lazy decode
-        assert!(p.rects.contains_key("hunter"));
-        assert!(p.rects.contains_key("arrow"));
-        assert!(p.rects.contains_key("truezakum"));
+        // cont789 LOOP5: built packs drop the String-keyed rect map (dense ids
+        // are canonical); assert via the supported lookup APIs instead.
+        assert!(p.sprite_id("hunter").is_some());
+        assert!(p.sprite_id("arrow").is_some());
+        assert!(p.sprite_id("truezakum").is_some());
+        assert!(p.rect("hunter", 0).is_some());
         assert!(p.frame_count("hunter") >= 1);
-        assert!(!p.font.is_empty());
+        // cont789 #6: font byte Vecs dropped when the arc parse succeeded.
+        assert!(p.font_arc.is_some() || !p.font.is_empty());
     }
 }

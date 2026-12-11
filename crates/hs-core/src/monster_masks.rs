@@ -50,6 +50,24 @@ pub fn mask_entry_index(link: &str) -> Option<usize> {
     index().iter().position(|e| e.name == link)
 }
 
+pub fn mask_frames(entry: Option<usize>) -> Option<&'static [(i32, i32, i32, i32, usize, usize)]> {
+    let e = index().get(entry?)?;
+    if e.frames.is_empty() { None } else { Some(&e.frames) }
+}
+
+/// cont789 NEW-16a: hit test against a pre-resolved frames slice (skips the
+/// per-pixel index().get + DATA_OFF OnceLock atomics of mask_hit_indexed).
+/// Identical arithmetic/bit test to mask_hit_indexed.
+pub fn mask_hit_frames(frames: &[(i32, i32, i32, i32, usize, usize)], frame: usize, lx: f64, ly: f64) -> bool {
+    let (w, h, ox20, oy20, off, _len) = frames[frame.min(frames.len() - 1)];
+    let xi = (((lx * 20.0) + 1e-9) as i32 + ox20).div_euclid(20); let yi = (((ly * 20.0) + 1e-9) as i32 + oy20).div_euclid(20);
+    if xi < 0 || yi < 0 || xi >= w || yi >= h { return false; }
+    let rowb = ((w + 7) / 8) as usize;
+    let idx = *DATA_OFF.get().unwrap_or(&0) + off + (yi as usize) * rowb + ((xi as usize) >> 3);
+    if idx >= BLOB.len() { return false; }
+    BLOB[idx] & (0x80u8 >> ((xi as usize) & 7)) != 0
+}
+
 pub fn mask_hit_indexed(entry: Option<usize>, frame: usize, lx: f64, ly: f64) -> bool {
     let Some(entry) = entry else { return false };
     let Some(e) = index().get(entry) else { return false };

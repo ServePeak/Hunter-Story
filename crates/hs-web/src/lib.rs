@@ -26,6 +26,8 @@ struct State {
     active_pointer: Option<i32>, // single-pointer like Flash (cont544)
     pending_action: Option<UiAction>,
     cursor_pointer: bool, // hover-cursor latch (cont641 #9)
+    hover_fp: Option<UiAction>, // cont789 NEW-29a: last hover fingerprint
+    put_fn: Option<js_sys::Function>, // cont789 LOOP7: cached putImageData (was Reflect per band upload)
     last: f64,
     acc: f64,
     dirty: bool,
@@ -230,8 +232,12 @@ impl State {
         let mut done = false;
         if let Some((y0, y1)) = band {
             if y1 > y0 {
-                let f = js_sys::Reflect::get(&wasm_bindgen::JsCast::unchecked_into::<js_sys::Object>(self.ctx.clone()), &wasm_bindgen::JsValue::from_str("putImageData")).ok();
-                if let Some(f) = f.and_then(|v| v.dyn_into::<js_sys::Function>().ok()) {
+                // cont789 LOOP7: cache the Function once (was Reflect get per upload).
+                if self.put_fn.is_none() {
+                    self.put_fn = js_sys::Reflect::get(&wasm_bindgen::JsCast::unchecked_into::<js_sys::Object>(self.ctx.clone()), &wasm_bindgen::JsValue::from_str("putImageData")).ok()
+                        .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+                }
+                if let Some(f) = &self.put_fn { let f = f.clone();
                     let args = js_sys::Array::new();
                     args.push(&data);
                     args.push(&0.0f64.into());
@@ -312,7 +318,7 @@ pub fn start() {
         charging: false,
         active_pointer: None,
         pending_action: None,
-        cursor_pointer: false,
+        cursor_pointer: false, hover_fp: None, put_fn: None,
         last: 0.0,
         acc: 0.0,
         dirty: false,
@@ -344,13 +350,25 @@ pub fn start() {
     {
         let st = state.clone();
         let f = Closure::wrap(Box::new(move |e: PointerEvent| {
-            let (gx, gy) = { let mut b = st.borrow_mut(); b.scene_dirty = true; b.to_game_cached(e.client_x() as f64, e.client_y() as f64) };
+            let (gx, gy) = { let mut b = st.borrow_mut(); b.to_game_cached(e.client_x() as f64, e.client_y() as f64) };
             let mut s = st.borrow_mut();
             if s.active_pointer.map(|a| a != e.pointer_id()).unwrap_or(false) { return; }
             s.mouse = (gx, gy);
             s.renderer.mouse = (gx as f32, gy as f32);
             s.sim.cursor_x = gx;
             s.sim.cursor_y = gy;
+            // cont789 NEW-29a: same hover gate as hs-app (exempt panels poll mouse).
+            let exempt = s.sim.phase == Phase::Combat
+                || matches!(s.panel, Panel::Options | Panel::Curiosity | Panel::AscendNag | Panel::AscendAlloc)
+                || s.sim.save.dynascoretype;
+            // While dragging (active pointer held), mouse-down states poll in
+            // render (options digits) - options is exempt above; combat too.
+            if exempt || s.active_pointer.is_some() {
+                s.scene_dirty = true;
+            } else {
+                let fp = hit_test(&s.zones, gx as f32, gy as f32);
+                if fp != s.hover_fp { s.hover_fp = fp; s.scene_dirty = true; }
+            }
         }) as Box<dyn FnMut(PointerEvent)>);
         canvas.add_event_listener_with_callback("pointermove", f.as_ref().unchecked_ref()).unwrap();
         f.forget();

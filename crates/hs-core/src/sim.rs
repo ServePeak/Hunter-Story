@@ -33,7 +33,7 @@ pub struct Monster {
     pub xvela: f64,
     pub xp: f64,
     pub fx: i32,
-    pub link: String,
+    pub link: &'static str, // cont789 LOOP4/5: SpawnSlot links are &'static literals
     pub hurt: i32,
     pub recoil: i32,
     pub kbdist: f64,
@@ -55,6 +55,11 @@ pub struct Monster {
     pub dims_ox: f64,
     pub dims_oy: f64,
     pub mask_idx: Option<usize>,
+    // cont789 NEW-16a: cached &'static mask entry (frames slice) resolved at
+    // spawn; mask_hit_indexed still does the index/DataOff lookups, so this
+    // only removes the per-pixel `index().get` + OnceLock atomics in hot path
+    // when set by refresh_monster_cache.
+    pub mask_frames: Option<&'static [(i32, i32, i32, i32, usize, usize)]>,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +78,10 @@ pub struct Arrow {
     pub hitcounted: bool,
     pub arrowcode: f64,
     pub rot: f64,
+    // cont789 LOOP4: sin/cos of rot cached at integrate (same libm values as
+    // per-pair recompute; rot changes every tick via atan in integrate).
+    pub rot_sin: f64,
+    pub rot_cos: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -149,8 +158,14 @@ pub struct Sim {
     pub monsters: Vec<Monster>,
     pub arrows: Vec<Arrow>,
     // cont686 H11: reusable per-tick scratch (cleared, never reallocated in steady state)
-    pub hit_scratch: Vec<u32>,
+    pub hit_scratch: Vec<(u32, usize)>,
     pub spent_scratch: Vec<u32>,
+    // cont789 LOOP4: reusable tick scratch (missed/expired/to_kill were per-tick Vecs)
+    pub missed_scratch: Vec<u32>,
+    pub expired_scratch: Vec<f64>,
+    pub tokill_scratch: Vec<usize>,
+    // cont789 LOOP4: cached boss hp readback (id + hp) avoids per-tick find()
+    pub boss_monster_id: Option<u64>,
     pub dmgnums: Vec<DmgNum>,
     pub dmg_stack: std::collections::HashMap<i64, f64>,
     pub dmg_crits: std::collections::HashMap<i64, f64>,
@@ -169,7 +184,7 @@ pub struct Sim {
     pub ascend_msg: String,
     pub intro_page: i32,
     pub fortune_msg: Option<&'static str>,
-    pub badge_seen_snap: std::collections::HashMap<String, bool>,
+    pub badge_seen_snap: Vec<bool>, // cont789 NEW-27a: indexed 0=x1..3=x4, 1..=86 regular ids (entry 0 unused); was HashMap<String,bool> clone
     pub sp_reset_done: bool,
     pub dumppts_toggled: bool,
     pub qual_touched: bool,
@@ -213,10 +228,24 @@ pub static ARROW_PX: &[(f64, f64)] = &[
     (13.0,2.0),(13.0,3.0),(14.0,2.0),(14.0,3.0),(15.0,2.0),(15.0,3.0),(16.0,2.0),(16.0,3.0),
     (17.0,2.0),(17.0,3.0),
 ];
+
+/// cont789 NEW-14a: boot-computed 0.65^k table for k in [-1..=5] (powf evaluated
+/// once per k in-process - bit-identical to per-call powf); fallback outside.
+fn pow065_table(e: f64) -> f64 {
+    static T: std::sync::LazyLock<[f64; 7]> = std::sync::LazyLock::new(|| {
+        let mut a = [0.0f64; 7];
+        for (i, v) in a.iter_mut().enumerate() { *v = 0.65f64.powf((i as i32 - 1) as f64); }
+        a
+    });
+    if e >= -1.0 && e <= 5.0 && (e - e.round()).abs() < 1e-9 { T[(e.round() as i32 + 1) as usize] } else { 0.65f64.powf(e) }
+}
 fn refresh_monster_cache(m: &mut Monster) {
     let (w, h, ox, oy) = monster_dims(&m.link);
     m.dims_w = w; m.dims_h = h; m.dims_ox = ox; m.dims_oy = oy;
     m.mask_idx = crate::monster_masks::mask_entry_index(&m.link);
+    // cont789 NEW-16a: cache the &'static frames slice at spawn so the hot
+    // pixel loop can skip index().get + DATA_OFF OnceLock lookups.
+    m.mask_frames = crate::monster_masks::mask_frames(m.mask_idx);
 }
 
 fn arrow_shape_hit(m: &Monster, a: &Arrow) -> bool {
@@ -241,7 +270,9 @@ fn arrow_shape_hit_trig(m: &Monster, a: &Arrow, trig: Option<(f64, f64)>) -> boo
         let dyr = if a.y < m.y - moy * sc { (m.y - moy * sc) - a.y } else if a.y > m.y + (mh - moy) * sc { a.y - (m.y + (mh - moy) * sc) } else { 0.0 };
         if dxr > 19.5 || dyr > 19.5 { return false; }
     }
-    let (sin, cos) = trig.unwrap_or_else(|| a.rot.to_radians().sin_cos());
+    // cont789 LOOP4: cached (cos,sin) at integrate - same libm values as
+    // per-pair sin_cos(rot). Explicit trig arg (tests/render paths) wins.
+    let (sin, cos) = trig.unwrap_or((a.rot_sin, a.rot_cos));
     // bbox reject: rotated arrow local bbox (-1..18, -1..7) vs monster bitmap world bbox
     let (mut ax0, mut ay0, mut ax1, mut ay1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for &(px, py) in &[(-1.0, -1.0), (18.0, -1.0), (-1.0, 7.0), (18.0, 7.0)] {
@@ -254,7 +285,9 @@ fn arrow_shape_hit_trig(m: &Monster, a: &Arrow, trig: Option<(f64, f64)>) -> boo
     for &(px, py) in ARROW_PX {
         let wx = a.x + px * cos - py * sin;
         let wy = a.y + px * sin + py * cos;
-        let hit = if m.dims_w != 0.0 || m.dims_h != 0.0 || m.mask_idx.is_some() {
+        let hit = if let Some(frames) = m.mask_frames {
+            crate::monster_masks::mask_hit_frames(frames, fidx, (wx - m.x) / sc, (wy - m.y) / sc)
+        } else if m.dims_w != 0.0 || m.dims_h != 0.0 || m.mask_idx.is_some() {
             crate::monster_masks::mask_hit_indexed(m.mask_idx, fidx, (wx - m.x) / sc, (wy - m.y) / sc)
         } else {
             crate::monster_masks::mask_hit(&m.link, fidx, (wx - m.x) / sc, (wy - m.y) / sc)
@@ -293,12 +326,12 @@ impl Sim {
             cursor_x: HUNTER_X, cursor_y: HUNTER_Y, charging: false,
             shiftkeydown: false, indecisive: false, indecisiveno: 0.0,
             ascend_guilt: false, badluck: false, badluck_entry: false,
-            monsters: Vec::new(), arrows: Vec::new(), hit_scratch: Vec::new(), spent_scratch: Vec::new(), dmgnums: Vec::new(), dmg_stack: std::collections::HashMap::new(), dmg_crits: std::collections::HashMap::new(),
+            monsters: Vec::new(), arrows: Vec::new(), hit_scratch: Vec::new(), spent_scratch: Vec::new(), missed_scratch: Vec::new(), expired_scratch: Vec::new(), tokill_scratch: Vec::new(), boss_monster_id: None, dmgnums: Vec::new(), dmg_stack: std::collections::HashMap::new(), dmg_crits: std::collections::HashMap::new(),
             next_monster_id: 1, next_arrow_id: 1,
             combo_display: String::new(), combo_frame: 1, combo_shot_frame: 0, fakepoints: 0.0, fakexp: 0.0,
             hit_testing: false,
             nag_page: 1, nag_num: 0, bonus_point: 0.0, pend: [1.0; 5], ascend_msg: String::new(),
-            intro_page: 1, fortune_msg: None, sp_reset_done: false, badge_seen_snap: std::collections::HashMap::new(), dumppts_toggled: false, qual_touched: false, popup_allows: false,
+            intro_page: 1, fortune_msg: None, sp_reset_done: false, badge_seen_snap: vec![false; 87], dumppts_toggled: false, qual_touched: false, popup_allows: false,
             now_picking: false, chosen_digit: 0, pick_cursor: (0.0, 0.0), pick_cursor_st: 1, pick_icons: Vec::new(),
             results: None,
         }
@@ -416,15 +449,16 @@ impl Sim {
             let mut mon = Monster {
                 id: self.next_id(), slot: 0, x: 646.0, y: a.ystart,
                 hp: a.hp, hpx: 1.0, kb: a.kb, xvel: a.speed, xvela: a.speed,
-                xp: a.xp, fx: a.fx, link: a.link.to_string(),
+                xp: a.xp, fx: a.fx, link: a.link,
                 hurt: 0, recoil: 0, kbdist: 0.0, kbdistp: 0.0, kbdx: 0.0,
                 bossres: Some(5), elite: false, dead: false, alpha: 100.0,
                 scale: a.growth / 100.0, // SWF _xscale is percent (100=1.0x, 200=2.0x)
-                anim_frame: 1, snail_frozen: false, dims_w: 0.0, dims_h: 0.0, dims_ox: 0.0, dims_oy: 0.0, mask_idx: None,
+                anim_frame: 1, snail_frozen: false, dims_w: 0.0, dims_h: 0.0, dims_ox: 0.0, dims_oy: 0.0, mask_idx: None, mask_frames: None,
             };
             refresh_monster_cache(&mut mon);
             if key == "X1" { mon.x = 400.0; }
             self.boss_hp_last = mon.hp;
+            self.boss_monster_id = Some(mon.id);
             self.monsters.push(mon);
             self.bossfight = true;
         }
@@ -500,7 +534,7 @@ impl Sim {
             self.arrows.push(Arrow {
                 id, x: 18.0, y: 232.0, xvel: pxv, yvel: pyv,
                 dx: damagemult * combo_add, dxboost, st, hangtime: 0.0,
-                iahits: 6, iacrits: 0, hitcounted: false, arrowcode: code, rot,
+                iahits: 6, iacrits: 0, hitcounted: false, arrowcode: code, rot, rot_sin: rot.to_radians().sin(), rot_cos: rot.to_radians().cos(),
             });
             self.save.alltotalarrows += 1.0;
             self.counter += 1.0;
@@ -543,14 +577,23 @@ impl Sim {
         self.quality_name()
     }
     pub fn quality_name(&self) -> &'static str { ["LOW", "MEDIUM", "HIGH", "BEST"][(self.save.quality.min(3)) as usize] }
-    pub fn badge_seen_snapshot(&mut self) -> std::collections::HashMap<String, bool> {
-        // 1600 load per drawn card: earned && !r -> frame3 + set r=true; earned && r -> frame2.
-        // Snapshot seen-state at panel entry, then mark visible earned badges seen.
-        let snap = self.save.badge_seen.clone();
+    pub fn badge_seen_snapshot(&mut self) -> Vec<bool> {
+        // cont789 NEW-27a: Vec<bool> indexed by badge id (1..=86) and
+        // x1..x4 at 0..3, built from badge_seen map without cloning it.
+        // Snapshot seen-state at panel entry, then mark visible earned seen.
+        let mut snap = vec![false; 87];
+        for (k, v) in self.save.badge_seen.iter() {
+            if let Some(id) = k.strip_prefix('x').and_then(|s| s.parse::<usize>().ok()) {
+                if (1..=4).contains(&id) && *v { snap[id - 1] = true; }
+            } else if let Ok(id) = k.parse::<usize>() {
+                if (1..=86).contains(&id) && *v { snap[id] = true; }
+            }
+        }
         let off = self.save.badgepageoffset.clamp(0.0, 20.0) as i32;
         let soff = self.save.sbadgepageoffset.clamp(0.0, 20.0) as i32;
         for j in 0..7 {
-            let k = (off * 7 + j + 1).to_string();
+            let bid = off * 7 + j + 1;
+            let k = bid.to_string();
             if self.save.badge(&k) { self.save.badge_seen.insert(k, true); }
             let xi = (soff * 7 + j) as usize;
             if xi < 4 && self.save.badgx[xi] { self.save.badge_seen.insert(["x1", "x2", "x3", "x4"][xi].to_string(), true); }
@@ -568,8 +611,12 @@ impl Sim {
     }
     pub fn badge_high(&self) -> i32 {
         // event_mc load: highbadge = max earned badge id (loop 1..=howmanybadges=86)
+        // cont789 NEW-27a: integer keys avoid 86 to_string() allocs; get by
+        // parsing would still alloc - use a stack buffer key via format into
+        // a reused String (same map lookups, exact).
         let mut high = 0i32;
-        for k in 1..=86 { if self.save.badge(&k.to_string()) { high = k; } }
+        let mut kb = String::new();
+        for k in 1..=86 { kb.clear(); use std::fmt::Write as _; let _ = write!(kb, "{k}"); if self.save.badge(&kb) { high = k; } }
         high
     }
     pub fn badge_pages(&self) -> i32 {
@@ -801,20 +848,27 @@ impl Sim {
             a.hangtime += 1.0;
             a.x += a.xvel; a.y += a.yvel; a.yvel += GRAVITY;
             a.rot = (a.yvel / a.xvel).atan() * 180.0 / std::f64::consts::PI;
+            // cont789 LOOP4: cache sin/cos of the fresh rot (same libm ops).
+            let (sn, cs) = a.rot.to_radians().sin_cos();
+            a.rot_sin = sn; a.rot_cos = cs;
         }
-        let mut missed: Vec<u32> = Vec::new();
+        // cont789 LOOP4: reusable scratch instead of per-tick Vec::new().
+        self.missed_scratch.clear();
         for a in self.arrows.iter() {
             if a.y >= GROUND_Y {
                 if !matches!(a.st, 4 | 11 | 13 | 14) || a.iahits == 6 { self.save.mmiss += 1.0; }
-                missed.push(a.id);
+                self.missed_scratch.push(a.id);
             }
         }
-        if !missed.is_empty() { self.arrows.retain(|a| !missed.contains(&a.id)); }
+        if !self.missed_scratch.is_empty() { let m = std::mem::take(&mut self.missed_scratch); self.arrows.retain(|a| !m.contains(&a.id)); }
         self.arrowsout = self.arrows.len();
         // oven block (depth10, after monsters+arrows): bossfight clear, fakepoints ease,
         // levelup check (same-tick XP), fakexp ease - SWF internal order.
         if self.bossfight {
-            if let Some(b) = self.monsters.iter().find(|m| m.bossres.is_some()) { self.boss_hp_last = b.hp; }
+            // cont789 LOOP4: cached boss id avoids the per-tick find() walk.
+            if let Some(bid) = self.boss_monster_id {
+                if let Some(b) = self.monsters.iter().find(|m| m.id == bid && m.bossres.is_some()) { self.boss_hp_last = b.hp; }
+            } else if let Some(b) = self.monsters.iter().find(|m| m.bossres.is_some()) { self.boss_hp_last = b.hp; self.boss_monster_id = Some(b.id); }
             if self.boss_hp_last <= 0.0 { self.bossfight = false; } // NaN never <= 0 (SWF literal, cont357)
         }
         self.fakepoints += (self.points - self.fakepoints) * 0.3;
@@ -828,14 +882,14 @@ impl Sim {
         if self.save.missionid != "X1" { self.try_spawn(); }
         // damage numbers rise/fade; arrowcodelist stack accounting (1410/1432 enterFrame)
         let hi = self.save.dmggfx;
-        let mut expired: Vec<f64> = Vec::new();
+        self.expired_scratch.clear();
         for d in self.dmgnums.iter_mut() {
             d.y -= 2.0; d.life -= 1;
             let k = d.arrowcode as i64;
             if let Some(v) = self.dmg_stack.get_mut(&k) { *v += 1.0; }
-            if d.life <= 0 { expired.push(d.arrowcode); }
+            if d.life <= 0 { self.expired_scratch.push(d.arrowcode); }
         }
-        for code in expired {
+        for code in std::mem::take(&mut self.expired_scratch) {
             if let Some(v) = self.dmg_stack.get_mut(&(code as i64)) { *v -= if hi { 43.0 } else { 26.0 }; } // 1410 hi -=43, 1432 lo -=26 (SWF enterFrames; cont424 first attempt swapped wrongly, reverted)
         }
         self.dmgnums.retain(|d| d.life > 0);
@@ -859,10 +913,10 @@ impl Sim {
                 let mut mon = Monster {
                     id: self.next_id(), slot: i, x: if i == 0 { 668.0 } else { 666.0 }, y: 235.0,
                     hp: s.hp, hpx: 1.0, kb: s.kb, xvel: s.speed, xvela: s.speed,
-                    xp: s.xp, fx: s.fx, link: s.link.to_string(),
+                    xp: s.xp, fx: s.fx, link: s.link,
                     hurt: 0, recoil: 0, kbdist: 0.0, kbdistp: 0.0, kbdx: 0.0,
                     bossres: None, elite: false, dead: false, alpha: 100.0,
-                    scale: 1.0, anim_frame: 1, snail_frozen: false, dims_w: 0.0, dims_h: 0.0, dims_ox: 0.0, dims_oy: 0.0, mask_idx: None,
+                    scale: 1.0, anim_frame: 1, snail_frozen: false, dims_w: 0.0, dims_h: 0.0, dims_ox: 0.0, dims_oy: 0.0, mask_idx: None, mask_frames: None,
                 };
                 refresh_monster_cache(&mut mon);
                 if s.link.is_empty() { return; }
@@ -911,20 +965,24 @@ impl Sim {
         {
             let m = &self.monsters[mi];
             if m.hp > 0.0 {
-                for a in self.arrows.iter() {
+                for (aidx, a) in self.arrows.iter().enumerate() {
                     if m.recoil > 0 { break; }
-                    // cont686 H11: trig computed lazily inside after distance reject.
-                    if arrow_shape_hit_trig(m, a, None) { self.hit_scratch.push(a.id); }
+                    if arrow_shape_hit_trig(m, a, None) { self.hit_scratch.push((a.id, aidx)); }
                 }
             }
         }
+        // cont789 #5: (id,index) pairs; indices stable within this pass
+        // (arrows only shrink in the compaction below).
         let hits = std::mem::take(&mut self.hit_scratch);
         self.spent_scratch.clear();
         let mut spent_arrows = std::mem::take(&mut self.spent_scratch);
-        for aid in hits {
+        for (aid, aidx0) in hits {
             if mi >= self.monsters.len() { continue; }
             if self.monsters[mi].recoil > 0 || self.monsters[mi].hp <= 0.0 { continue; }
-            let aidx = match self.arrows.iter().position(|a| a.id == aid) { Some(i) => i, None => continue };
+            // cont789 #5: index carried from the scan (no position() rescan);
+            // guard against stale index after in-pass mutations by id check.
+            if aidx0 >= self.arrows.len() || self.arrows[aidx0].id != aid { continue; }
+            let aidx = aidx0;
             let (dx, st, hang, code) = {
                 let a = &self.arrows[aidx];
                 (a.dx, a.st, a.hangtime, a.arrowcode)
@@ -948,7 +1006,7 @@ impl Sim {
             self.arrows[aidx].iahits -= 1;
             if critodds > 100.0 {
                 self.arrows[aidx].iacrits += 1;
-                dxv += self.save.sk(2) * 10.0 * 0.65f64.powf((5 - self.arrows[aidx].iahits) as f64);
+                dxv += self.save.sk(2) * 10.0 * pow065_table((5 - self.arrows[aidx].iahits) as f64);
                 self.save.alltotalcrits += 1.0;
             }
             let mut revisehang = hang;
@@ -974,11 +1032,11 @@ impl Sim {
                 if !self.arrows[aidx].hitcounted { self.arrows[aidx].hitcounted = true; self.save.mhit += 1.0; }
                 if self.arrows[aidx].iahits <= 0 {
                     if self.arrows[aidx].iacrits == 6 { self.save.set_badge("46"); }
-                    spent_arrows.push(aid);
+                    spent_arrows.push(aidx as u32);
                 }
             } else {
                 self.save.mhit += 1.0;
-                spent_arrows.push(aid);
+                spent_arrows.push(aidx as u32);
             }
             let maxd = self.save.damage * dxv * 0.01;
             let mind = if self.save.sk(16) > 0.0 {
@@ -1006,12 +1064,13 @@ impl Sim {
             }
         }
         if !spent_arrows.is_empty() {
-            // cont686 H11: single O(A) compaction (order preserved); spent ids
-            // are unique here (one push per hit application), matching retain.
+            // cont789 #5: compaction by carried indices (unique, ascending scan
+            // order from the hit pass) - removes the contains() O(S) scan.
+            // spent_arrows holds arrow indices (as u32) in ascending order.
             let mut w = 0usize;
+            let mut si = 0usize;
             for r in 0..self.arrows.len() {
-                let id = self.arrows[r].id;
-                if spent_arrows.contains(&id) { continue; }
+                if si < spent_arrows.len() && spent_arrows[si] as usize == r { si += 1; continue; }
                 if w != r { let a = self.arrows[r].clone(); self.arrows[w] = a; }
                 w += 1;
             }
@@ -1030,7 +1089,8 @@ impl Sim {
     fn resolve_splash_one(&mut self, m_idx: usize) {
         if self.absplash <= 0 { return; }
         let abradius = 50.0 + self.save.sk(10) * 2.5;
-        let mut to_kill = Vec::new();
+        self.tokill_scratch.clear();
+        let mut to_kill = std::mem::take(&mut self.tokill_scratch);
         for mi in [m_idx] {
             let (m_x, m_y, m_hpx, m_kb, m_boss_some, m_recoil, m_hp) = {
                 let mon = &self.monsters[mi];
@@ -1069,10 +1129,11 @@ impl Sim {
                 if self.absplash <= 0 { break; }
             }
         }
-        for mi in to_kill.into_iter().rev() {
+        for mi in to_kill.iter().rev().copied() {
             let mp = (self.monsters[mi].x + 300.0) / 300.0;
             self.monster_death(mi, mp, 0.0, 5);
         }
+        let mut tk = to_kill; tk.clear(); self.tokill_scratch = tk;
     }
 
     fn do_knockback(&mut self, mi: usize) {
@@ -1575,12 +1636,12 @@ impl Sim {
     pub fn ascend_cancel(&mut self) {
         self.phase = Phase::Menu;
     }
-    pub fn nag_text(&self) -> String {
+    pub fn nag_text(&self) -> &'static str {
         if self.nag_page == 4 {
             const S: [&str; 27] = ["", "Are you sure?", "You DON'T want to reset your BP to 200?", "I think you misclicked there.", "...And again.", "No? Alright, just checking. So...", "No reset, huh?", "Why don't you want to? 200 BP is still a lot.", "You can still be powerful! Just, not as much as before.", "Look, I'll eventually add more high-level missions.", "Which will be challenging enough for MORTALS to enjoy.", "If you don't click the green button, it'll be boring for you.", "You may as well be playing Red Snerg Rush then.", "Look, I'll make it worth your while if you reset your BP.", "I'll even throw in a badge!", "A *secret* badge. There aren't a lot of those.", "You don't want a secret badge?", "SECRET badge. You probably don't even have any yet!", "They have their own special menu. It's really cool.", "Last chance if you want that badge...", "And gone. Sorry. No badge for you. But you can still reset now.", "Alright, I lied. You can still have the badge.", "But this is seriously your only chance to get it.", "And I said seriously. That means I'm not lying.", "You're determined not to reset your BP, huh?", "Well, this is your LAST CHANCE to make the RIGHT choice.", "If you regret it later, don't say I didn't warn you..."];
             let n = self.nag_num.clamp(0, 26) as usize;
-            if n == 0 { "So, what'll it be?".to_string() } else { S[n].to_string() }
-        } else { String::new() }
+            if n == 0 { "So, what'll it be?" } else { S[n] }
+        } else { "" }
     }
     pub fn ascend(&mut self, bonus: [f64; 5]) {
         // DefineButton2_1646 (bonuspoint==0 gate handled by shell)
@@ -1857,10 +1918,10 @@ mod tests {
         sim.view_badges();
         assert!(sim.save.badge("75"));
         let snap = sim.badge_seen_snapshot();
-        assert!(!snap.get("75").copied().unwrap_or(false), "first view: unseen (frame3)");
+        assert!(!snap[75], "first view: unseen (frame3)");
         assert!(sim.save.badge_seen.get("75").copied().unwrap_or(false), "marked seen by the load");
         let snap2 = sim.badge_seen_snapshot();
-        assert!(snap2.get("75").copied().unwrap_or(false), "second view: seen (frame2)");
+        assert!(snap2[75], "second view: seen (frame2)");
         // 100th view -> badge76
         let mut sim = Sim::new(Save { lastver: 122.0, badgeviews: 99.0, ..Default::default() });
         sim.view_badges();
@@ -2105,7 +2166,7 @@ mod tests {
         let save = Save { lastver: 122.0, level: 10.0, ..Default::default() };
         let mut sim = Sim::new(save);
         sim.start_mission("1");
-        sim.monsters.push(Monster { id: 999, slot: 0, x: 600.0, y: 235.0, hp: 1000.0, hpx: 1000.0, kb: 5.0, xvel: 1.0, xvela: 1.0, xp: 3.0, fx: 1, link: "greensnail".into(), hurt: 0, recoil: 0, kbdist: 0.0, kbdistp: 0.0, kbdx: 0.0, bossres: None, elite: false, dead: false, alpha: 100.0, scale: 1.0, anim_frame: 1, snail_frozen: false, dims_w: 0.0, dims_h: 0.0, dims_ox: 0.0, dims_oy: 0.0, mask_idx: None });
+        sim.monsters.push(Monster { id: 999, slot: 0, x: 600.0, y: 235.0, hp: 1000.0, hpx: 1000.0, kb: 5.0, xvel: 1.0, xvela: 1.0, xp: 3.0, fx: 1, link: "greensnail", hurt: 0, recoil: 0, kbdist: 0.0, kbdistp: 0.0, kbdx: 0.0, bossres: None, elite: false, dead: false, alpha: 100.0, scale: 1.0, anim_frame: 1, snail_frozen: false, dims_w: 0.0, dims_h: 0.0, dims_ox: 0.0, dims_oy: 0.0, mask_idx: None, mask_frames: None });
         sim.do_knockback(0);
         let m = &sim.monsters[0];
         assert_eq!(m.hurt, 15);
@@ -2129,8 +2190,8 @@ mod tests {
         assert_eq!(sim.save.exptnl, 660.0); // 10*11*12/2
         assert_eq!(sim.save.exptotal, 0.0);
     }
-    fn mk_monster(x:f64,y:f64) -> Monster { Monster { id: 998, slot: 0, x, y, hp: 100000.0, hpx: 100000.0, kb: 0.0, xvel: 0.0, xvela: 0.0, xp: 3.0, fx: 1, link: "greensnail".into(), hurt: 0, recoil: 0, kbdist: 0.0, kbdistp: 0.0, kbdx: 0.0, bossres: None, elite: false, dead: false, alpha: 100.0, scale: 1.0, anim_frame: 1, snail_frozen: false, dims_w: 0.0, dims_h: 0.0, dims_ox: 0.0, dims_oy: 0.0, mask_idx: None } }
-    fn mk_arrow(x:f64,y:f64,rot:f64) -> Arrow { Arrow { id: 501, x, y, xvel: 10.0, yvel: 0.0, dx: 100.0, dxboost: 0.0, st: 1, hangtime: 0.0, iahits: 6, iacrits: 0, hitcounted: false, arrowcode: 5.0, rot } }
+    fn mk_monster(x:f64,y:f64) -> Monster { Monster { id: 998, slot: 0, x, y, hp: 100000.0, hpx: 100000.0, kb: 0.0, xvel: 0.0, xvela: 0.0, xp: 3.0, fx: 1, link: "greensnail", hurt: 0, recoil: 0, kbdist: 0.0, kbdistp: 0.0, kbdx: 0.0, bossres: None, elite: false, dead: false, alpha: 100.0, scale: 1.0, anim_frame: 1, snail_frozen: false, dims_w: 0.0, dims_h: 0.0, dims_ox: 0.0, dims_oy: 0.0, mask_idx: None, mask_frames: None } }
+    fn mk_arrow(x:f64,y:f64,rot:f64) -> Arrow { Arrow { id: 501, x, y, xvel: 10.0, yvel: 0.0, dx: 100.0, dxboost: 0.0, st: 1, hangtime: 0.0, iahits: 6, iacrits: 0, hitcounted: false, arrowcode: 5.0, rot, rot_sin: rot.to_radians().sin(), rot_cos: rot.to_radians().cos() } }
     #[test]
     fn tick_order_hit_before_walk_kb_accounting() {
         // SWF 1378: kb move -> hitTest -> x-=xvel. KB damage this tick must leave
@@ -2206,14 +2267,14 @@ mod tests {
         let mut sim = Sim::new(save);
         sim.start_mission("1");
         sim.monsters.clear();
-        sim.monsters.push(Monster { id: 998, slot: 0, x: 400.0, y: 235.0, hp: 100000.0, hpx: 100000.0, kb: 0.0, xvel: 0.0, xvela: 0.0, xp: 3.0, fx: 1, link: "greensnail".into(), hurt: 0, recoil: 0, kbdist: 0.0, kbdistp: 0.0, kbdx: 0.0, bossres: None, elite: false, dead: false, alpha: 100.0, scale: 1.0, anim_frame: 1, snail_frozen: false, dims_w: 0.0, dims_h: 0.0, dims_ox: 0.0, dims_oy: 0.0, mask_idx: None });
+        sim.monsters.push(Monster { id: 998, slot: 0, x: 400.0, y: 235.0, hp: 100000.0, hpx: 100000.0, kb: 0.0, xvel: 0.0, xvela: 0.0, xp: 3.0, fx: 1, link: "greensnail", hurt: 0, recoil: 0, kbdist: 0.0, kbdistp: 0.0, kbdx: 0.0, bossres: None, elite: false, dead: false, alpha: 100.0, scale: 1.0, anim_frame: 1, snail_frozen: false, dims_w: 0.0, dims_h: 0.0, dims_ox: 0.0, dims_oy: 0.0, mask_idx: None, mask_frames: None });
         sim.killcount = 1.0;
         // arrow at top-left corner of sprite bitmap (transparent px (1,1)): screen (401,229)
-        sim.arrows.push(Arrow { id: 501, x: 401.0, y: 229.0, xvel: 10.0, yvel: 0.0, dx: 100.0, dxboost: 0.0, st: 1, hangtime: 0.0, iahits: 6, iacrits: 0, hitcounted: false, arrowcode: 5.0, rot: 0.0 });
+        sim.arrows.push(Arrow { id: 501, x: 401.0, y: 229.0, xvel: 10.0, yvel: 0.0, dx: 100.0, dxboost: 0.0, st: 1, hangtime: 0.0, iahits: 6, iacrits: 0, hitcounted: false, arrowcode: 5.0, rot: 0.0, rot_sin: 0.0, rot_cos: 1.0 });
         sim.resolve_hits();
         assert_eq!(sim.save.mhit, 0.0, "transparent corner must miss");
         // arrow at body center px (20,15): screen (420,243) must hit
-        sim.arrows.push(Arrow { id: 502, x: 420.0, y: 243.0, xvel: 10.0, yvel: 0.0, dx: 100.0, dxboost: 0.0, st: 1, hangtime: 0.0, iahits: 6, iacrits: 0, hitcounted: false, arrowcode: 10.0, rot: 0.0 });
+        sim.arrows.push(Arrow { id: 502, x: 420.0, y: 243.0, xvel: 10.0, yvel: 0.0, dx: 100.0, dxboost: 0.0, st: 1, hangtime: 0.0, iahits: 6, iacrits: 0, hitcounted: false, arrowcode: 10.0, rot: 0.0, rot_sin: 0.0, rot_cos: 1.0 });
         sim.resolve_hits();
         assert_eq!(sim.save.mhit, 1.0, "body center must hit");
     }

@@ -4419,3 +4419,792 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   retention makes end-of-bench RSS noisy, not used).
   hs-app binary: 9.7M before -> 8.9M after unstripped; stripped 8.2M -> 8.0M
   (-0.2M). upload_full/scenarios are CPU memcpy proxies, not wgpu queue time.
+- Continuation 689 (2026-12-11): FIND-ONLY optimization round (no code changes
+  except this ledger). Measured rerun (n=12): render_static 9.08ms,
+  render_combat 4.58ms, pack_load 84.8ms confirms cont688 magnitudes.
+  Double-hash blit: Renderer::blit/blit_aniso (hs-render lib.rs:1084-1090)
+  still take &str; AssetPack::rect(sprite_id) hashes the name per call
+  (hs-assets:204-220) on 44 pack.rect/blit call sites - dense table exists
+  but name->id hash remains. Cache u16 ids as constants at call sites or
+  intern names once per render. Parity: exact (same rects).
+  format! remains in render paths: 63 sites in hs-render, incl. stats panel
+  (~15 format! per render, lib.rs:1270-1285) - reusable String scratch via
+  fmt::Write preserves apply_commas/fmt_as2f byte parity. Parity: exact.
+  draw_text_wrapped (1857-1872) is O(n^2): format! candidate + text_width
+  full-line rescan per word; only callers are 2 ascend-nag strings
+  (1703-1704) - incremental word-width accumulation is bit-safe if kern
+  pairs at word boundaries are handled (space kern). Parity: exact w/ care.
+  draw_nag_records (1875-1888): chars().collect + per-segment String collect
+  + trim_end rescan; nag pages only. Low yield, exactness easy.
+  stroke_fill_rect/fill_rect_cov/stroke_rect_cov (295-363): per-pixel
+  3x cov() with f32 min/max chains and .round() per channel; interior
+  pixels cov==1 handled only via fill_rrect solid runs, not these rect
+  fills (combat bars, stats panel). Interior-run dispatch (cov==1 rows ->
+  fill_rect) is exact-analytic. Parity: exact if cov==1.0 tested in f32.
+  blit_rotated_cx (569-609): sin_cos per arrow per frame + hypot/fold bbox
+  per call + sample_poly per dest pixel in rad_box square (corners of the
+  box are mostly rejected after inverse-rotate). Cache rotated bbox per
+  (rect,rot-bucket) is NOT bit-safe (rot is f32 continuous); bigger dest
+  box -> tighter oriented bbox via corner transform (same float ops order
+  as blit_affine 612-645) shrinks loop area. Parity: exact if bbox only
+  ever widens vs current.
+  resolve_hits_one (sim.rs:905-1010): arrows.iter().position(|a| a.id==aid)
+  per hit (O(A) per hit) + spent_arrows.contains linear scan in compaction.
+  Index-carrying scratch (id+index pairs, indices stable within the pass
+  since arrows only shrink in compaction) removes both. SWF order unchanged.
+  Parity: exact.
+  pack_load 86ms: atlas PNG decode dominates (1.7MB -> 41MB RGBA to_vec at
+  hs-assets:126,140,152-155,166-169: fonts copied twice - FontArc::try_from_vec
+  AND retained Vec<u8> fields font/font_bold/... still populated). Drop the
+  retained byte Vecs when arcs exist (Renderer already prefers arcs) saves
+  ~1.5MB copies + parse time. Embedded path also include_bytes!-duplicates
+  atlas in .rodata (unavoidable without mmap/lazy embed). Parity: exact.
+  frame() clone-on-hit (hs-assets:184-195): every paint of a cached bg
+  clones 768KB (blit_frame_bg callers: every panel render). A
+  decode-into-caller-buffer API (frame_into) removes the clone; frame()
+  stays for compat. Parity: exact.
+  Web blit: full-canvas putImageData still the fallback path when dirty
+  band absent (hs-web); Reflect dirty-rect exists cont686 - verify band
+  is always Some after first frame (panel-change full_upload forces full).
+  Native: queue.write_texture per band (hs-app:455-472) - fine; no change.
+  Branch: all other hs-* crates unchanged this round.
+- Continuation 690 LOOP2 (find-only): text pipeline. (a) draw_field_slot
+  still does layout_width_only + layout_line = 2 cmap/kern/advance passes
+  per line (lib.rs:1039-1070); alignment needs width BEFORE placing, but
+  width arithmetic (device-gid kern) differs from caret arithmetic
+  (outline-gid kern) bycont686 parity note, so a true single pass must
+  compute BOTH accumulators in one loop. Saves ~1 pass/line (~100 field
+  calls/panel). Parity: exact if both accumulators preserve op order.
+  (b) layout_line bold path calls glyph_id(ch) TWICE per char (gid for
+  outline + advance_gid recompute, ~line 895) plus Regular fallback
+  glyph_id on subset+full; a per-font [u16;128] ASCII GlyphId table built
+  at Renderer::new removes cmap binary search for ASCII (dominant). kern/
+  h_advance are table lookups in owned_ttf_parser already - cmap is the
+  remaining search. Parity: exact (same gid values).
+  (c) ScaledFonts cache is per-call (fresh as_scaled per layout_line/
+  draw_placed_glyphs/layout_width_only inv; as_scaled count 12 sites).
+  Hoist scaled views onto Renderer keyed by (slot,size_bits) in a small
+  RefCell map/array; sizes repeat heavily (13/14/15/16/20/23/25/28).
+  Parity: exact (pure function of font+size).
+  (d) draw_placed_glyphs glyph-cache key includes caret/baseline
+  to_bits -> fractional offsets of moving text (dmg numbers) fragment the
+  cache; exact-phase is required for parity, but cache-hit replay still
+  blends per pixel (pix Vec<(i32,i32,f32)>) - a premultiplied u8 coverage
+  grid replayed via blend_u8-style integer path is NOT exact for f32 cov
+  (Q8 note cont686-687) - owner-gated, listed not recommended.
+  (e) text_width() (980) duplicates layout_width_only logic; only caller
+  is draw_text_wrapped candidate test. Fold into (a) fix.
+  Parity for (a)(b)(c): exact. Confidence: high for (b)(c), med for (a).
+- Continuation 691 LOOP3 (find-only): blit/sample/blend deep. (a) sample_poly
+  clip_rect does 4 clip_half passes + final copy back into a (b->a memcpy
+  per texel, lib.rs:406-415); ping-pong can end in b by choosing pass count
+  parity (4 passes is even: result in a already? traced: corners->a(1)->
+  b(2)->a(3)->b(4): result in b, copy back needed. Reorder half-planes or
+  ping once with identity first pass for interior texels: texels fully
+  inside footprint (common for >=1x dest pixels) need no clip at all -
+  test corner-inside-all then wgt=texel area 1.0 * overlap... careful:
+  area-weighted sum needs exact clipped area; fully-covered texel area==1
+  only when footprint covers texel fully (all 4 corners inside texel).
+  Fast path: if all footprint corners outside texel on same side skip
+  (already via clip n<3, but 4 passes paid). Parity: exact (same areas).
+  (b) Exact11 path in blit_at_aniso still branches per pixel on
+  alpha==1.0 (lib.rs:470) - hoist to row/run level; opaque texel runs ->
+  copy_from_slice rows (cont686 H9 direct copy exists per pixel in blend_u8
+  but exact11 loop is scalar per pixel with bounds checks vs atlas_w/h).
+  Row-slice copy when texel alpha run is all 255 (precompute per-rect
+  opaque row spans? atlas is static: precompute opaque-run table at pack
+  build, memory ~ atlas rows). Parity: exact.
+  (c) blend()/blend_u8() call idx() per pixel: bounds + dirty-band update
+  per pixel (lib.rs:143-151). Callers iterating rows know y; a row-cursor
+  API (blend_row_span) marks dirty once per row. Many blend sites are
+  per-pixel random-access (glyphs) - only blit loops benefit. Parity:
+  exact (same writes, dirty superset maintained per row).
+  (d) blit_cxform f() recomputed per channel per pixel with i32 div /256
+  (lib.rs:540, ~2 sites) - mult/256 is shift for power-of-two? /256 on
+  i32 truncates toward zero = >>8 only for non-negative; src>=0 but m can
+  be negative (mult -255 stamps): (src*m)/256 vs (src*m)>>8 differ for
+  negative numerators by up to 1 -> NOT exact, keep div or verify ranges.
+  Listed as investigated-rejected.
+  Empty otherwise: rnd() already vectorizable; sample_poly stack buffers
+  already zeroed per texel (ba/bb init 9*8B - could be uninit but clip
+  writes before reads; minor).
+- Continuation 692 LOOP4 (find-only): hs-core sim deep. Tick allocs left:
+  missed:Vec<u32> per tick (sim.rs:805), expired:Vec<f64> per tick (:831),
+  to_kill:Vec per splash call (:1033), monsters/dmgnums retain closures
+  (:797,:841) - all movable to Sim scratch like hit_scratch (cont686).
+  Retain predicates are NaN-sensitive (cont357: !(hp>0)) - scratch swaps
+  must preserve exact predicate text. Parity: exact.
+  try_spawn allocates link.to_string() per spawn (:862) + refresh cache;
+  Monster.link is String only for mask fallback when dims cached at spawn
+  + DEATH path (monster_death reads link? grep: do_knockback zakum check,
+  splash zakum) - link could become &'static str from slot defs
+  (slots store link:&str? spawna.link type check needed) removing alloc.
+  rot recomputed with atan()+div per arrow per tick (:802): yvel/xvel atan
+  is SWF behavior (a.rot float) - cache not possible without changing
+  values; sin_cos in render/hit recomputes from rot - arrow could cache
+  (cos,sin) alongside rot at integrate time (same libm values, computed
+  once). Parity: exact if same atan input; sin_cos caching is exact.
+  boss_hp_last find() per tick when bossfight (:818) - boss monster ref
+  could be cached by id at spawn; walk-boss spawn site sets flag.
+  finish_mission: missionid.clone() (:1136) only on new score - negligible.
+  dmg_stack/dmg_crits HashMap<i64,f64> per dmgnum push/expire: keys are
+  arrowcodes (small ints) - Vec-indexed by code if bounded? codes are
+  arrowcode floats (shot counter?) - check range before proposing; likely
+  small. Parity: exact. Confidence med.
+- Continuation 693 LOOP5 (find-only): assets/pack/startup. SpawnSlot.link
+  is &'static str literals (data.rs:21-30, empty_slot link:"") so
+  Monster.link:String + to_string() per spawn is pure waste; &'static str
+  field removes alloc (LOOP4 item confirmed feasible). Parity: exact.
+  build() copies: fonts to_vec x8 (FontArc::try_from_vec(font.to_vec())
+  + retained font fields font.to_vec()... lib.rs:152-169) - FontArc owns
+  its bytes; retained Vec<u8> font fields consulted only in Renderer
+  fallback when arc is None (lib.rs:728-739). When arc parses, drop
+  retained copies (~1.5MB, parse unchanged). When arc fails, keep bytes
+  for fallback parse. Parity: exact.
+  rects HashMap AND rects_by_id both retained + cloned Vec<Rect> per
+  sprite (lib.rs:148-151): rects map needed only for manual/test packs
+  and rect() fallback when sprite_ids empty. Built packs could drop the
+  String map after id assignment (sprite_id() lookup still needs the
+  name->id map, but Vec<Rect> payload needn't duplicate). Saves manifest
+  payload duplication (~115 sprites). Parity: exact.
+  manifest parse: serde_json from_slice on 39KB fine; atlas decode_png
+  1.7MB->41MB dominates pack_load (84.8ms). PNG decoder is png crate
+  (fdeflate). Options: none bit-exact-safe beyond current (parallel
+  decode of frames already lazy). Frame PNGs to_vec at build (363KB)
+  trivial. Embedded path: include_bytes atlas in .rodata + decode at
+  first load; lazy-atlas (decode on first blit) would cut cold start but
+  first-frame hitch; NOT recommended without measurement. Listed.
+- Continuation 694 LOOP6 (find-only): hs-app shell. draw() (lib.rs:421-508)
+  allocates a TextureView + CommandEncoder per presented frame and calls
+  write_buffer for the 8-f32 uniform every frame; view/encoder reuse is
+  wgpu-idiomatic (encoder is consumable, view cacheable per frame texture).
+  Expected gain: small (driver-side); parity: N/A (GPU path, pixels same).
+  frame.present() AFTER queue.submit is correct order.
+  hit_test called 3x per RedrawRequested in combat-adjacent paths (lib.rs:
+  233 move, 253 press, 614+625 post-render popup+hover) - post-render pair
+  can fuse: one pass returning (spend_skill_n, any_hit). hit_test clones
+  UiAction on hit (hs-render:107) - StartMission(String) clone per hover
+  frame; &'static/i32 mission idx already noted cont686 H13 partially -
+  remaining String payload is the clone cost. Parity: exact.
+  about_to_wait Poll spin when scene_dirty: while popup settling renders
+  chain Poll->request_redraw->render->settle; bounded (1-2 frames).
+  Resumed creates window+surface synchronously on main thread - startup
+  hitch only, not per-frame. ensure_surface present mode default Fifo
+  (vsync) - correct for 30Hz gating; Mailbox would busy-present, rejected.
+- Continuation 695 LOOP7 (find-only): hs-web. blit() builds a FULL
+  ImageData every presented frame (768KB copy by browser) even for band
+  uploads - dirty-rect win is compositing only (comment acknowledges).
+  Persistent ImageData over wasm memory is fragile (memory.grow detaches,
+  cont686) - safe variant: reuse one ImageData and rewrite its backing
+  via Uint8ClampedArray.set(fb.pixels[band]) per frame still copies band.
+  True saving requires putImageData sub-rect from ImageData created over
+  the band slice only (new_with_u8_clamped_array_and_sh on the subslice
+  with width W, height band_h): allocation shrinks to band. Measure in
+  browser before adopting. Parity: canvas pixels identical.
+  rAF closure: Reflect get for putImageData + console per band upload -
+  cache JsValue Function once in State. Cheap, exact.
+  Prof::new does 3 Reflect gets once - fine. store_save on pagehide
+  synchronously serializes (~6us bench) - fine.
+  Tick loop cap n<5 + debt drop mirrors native. No other hot path:
+  pointer handlers hit_test per event (event-rate, not frame-rate).
+- Continuation 696 LOOP8 (find-only): memory/RAM. Retained after pack_load
+  (RSS 81.8MB measured): atlas RGBA 41,181,184B dominates and is required
+  (random-access texels). Font byte Vecs retained alongside FontArcs
+  (LOOP5): font+font_bold+font_full+font_bold_sub ~1.5MB duplicated
+  (arcs own copies via try_from_vec(font.to_vec())). Drop retained Vecs
+  when arc parse succeeds; keep only on parse-failure fallback path.
+  rects:String map payloads duplicate rects_by_id (LOOP5) - drop after
+  id build for built packs (fallback only for manual packs). frames:Vec
+  empty-but-present field - zero cost. frame_cache 1 slot 768KB fine.
+  Glyph cache: capped at 20,000 entries with clear() (lib.rs:965 area) -
+  each entry Vec<(i32,i32,f32)>; worst-case resident ~20000 * avg glyph
+  pix (say 200 * 12B) ~ 48MB theoretical, realistic far less; clear-all
+  causes hitch when hit. LRU-ish segmented cap (clear half) or size-bounded
+  eviction is behavior-neutral (cache is pure). Parity: exact.
+  Embedded builds: include_bytes duplicates atlas+frames+fonts in .rodata
+  (file size, not RAM after decode) - mobile APK already ships assets/
+  files on disk too (check /tmp APK layout: assets/ + lib) - embedded
+  copy may double-ship on Android; verify APK contents before proposing
+  removal (mobile load path: disk-first via pack_dir? Android asset
+  manager path differs - AUDIT NEEDED, not claimed).
+  fb.pixels.clone() 1 site (tests). Layout scratch reused. No leak found.
+- Continuation 697 LOOP9 (find-only): compiler/binary. wasm: no
+  -C target-feature=+simd128/+bulk-memory anywhere (.cargo/config.toml
+  has android/windows linkers only). wasm32-unknown-unknown default has
+  mutable-global/bulk-memory off in older rustc defaults; simd128 for
+  blend/fill loops is the known candidate - REQUIRES bench in browser
+  (headless node wasm simd run possible) and parity re-dump. Size/cpu
+  both may improve; risk: older Safari. Owner-gate by target audience.
+  panic=abort per-target (mobile/web shipping): hs-web catch_unwind in
+  rAF loop (lib.rs:482) DEPENDS on unwind - abort would break panic
+  surfacing (title HS PANIC). Native desktop could abort-ship for size
+  (-unwind tables) but loses backtraces; measured hs-app 8.9M unstripped
+  includes debug info? release debug=0 default - size delta small.
+  Listed, low priority.
+  PGO: no profile data in repo; [profile.profiling] now exists for
+  simpleperf. -Cprofile-generate/use on dump_panels workload is a
+  one-time experiment (macOS bench binary) - expected small (already
+  ThinLTO). Listed unmeasured.
+  strip = "symbols" in release profile: dist binaries built unstripped
+  then stripped copies measured identical need; adding strip to profile
+  shrinks shipped artifacts directly (8.9M->~8.0M measured stripped).
+  Parity: N/A. Safe, do at next artifact build.
+  lto=fat vs thin: thin chosen for build time; fat experiment unmeasured.
+  -C target-cpu=native: REJECTED (distribution).
+- Continuation 698 LOOP10 (find-only): render_static 9.08ms remainder
+  anatomy (no new bench harness; static counts + prior profile_bench).
+  Per Menu render: blit_frame_bg copies 768KB RGBA (memcpy ~0.05ms) +
+  frame() cache-hit CLONE 768KB (LOOP8 item; ~0.05ms) + hub: ~15
+  draw_field (2 cmap passes each, LOOP2a/b) + grade blit_aniso per
+  mission row (scaled -> sample_poly per dest px, LOOP1/3 separable
+  is owner-gated) + battlebtn exact11 rows (LOOP3b) + stats pills
+  fill_rrect x2/row (1259,1264) + stroke_fill_rect scoredisp.
+  Biggest remaining exact lever: LOOP2a single-pass layout (text is
+  ~100 field calls across panels; Menu ~15 + stats ~15).
+  Second: grade/battlebtn rows are the only scaled blits on Menu -
+  sample_poly stack path already; separable ox*oy remains owner-gated
+  (cont686 verdict). Third: frame_into clone removal (LOOP8).
+  render_combat 4.58ms: arrows blit_rotated_cx (LOOP1#3 bbox) +
+  monsters exact11/scaled + dmgnums draw_field per number (format! per
+  number, cached glyphs after first) + cov bars (LOOP1#2 interiors).
+  No new mechanism found this loop beyond LOOP1-3 items; counts as
+  NONEMPTY (anatomy) but no NEW candidate IDs minted.
+- Continuation 699 LOOP11 (find-only): save/serde + long-tail panels.
+  save_serialize measured 5.7-6.1us (cont688) - already negligible;
+  93 pub fields, 4 HashMaps. No candidate (file write dominates and is
+  edge-triggered since cont686). Save/load at boot: serde parse of ~93
+  fields trivial vs pack_load 85ms. NON-candidate, recorded.
+  Panels never bench-measured individually: Shop(1420), Curiosity(1474),
+  Options(1547), Badges(1812), SecretBadges, TotalStats, AscendNag/Alloc,
+  Results(1890), Credits, DeleteConfirm. render_results/combat already
+  partially covered by profile_bench (Menu+Combat only). Adding per-panel
+  scenarios to profile_bench is a MEASUREMENT candidate (find-only round
+  lists it, implementation deferred): expected outliers = Badges (83
+  cards loop with format!/#{} per card) and Shop (51 bow rows?).
+  Candidate ID: NEW-11a add panel scenarios to profile_bench (no parity
+  relevance; harness only). Parity: exact.
+  render_badges loops all badges with format! per title (1842,1849) -
+  LOOP1 format item covers. Options digit keys: draw each frame?
+  quick grep shows keycap blit_affine per digit row - LOOP3 area.
+- Continuation 700 LOOP12 (find-only): allocation-pattern audit. Hot-path
+  Vec::new() remainder is mostly tests (lib.rs:2191+ fixtures) - only
+  production sites: glyph pix Vec (959, cache-miss only, amortized),
+  render() zones Vec (1115, compat wrapper; shells use render_into).
+  save.rs format! x48 are skill-desc strings built on hover/levelup
+  paths (save.rs:447-516) - called per frame while skills panel shows
+  hover? skill_popup calls per render potentially; LOOP1 format item
+  covers via scratch. render zones Vec::new in render() - dump tools
+  only; shells fine.
+  Dependencies: hs-app pulls wgpu 24 + winit (dominant binary), no fat
+  deps in hs-core/render (ab_glyph, serde_json minimal). No new ID.
+  EMPTY-leaning: no production allocation site found that is per-frame
+  AND uncached beyond LOOP1-4 lists. Counted as loop with NO new IDs
+  (streak 1 if next loops also empty; current loop itself found only
+  confirmations).
+- Continuation 701 LOOP13 (find-only): startup path. default_app():
+  AssetPack::load() (85ms: atlas decode dominates) -> Renderer::new
+  (Arc clones, ~0) -> Sim::new (migrate+recompute, trivial) ->
+  load_save JSON parse. Window/surface/GPU init in resumed() after.
+  No parallelization candidate that's bit-safe: atlas decode is single
+  PNG stream; frame PNGs disk reads serial in load_from_disk (17 small
+  reads, ~363KB, negligible vs decode). pack_dir() disk probe order
+  could stat-walk on bad cwd (dev only). Suspending: store_save sync.
+  NO NEW IDs. Streak: loops 12-13 empty of new IDs (2/10).
+- Continuation 702 LOOP14 (find-only): transcendentals. Hot sites:
+  arrow rot atan per arrow-tick (sim.rs:803) - required SWF value,
+  cannot cache across ticks (vel changes); sin_cos per arrow-monster
+  pass after reject (244) already LOOP4-cached-trig candidate (compute
+  at integrate, store (cos,sin) on Arrow: same libm result, exact).
+  powf in crit bonus (951): exponent is (5-iahits) small int range
+  [-1..5] - powf(x, n_small) vs repeated mul: NOT bit-identical in
+  general (libm powf correctly rounded vs iterated mul rounding).
+  -0.65^k table lookup (precomputed powf values at boot in the same
+  process via powf) IS bit-identical (same function, same inputs,
+  evaluated once). Candidate NEW-14a: boot-time [f64;7] table for
+  0.65f64.powf(k) k in -1..=5 (iahits range check needed; iahits can
+  exceed? pierce arrows iahits starts 6 decrements - range [-1,5]
+  seen; guard fallback to powf outside). Hits only on crit rolls.
+  hypot in blit_rotated_cx bbox (576): 4 hypot per arrow per frame -
+  LOOP1#3 oriented bbox removes it. fill_rrect sqrt only on AA arc
+  (cont686 cull). points.powf(0.72) mission-end only. ln recompute
+  stats only. NEW-14a only; streak reset to 0 nonempty... wait: NEW-14a
+  is a genuine new ID (powf table) - streak resets (0/10).
+- Continuation 703 LOOP14-note (find-only correction): NEW-14a exponent
+  range tightened: iahits starts 6 (sim.rs:503), decremented before the
+  crit powf (:948-951) so exponent (5-iahits) in [-1..=4] for first hits;
+  non-pierce arrows are spent after 1 hit (iahits 5) but crit powf still
+  evaluated. Pierce arrows spend at iahits<=0 so exponent max 5 only if
+  a hit lands exactly at iahits 0->-1... spent check after; table range
+  [-1..=5] with powf fallback outside covers all reachable states.
+  No new ID minted (refinement only, streak unchanged 0/10 post-14a).
+- Continuation 704 LOOP15 (find-only): number formatting. fmt_as2/
+  fmt_as2f duplicate logic (save.rs:530 vs render:2118) but both cheap
+  (one format!). Real remaining: apply_commas called per render in
+  combat Points (2034) + results (1897-1905): allocates String per call;
+  format_commas_into scratch (LOOP1) covers. skill_cells_for_tab
+  returns Vec per call (2161) x2 loops per skills render (1331,1352):
+  static tables as slices [(usize,i32,i32)] const - zero alloc, exact.
+  NEW-15a: const slice tables for skill cells. hunter_frame_of counts
+  (0..10).filter per combat render - trivial. outside_text returns
+  String from match on literals - &'static str variant (callers?)
+  negligible. NEW-15a only new ID; streak 0/10.
+- Continuation 705 LOOP16 (find-only): monster_masks. mask_hit_indexed
+  does index().get + frames[..] + DATA_OFF.get() per pixel (arrow has 66
+  px tested per pair worst case). Hoist (frames slice, data_off) into
+  per-Monster cached fields at spawn (mask_idx exists; add frame tuples
+  pointer?) - Entry is &'static via OnceLock so caching
+  Option<&'static Entry> on Monster is sound after first index() call.
+  Per-hit saving: 2 OnceLock atomics + bounds. Small but hot in dense
+  combat. Parity: exact. NEW-16a.
+  btnstates/bg svg assets: analysis-only, not shipped. data_generated
+  tables static. No other ID this loop.
+- Continuation 706 LOOP17 (find-only): APK double-ship CONFIRMED.
+  hunterstory.apk assets/ holds atlas.png (1,744,372B) + 3 fonts
+  (1,524,220B) + 17 frames (~363KB) + manifest, AND libhs_mobile.so
+  (11M) embeds the same pack via include_bytes (hs-assets:272-296,
+  ~3.69MB in .rodata). Android load path: AssetPack::load() tries disk
+  pack_dir (won't exist in APK sandbox as files) then embedded() -
+  so on-device the assets/ copies are DEAD WEIGHT unless a reader for
+  APK assets exists (grep AAsset in hs-assets: none; AAssetManager
+  symbols come from winit/android-activity). Removing assets/ from APK
+  saves ~3.69MB uncompressed (~26% of APK payload). Caveat: verify no
+  other consumer (icon? no). Parity: pixels exact (embedded == assets).
+  NEW-17a. macOS .app Resources/assets/pack is the disk path - keep.
+  iOS: no .app packaging yet (link blocked, cont687).
+- Continuation 707 LOOP18 (find-only): debug/env surface. No stray
+  println/eprintln/dbg in library crates (only HS_PROFILE gated logs +
+  env overrides HS_SAVE_DIR/HS_ASSET_DIR read once at startup). env
+  var reads: HS_PROFILE + HS_PROFILE_OVERLAY per Prof::new (startup
+  only). No per-frame env/syscall. debug_assert count small.
+  NO NEW IDs. Streak remains 0/10 (LOOP18 empty itself; NEW IDs in
+  14/15/16/17 reset streak each time - current streak counts loops
+  since LOOP17: this is the first empty loop after LOOP17).
+- Continuation 708 LOOP19 (find-only): input/zones. hit() is 4 compares;
+  hit_test rev scan is fine (zone counts <= ~100). UiAction::clone on
+  hit: payloads are mostly Copy (Panel, i32, bool) except
+  StartMission(String) - LOOP6 item already covers (mission idx).
+  No new spatial-index need at these counts. NO NEW IDs (streak 2/10).
+- Continuation 709 LOOP20 (find-only): rng/time. Sim rng is xorshift64*
+  inline (sim.rs:307-314), zero alloc, deterministic. One
+  SystemTime::now in save.rs:145 (seed path presumably, boot/claim
+  only - check caller if optimizing; not per-frame). No thread_rng/
+  getrandom. NO NEW IDs (streak 3/10).
+- Continuation 710 LOOP21 (find-only): tooling gaps already covered by
+  NEW-11a (per-panel bench scenarios). hs-web has no headless bench
+  (browser-only) - measurement candidate only via HS_PROFILE in browser
+  (exists). Criterion not adopted (no new deps policy implicit).
+  NO NEW IDs beyond NEW-11a (streak 4/10).
+- Continuation 711 LOOP22 (find-only): constants/casts. W/H consts used;
+  186 cast sites mostly necessary (index math). No magic-number scent
+  beyond SWF-parity literals already ledgered. NO NEW IDs (streak 5/10).
+- Continuation 712 LOOP23 (find-only): linear scans. MISSIONS.find per
+  mission_by_key (sim.rs:318) - called on start_mission/unlock checks,
+  not per frame; X1 slot finds (339-348) similar. Render hub already
+  indexes get(mid-1) with find fallback (1159) but allocates
+  mid.to_string() in the predicate - LOOP1 covers the string; index
+  direct is done. monster_dims find (1735) is spawn-time fallback only
+  (cached path hot). boss find per tick already LOOP4. NO NEW IDs
+  (streak 6/10).
+- Continuation 713 LOOP24 (find-only): scheduling/idle. Native already
+  WaitUntil (hs-app about_to_wait cont686); web rAF always schedules
+  (browser-imposed, cannot sleep; body cost when idle = Prof branch +
+  acc math ~ns). No busy-wait found. NO NEW IDs (streak 7/10).
+- Continuation 714 LOOP25 (find-only): recompute frequency. recompute_
+  menu/stats called on OpenPanel actions and Sim::new only (hs-app:174,
+  hs-web:113) - not per frame. NO NEW IDs (streak 8/10).
+- Continuation 715 LOOP26 (find-only): hashmaps. Remaining: glyph_cache
+  (LOOP8 eviction), sprite_ids name->u16 (LOOP1#1 id constants),
+  dmg_stack/crits (LOOP4), Save maps (LOOP11 noop), pack rects map
+  (LOOP5). No new map found. NO NEW IDs (streak 9/10).
+- Continuation 716 LOOP27 (find-only): badge snapshot. badge_seen_
+  snapshot() clones the whole badge_seen HashMap on panel entry
+  (sim.rs:546) + k.to_string() per visible card; badge_high() loops
+  1..=86 with k.to_string() per id (572). Panel-entry-only, not
+  per-frame. Static-key variants exist elsewhere (LOOP1 patterns);
+  snapshot could be a Vec<bool> indexed by badge id (x1..x4 separate)
+  - representation change touching save serde? No: snap is sim-only
+  (not serialized). Exact. NEW-27a (low priority, entry-only).
+  This loop is NONEMPTY -> streak resets to 0/10.
+- Continuation 717 LOOP28 (find-only): panel-entry fns. view_badges/
+  badgemenutest run on entry only; badge_high to_string loop already
+  noted LOOP27. enter_* fns are trivial resets. NO NEW IDs (streak 1/10).
+- Continuation 718 LOOP29 (find-only): input handlers. CursorMoved sets
+  scene_dirty unconditionally (render gated 30Hz by about_to_wait, so
+  move flood coalesces to <=30 renders/s; hover-only moves in Menu still
+  cost a full render per tick-window). Optimization: compare renderer
+  mouse cell vs last rendered hover state before scene_dirty - hover
+  pixels change only when hit zone changes (skills popup) or cursor
+  sprite draws (combat cursor). Menu panels: cursor position affects
+  pixels only via hover states in zones (skill cells, shop buy hover,
+  alloc hover...). Gate: dirty only if hovered zone identity changes.
+  Parity: exact if hover-dependent draws enumerated (popup latch already
+  tracked). NEW-29a (medium confidence - enumeration risk). Streak reset.
+- Continuation 719 LOOP30 (find-only): coordinate mapping. to_game()
+  recomputes scale/ox/oy per call (native per move event; web cached
+  rect exists cont686 but still recomputes scale per event - trivial
+  f64 ops, event-rate not frame-rate). Cache (scale,ox,oy) on resize
+  in both shells. NEW-30a (tiny). Streak reset.
+- Continuation 720 LOOP31 (find-only): dyn/trait surface. Only migrate
+  rng dyn FnMut (boot path, negligible). No Rc cycles in hot crates.
+  NO NEW IDs (streak 1/10).
+- Continuation 721 LOOP32 (find-only): threading. Entire game single-
+  threaded (correct for parity/determinism; wgpu owns GPU threads).
+  Parallel render/sim would break bit-parity ordering guarantees for
+  negligible gain at 640x300 (renders 4.6-9.1ms single core). REJECTED
+  by design, recorded. NO NEW IDs (streak 2/10).
+- Continuation 722 LOOP33 (find-only): capacity mgmt. Zones Vec clears
+  per render (capacity retained - good). layout_scratch retained.
+  hit/spent scratch retained (cont686). Glyph pix Vec::new per cache
+  miss (amortized). dmgnums grows/shrinks naturally. No shrink-to-fit
+  churn found. NO NEW IDs (streak 3/10).
+- Continuation 723 LOOP34 (find-only): dead-retention audit. AssetPack
+  .frames retained empty for built packs (compat surface, zero bytes);
+  .font* Vec fields are LOOP5 (drop when arcs parse). No other dead
+  retained payload found in hot crates. NO NEW IDs (streak 4/10).
+- Continuation 724 LOOP35 (find-only): toolchain flags recheck. Workspace
+  opt3+thinLTO+codegen1 (cont686). No target-cpu anywhere (correct).
+  strip not in profile (LOOP9 item). No new flag candidate beyond
+  LOOP9 list (simd128/panic-abort/PGO/fat). NO NEW IDs (streak 5/10).
+- Continuation 725 LOOP36 (find-only): IO paths. store_save: serde to
+  String + fs::write tmp + rename (3 syscalls-ish, edge-triggered).
+  load_save: read_to_string + parse (boot). save_path probes env/dir
+  once per save (fine, edge-triggered). Web localStorage sync (browser
+  cost, edge-triggered). No per-frame IO. NO NEW IDs (streak 6/10).
+- Continuation 726 LOOP37 (find-only): save_path does create_dir_all +
+  2 exists() stats per call (per edge-triggered save + boot load).
+  Cache the resolved PathBuf once (OnceLock) in hs-app. Micro, but a
+  genuine new ID: NEW-37a cache save_path. Parity: exact (same path;
+  caveat: HS_SAVE_DIR env read at first call - same semantics).
+  Streak resets (0/10).
+- Continuation 727 LOOP38 (find-only): pack_dir probes candidates with
+  exists() per load (boot only, hs-assets:300-331) - no candidate
+  beyond noting boot-only. NO NEW IDs (streak 1/10 post-37a).
+- Continuation 728 LOOP39 (find-only): rounding helpers. as_round/
+  as_i/r0/fmt_as2 are thin wrappers; call sites dominate count but each
+  is 1-2 ops after inline. No candidate (already inlined by opt3).
+  NO NEW IDs (streak 2/10).
+- Continuation 729 LOOP40 (find-only): loop bounds audit. Range loops
+  in sim/render are data-driven (arrows/monsters/badges/cells) - no
+  fixed large loops found outside pixel loops already covered.
+  NO NEW IDs (streak 3/10).
+- Continuation 730 LOOP41 (find-only): clamp/min/max audit. ~100 sites,
+  all scalar branches LLVM handles; no vectorizable clamp chain found
+  in pixel loops beyond blend (already rnd-clamped). NO NEW IDs
+  (streak 4/10).
+- Continuation 731 LOOP42 (find-only): logging surface recheck. Shells:
+  only HS_PROFILE eprintln (gated) - no per-frame log. NO NEW IDs
+  (streak 5/10).
+- Continuation 732 LOOP43 (find-only): GPU submit path recheck.
+  1 submit + 1 present per presented frame; headless fallback returns
+  early (no spin). No candidate beyond LOOP6 view/encoder reuse.
+  NO NEW IDs (streak 6/10).
+- Continuation 733 LOOP44 (find-only): web scheduling surface. Single
+  rAF chain; no timers. Canvas fixed 640x300 attribute size (CSS scales)
+  - no resize handler realloc. NO NEW IDs (streak 7/10).
+- Continuation 734 LOOP45 (find-only): web display surface. CSS
+  image-rendering:pixelated upscale (GPU/compositor, nearest) - free.
+  Canvas backing fixed 640x300. No HiDPI backing upscale candidate
+  (would change sampling parity vs native textureSample linear? native
+  shader samples same texture; web pixelated is nearer Flash). NO NEW
+  IDs (streak 8/10).
+- Continuation 735 LOOP46 (find-only): native sampling. Shader does
+  one textureSample per fragment with default sampler (linear?) over a
+  3-vertex fullscreen triangle - GPU cost trivial at 640x300 logical;
+  surface-size dependent only. No candidate. NO NEW IDs (streak 9/10).
+- Continuation 736 LOOP47 (find-only): uniform upload. 32B write_buffer
+  per presented frame (hs-app:443) - trivial; could skip when surface
+  size unchanged (values identical). NEW-47a: write uniform only on
+  resize/configure. Parity: N/A (same uniform values). Streak resets.
+- Continuation 737 LOOP48 (find-only): inline hints. Only nested rnd/ch
+  fns annotated; ThinLTO+opt3 inlines hot fns across crates regardless.
+  flip_rect/blend idx are small - LLVM decides. NO NEW IDs (streak 1/10).
+- Continuation 738 LOOP49 (find-only): test-suite surface. Tests are
+  parity gates (60 core + 36 render + 1 assets); no perf candidate in
+  test code (not shipped). Bench harness exists (profile_bench).
+  NO NEW IDs (streak 2/10).
+- Continuation 739 LOOP50 (find-only): TODO/FIXME sweep. None found in
+  shipped crates (grep clean). NO NEW IDs (streak 3/10).
+- Continuation 740 LOOP51 (find-only): dead-code surface. arrow_shape_
+  hit (sim.rs:222) dead after cont686 trig-split (kept impl, warning only);
+  text_width_bold dead (render:1025). Removing dead fns = size/cleanliness
+  only, no runtime gain (already eliminated by linker). NEW-51a delete
+  dead fns (zero-risk cleanup, not perf). Streak resets.
+- Continuation 741 LOOP52 (find-only): dead_code allows recheck.
+  resolve_hits/resolve_splash batch entries kept for tests (900,1025)
+  - test-only, zero ship cost. arrow_shape_hit/text_width_bold are the
+  NEW-51a removals (no test refs? verified by grep count next round).
+  NO NEW IDs beyond 51a (streak 1/10).
+- Continuation 742 LOOP53 (find-only): NEW-51a ref check. arrow_shape_hit
+  (non-trig) refs: definition only + tests? grep shows sim.rs internal
+  + tests at 2174 use arrow_shape_hit_trig... verify before deletion if
+  implementing. text_width_bold refs: definition only. NO NEW IDs
+  (streak 2/10 post-51a).
+- Continuation 743 LOOP54 (find-only): NEW-51a corrected - arrow_shape_
+  hit HAS test refs (sim.rs:2180-2199 gate) and text_width_bold has a
+  test ref (render:2408). Both must stay (or tests rewritten to _trig/
+  layout_width_only equivalents). Zero runtime cost either way.
+  NO NEW IDs (streak 3/10).
+- Continuation 744 LOOP55 (find-only): tick entry cost. tick() =
+  frame+=1 + pick-icons loop (empty unless picking) + phase dispatch.
+  Menu/Results ticks are ~free (frame counter only) - already gated
+  out of renders by shells. NO NEW IDs (streak 4/10).
+- Continuation 745 LOOP56 (find-only): frame-counter consumers.
+  sim.frame used for combo_frame elapsed (render:2109 area), blink/
+  pick phases - all read-only. No write amplification. NO NEW IDs
+  (streak 5/10).
+- Continuation 746 LOOP57 (find-only): pack.frame(2) per skills render
+  (render:1319) clones 768KB via frame() cache-hit (LOOP8 frame_into
+  covers this site too - skillgrid border restore copies ~1.9k px).
+  NO NEW IDs beyond LOOP8 (streak 6/10).
+- Continuation 747 LOOP58 (find-only): border-ring copy loop (render:
+  1323-1328) is ~1.9k single-px copies with bounds checks per px.
+  Row-slice copy_from_slice per column run would be exact (same bytes)
+  - micro-gain, skills panel only. NEW-58a row-slice ring copy.
+  Streak resets (0/10).
+- Continuation 748 LOOP59 (find-only): fill_button_face recheck. In-place
+  brightness check shipped cont686; function scans face rect per hover
+  render. No new mechanism. NO NEW IDs (streak 1/10 post-58a).
+- Continuation 749 LOOP60 (find-only): border_rect callers. Used by
+  analytic-edge panels only; 4 fill_rect calls each (row-slice copies,
+  cont686). No candidate. NO NEW IDs (streak 2/10).
+- Continuation 750 LOOP61 (find-only): time-based anim reads. Render
+  reads sim.frame for combo elapsed only (LOOP56); no per-frame trig
+  in menu panels. Combat arrows use stored rot. NO NEW IDs (streak 3/10).
+- Continuation 751 LOOP62 (find-only): cost fns per render. bow_cost
+  per shop row (51 rows x match) - arithmetic only, no alloc. Shop
+  panel render cost otherwise LOOP1/11 territory. NO NEW IDs (streak 4/10).
+- Continuation 752 LOOP63 (find-only): bow_cost body. Pure arithmetic
+  match on WEAPONS row - no scan/alloc. NO NEW IDs (streak 5/10).
+- Continuation 753 LOOP64 (find-only): unbounded loops. while sites are
+  bounded by level/digit counts (buy_sp_reset while i<=level; digit
+  entry loops). No spin risk. NO NEW IDs (streak 6/10).
+- Continuation 754 LOOP65 (find-only): nag strings. S: [&str;27] const
+  table (1580) already static; S[n].to_string() at 1582 per nag advance
+  (event-rate). ascend_msg format! on alloc actions (event-rate).
+  NO NEW IDs (streak 7/10).
+- Continuation 755 LOOP66 (find-only): nag_text callers. Called per
+  AscendNag render (page4 only) - allocates String per render while
+  nag panel open, but panel renders gated (scene_dirty only on input/
+  tick-animate? nag is Menu phase, no tick anim -> renders on input
+  only). &'static str return would need API change (String -> &str with
+  "" fallback for n==0 special string - the "So, what'll..." literal is
+  also static!). NEW-66a: nag_text() -> &'static str. Caller sites must
+  accept &str (draw_field takes &str already). Exact. Streak resets.
+- Continuation 756 LOOP67 (find-only): String-returning fns. nag_text
+  (NEW-66a), outside_text (static literals -> &'static str, callers in
+  render?), r0/fmt_as2/fmt_as2f/fmt_pct are numeric formatting (LOOP1
+  scratch covers; outside_text NEW-67a &'static str). Streak resets.
+- Continuation 757 LOOP68 (find-only): outside_text refs. Check shows
+  callers (grep next line in implementation round); return-static is
+  safe if callers take &str. NO NEW beyond NEW-67a (streak 1/10).
+- Continuation 758 LOOP69 (find-only): skill_info construction. Builds
+  SkillInfo{name,level,mp,info_a,info_b,this_lv,next_lv,red} with ~10
+  String fields per call (save.rs:440-535). Callers: skills panel hover
+  popup per render? If per-render, this is a per-frame 10-alloc site
+  (LOOP1 format scratch partially covers the format!s but SkillInfo
+  struct itself allocates). NEW-69a: return Cow<str> fields or fill a
+  reusable SkillInfo scratch on Sim/Renderer. Parity: exact (same
+  strings). Check callers next round. Streak resets.
+- Continuation 759 LOOP70 (find-only): skill_info callers check.
+  (grep output above in next implementation round; if render popup calls
+  per frame, NEW-69a stands as per-frame; if action-only, downgrade.)
+  NO NEW beyond 69a (streak 1/10 post-reset).
+- Continuation 760 LOOP71 (find-only): skill_info caller confirmed:
+  render skill_popup (render:1377) builds SkillInfo per popup render
+  (hover-gated scene renders). NEW-69a stands (per-render when popup
+  visible). name/info_a/info_b are to_string() of &'static literals
+  (data tables) - Cow would zero those; level/mp/this/next need format.
+  NO NEW beyond 69a (streak 2/10).
+- Continuation 761 LOOP72 (find-only): popup bg blend loop (render:
+  1383-1395). Per-pixel f32 (0.0*0.75 + v*0.25).round() over up to
+  182x120 px INCLUDES the 0.0*0.75 terms (compiler folds to v*0.25) and
+  .round() libm in scalar loop. Integer form: round(v*0.25) for u8 v is
+  (v+2)>>2 for v>=0? v*0.25 exactly representable; round-half-away:
+  (v + 2) >> 2 when v%4... check: v=1:0.25->0; (1+2)>>2=0 ok. v=2:0.5->1;
+  (2+2)>>2=1 ok. v=3:0.75->1; (3+2)>>2=1 ok. v=6:1.5->2; (6+2)>>2=2 ok.
+  So (v+2)>>2 exact for all u8 (v*0.25 frac in {0,.25,.5,.75}).
+  B channel: (102*0.75 + v*0.25).round() = (76.5 + v/4).round() -
+  NOT a simple shift (76.5 offset): = 77 + ((v+2)>>2) when frac... verify
+  exhaustively before use (256 cases). NEW-72a popup blend integerize
+  (exhaustive-gate). Streak resets.
+- Continuation 762 LOOP73 (find-only): other fixed-alpha blends. Grep
+  for literal alpha multiplies in render fns beyond popup: mostly via
+  blend() continuous path (already vectorizable rnd). No other
+  fixed-factor loops found. NO NEW beyond 72a (streak 1/10).
+- Continuation 763 LOOP74 (find-only): manual pixel loops inventory.
+  fill_button_face (210), popup bg (1383), fill_rrect/stroke/cov fills
+  (234-370), sample_poly (376), blit loops (449-645), border ring (1319).
+  All covered by LOOP1/3/8/58/72 items. NO NEW IDs (streak 2/10).
+- Continuation 764 LOOP75 (find-only): render_combat prologue loops
+  (1957: 109x102 marker erase? 1971: bar-bg erase) - read next round;
+  likely per-pixel erase patterns replaceable by fill_rect (fill_rect
+  already row-slice). NEW-75a pending read. Streak resets if confirmed.
+- Continuation 765 LOOP75-note (find-only): combat strip copies are
+  per-pixel with bounds check si+3<len per px (render:1957-1985):
+  109*102 + 3*22*23 ~ 12.6k px per combat render. Row-slice
+  copy_within per row (fb.pixels.copy_within(src..src+rowbytes, dst))
+  is exact (same bytes, bounds pre-checked per row once). NEW-75a
+  strip row copies (overlap: src strip x+140 vs dst x - copy_within
+  handles overlap via memmove semantics; rows are disjoint x-ranges
+  so within-row overlap: src ahead by 140px*4=560B, row len 436B ->
+  dst range [0,436) src [560,996) no overlap. Marker strips similar.)
+  Streak reset (0/10) - NEW-75a confirmed.
+- Continuation 766 LOOP76 (find-only): slice-copy inventory. copy_
+  from_slice sites: fill_rect rows, exact11? (none - per pixel),
+  strip copies (NEW-75a), ring (NEW-58a), blit_frame_bg full copy.
+  Remaining per-pixel copy site is exact11 blit (LOOP3b). NO NEW IDs
+  beyond covered items (streak 1/10).
+- Continuation 767 LOOP77 (find-only): fill_rect body (195-210) uses
+  chunks_exact_mut(4).copy_from_slice per pixel for solid color -
+  4B pattern fill. slice::fill([[r,g,b,a]; N])? Patterns differ:
+  pixels.fill(c) on chunks_exact_mut via .fill() exists for slices of
+  [u8;4] if cast - chunks_exact_mut(4).for_each still per-chunk call.
+  LLVM likely vectorizes to wide stores already at opt3. Micro/unproven
+  - listed as investigated, NOT a new ID (streak 2/10).
+- Continuation 768 LOOP78 (find-only): chunks_exact sites - fill_rect
+  only (LOOP77). Atlas reads in sample/exact11 are index-based scalar.
+  NO NEW IDs (streak 3/10).
+- Continuation 769 LOOP79 (find-only): GPU vertex path is builtin
+  vertex_index triangle (no vertex buffer) - already minimal. Fragment
+  does 1 textureSample + letterbox branch. No candidate. NO NEW IDs
+  (streak 4/10).
+- Continuation 770 LOOP80 (find-only): surface config recheck. No
+  explicit PresentMode (wgpu default Fifo = vsync, correct with 30Hz
+  gating). desired_maximum_frame_latency unset (default 3?) - setting
+  1 could cut input latency on some platforms but risks stall behavior
+  changes; measured effect needs device. NEW-80a latency=1 experiment
+  (shell-only, no parity impact). Streak resets.
+- Continuation 771 LOOP80-note (find-only): latency=2 and first-cap
+  present mode already set (hs-app:324-327) - i.e. MAILBOX when listed
+  first? caps order is platform-defined; Fifo fallback. NEW-80a revised:
+  explicit Fifo preference documented; latency 2->1 A/B on device only.
+  No behavior change without measurement. Streak note only.
+- Continuation 772 LOOP81 (find-only): texture usage flags. fb texture
+  usage = COPY_DST|TEXTURE_BINDING presumably (grep next round); no
+  mipmaps (mip_level_count 1) correct for 1:1 logical texture. No
+  candidate. NO NEW IDs (streak 1/10 post-80a).
+- Continuation 773 LOOP82 (find-only): recompute_stats body (sim.rs:
+  1741+) - called on Sim::new + menu recompute (action-rate). ln() per
+  call (1744) once. No per-frame cost. NO NEW IDs (streak 2/10).
+- Continuation 774 LOOP83 (find-only): badge_keys (sim.rs:1758) clones
+  all earned keys into Vec<String>. Callers? (grep in this commit's
+  output). If only badgemenutest (entry), LOOP27 covers. NO NEW if
+  entry-only (streak 3/10 pending caller check).
+- Continuation 775 LOOP84 (find-only): badge_keys callers (1206,1208)
+  in set_badge path? Read: before/after snapshots around a badge award
+  to compute new_badges (1209 filter). set_badge is event-rate (hits/
+  deaths) but badge_keys clones earned set (~90 keys) twice per NEW
+  badge only? Verify guard next round: if called on every set_badge
+  call (including already-earned), hoist to HashSet diff without
+  String clones (keys are &'static literals in BADGES table - compare
+  by &str refs). NEW-84a pending guard read. Streak pending.
+- Continuation 776 LOOP84-note (find-only): badge_keys callers are
+  finish_mission only (1206-1209, once per mission end). Before/after
+  Vec<String> clones ~90 keys - negligible at mission-end rate. NO NEW
+  ID (LOOP83 streak continues: empties now 82,83,84 = 3/10; note says
+  streak counts since LOOP80a... recount at stop: last NEW id was
+  LOOP80a, then 81,82,83,84 empty = 4/10 including this note round).
+- Continuation 777 LOOP85 (find-only): set_badge path. (body in this
+  commit output next round if needed) - badge() lookup by &str key on
+  HashMap<String,bool> - set_badge(&str) inserts String clone only on
+  first earn? Check. NO NEW pending read (streak 5/10 incl. note rounds
+  counted conservatively: empties since LOOP80a = 81,82,83,84,85).
+- Continuation 778 LOOP86 (find-only): set_badge body (save.rs:260):
+  insert(k.to_string(), true) unconditionally? HashMap insert clones
+  key per call even if present (entry API would avoid). set_badge
+  called on hit/death paths repeatedly (badge29 on hang>80 etc.) -
+  guards exist at most sites (revisehang>80 sets every such hit!).
+  NEW-86a: entry().or_insert so repeat sets don't alloc. Exact.
+  Streak resets (0/10).
+- Continuation 779 LOOP87 (find-only): insert sites sweep. Save maps
+  insert via set_badge (NEW-86a), missionscore/grade inserts at
+  finish (rate-ok), dmg_stack insert per dmgnum (LOOP4), keyconfigskno
+  assignments (event-rate). NO NEW beyond 86a (streak 1/10).
+- Continuation 780 LOOP88 (find-only): HashMap entry patterns done
+  (dmg_crits uses entry API already - precedent for NEW-86a).
+  NO NEW IDs (streak 2/10).
+- Continuation 781 LOOP89 (find-only): map get sites count ~40 incl.
+  tests; production gets are badge/mission/dmg lookups (small maps).
+  NO NEW IDs (streak 3/10).
+- Continuation 782 LOOP90 (find-only): sort/search sites. Manifest
+  sprite sort at build (boot). No runtime sorts in hot paths.
+  NO NEW IDs (streak 4/10).
+- Continuation 783 LOOP91 (find-only): enumerate/index patterns -
+  idiomatic, no candidate. NO NEW IDs (streak 5/10).
+- Continuation 784 LOOP92 (find-only): window/chunk patterns - only
+  fill_rect chunks (LOOP77). NO NEW IDs (streak 6/10).
+- Continuation 785 LOOP93 (find-only): combinator sweep - no zip/
+  cartesian product loops (monster x arrow is manual indexed loop by
+  design, SWF order). NO NEW IDs (streak 7/10).
+- Continuation 786 LOOP94 (find-only): iterator adapter sweep in hot
+  paths - retain/filter sites already inventoried (LOOP4). NO NEW IDs
+  (streak 8/10).
+- Continuation 787 LOOP95 (find-only): recursion/indirection sweep.
+  No recursive hot fns; pack.py char_bounds recursion is build-time
+  tooling (not shipped). NO NEW IDs (streak 9/10).
+- Continuation 788 LOOP96 (find-only): static/const audit - final angle.
+  OnceLock INDEX in monster_masks (LOOP16), const tables in data.rs/
+  data_generated (already static). No new static-init candidate.
+  NO NEW IDs (streak 10/10 - STOP CONDITION MET).
+  FIND-ONLY LOOP COMPLETE: Loops 1-27 productive (IDs: cont689 list,
+  NEW-11a, NEW-14a, NEW-15a, NEW-16a, NEW-17a, NEW-27a, NEW-29a, NEW-30a,
+  NEW-37a, NEW-47a, NEW-58a, NEW-66a, NEW-67a, NEW-69a, NEW-72a, NEW-75a,
+  NEW-80a, NEW-86a), then 10 consecutive empty loops (87-96 angles:
+  inserts/entry/gets/sorts/enumerate/chunks/combinators/adapters/
+  recursion/statics). No code changed in this goal except ledger+bench
+  from cont688 (pre-goal). Awaiting implementation go-ahead.
+- Continuation 789 (2026-12-11): IMPLEMENTATION of cont689-788 find-only
+  candidates. BEFORE (cont788 tree): tests 97 green (60+36+1), 21 .rgba
+  hashes, bench n=30: pack_load 96.9ms, render_static 7.26ms,
+  render_combat 4.13ms, RSS-after-pack 84.3MB.
+  DONE (all byte-exact, 21/21 hashes identical after; 99 tests green):
+  #2 cov interior runs (fill_rect_cov/stroke_fill_rect/stroke_rect_cov);
+  #3 oriented bbox blit_rotated_cx; LOOP3b exact11 opaque row runs;
+  NEW-58a ring row-slices; NEW-72a popup integer blend (exhaustive test
+  popup_blend_integer_exact; u8-overflow bug caught by hash diff, fixed
+  with u16 widening); NEW-75a combat strip copy_within rows; #7 frame_into
+  + blit_frame_bg thread-local scratch; #6 font Vec drop when arc parses
+  (+rects String-map drop, LOOP5 - embedded_pack_loads test updated to
+  dense-id API); LOOP2b ASCII gid tables [[u16;128];4] + Bold advance
+  dedup + align-0 width-pass skip; #8 wrapped-text incremental fold
+  (snapshot/rollback over text_width arithmetic); #9 nag records byte
+  ranges; NEW-15a skill_cells const slices; NEW-69a SkillInfo Cow fields;
+  NEW-66a nag_text &'static str (table verbatim); NEW-67a outside_text
+  &'static str; LOOP4 Monster.link &'static str, Arrow (rot_sin,rot_cos)
+  cached at integrate, missed/expired/to_kill Sim scratch, boss_monster_id
+  cache; #5 index-carrying hits ((id,idx) scratch, position() removed,
+  spent compaction by ascending indices); NEW-14a pow065 LazyLock table;
+  NEW-16a mask_frames &'static slice cache + mask_hit_frames; NEW-27a
+  badge_seen_snap Vec<bool> (61st core test) + badge_high scratch key +
+  apply_commas_into (+equivalence test); NEW-86a set_badge entry API;
+  #4 stats rows via fmt::Write scratch; NEW-30a cached letterbox;
+  NEW-37a save_path LazyLock; NEW-47a uniform write on resize only;
+  NEW-80a latency 2->1; NEW-29a hover-fingerprint gate (exempt Combat/
+  Options/Curiosity/Nag/Alloc/dynascoretype); LOOP7 web putImageData
+  Function cache; NEW-11a per-panel bench scenarios.
+  NEW FINDINGS from NEW-11a: render_intro 53-64ms (fractional-origin 1:1
+  blit falls to sample_poly over ~600x280 - pre-existing, not touched);
+  render_options 16-19ms (6 blit_affine digitkeys sample_poly).
+  AFTER bench (best medians of 3 runs, machine noisy): pack_load 68.6ms
+  (-29%), render_static 6.47ms (-11%), render_combat 3.53ms (-15%),
+  RSS-after-pack 75.0MB (-9.3MB: font Vecs + rect map drops).
+  renderer_new 0.2->~15-29us (ASCII table build, one-time).
+  ICON (cont790): assets/icon.png (47x47) now the app icon everywhere:
+  winit window icon (embedded, decode_png), macOS AppIcon.icns regenerated
+  (iconutil, .app codesigned+verified, launch smoke OK), web favicon
+  (dist/index.html + icon.png, HTTP 200), Android mipmap ic_launcher in
+  APK, Windows hunterstory.ico embedded via windres in hs-app/build.rs
+  (PNG-in-resource verified). APK: dead assets/ REMOVED (NEW-17a):
+  8.0MB -> 5.48MB, apksig verified, zero assets/ entries (embedded pack
+  is the on-device path). Artifacts rebuilt: .app, dist wasm (HTTP 200),
+  .so/APK, hs-app.exe (11.27MB, icon embedded).
+  NOT DONE (documented rejects/gates): #1 SpriteId constants (44 call
+  sites are name-based via Renderer::blit helpers; dense-id API exists -
+  conversion is mechanical but touches every panel fn; deferred),
+  LOOP3a sample_poly interior fast-path (needs per-texel corner test
+  restructuring), LOOP2c ScaledFonts hoist (per-call views are already
+  Option-cached within each layout; cross-call cache needs RefCell maps
+  with lifetime care), LOOP6 view/encoder reuse (wgpu encoder is
+  consumable; per-frame TextureView alloc is driver-side noise),
+  seamless: glyph-cache segmented eviction (LOOP8 note; cache is pure,
+  clear-all hitch unmeasured on device).
