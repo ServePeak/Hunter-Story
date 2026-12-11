@@ -1,0 +1,7 @@
+[target.aarch64-linux-android]
+linker = "/Users/jia/Library/Android/sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android30-clang"
+ar = "/Users/jia/Library/Android/sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ar"
+
+[target.x86_64-pc-windows-gnu]
+linker = "/opt/local/bin/x86_64-w64-mingw32-gcc"
+ar = "/opt/local/bin/x86_64-w64-mingw32-ar"

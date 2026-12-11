@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hs-core",
+    "crates/hs-assets",
+    "crates/hs-render",
+    "crates/hs-app",
+    "crates/hs-mobile",
+    "crates/hs-web",
+]
+default-members = ["crates/hs-core", "crates/hs-assets", "crates/hs-render", "crates/hs-app"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "1.0.0"
+
+[profile.release]
+opt-level = 2

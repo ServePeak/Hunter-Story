@@ -1,0 +1,10 @@
+[package]
+name = "hs-mobile"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hs-app = { path = "../hs-app" }

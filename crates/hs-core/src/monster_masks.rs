@@ -1,0 +1,80 @@
+//! Exact-shape monster hit masks (alpha>20 per packed frame), generated from assets/pack/atlas.png.
+//! Binary: u32 links; link: u8 namelen, name, u8 nframes; frame: i32 w,h,ox20,oy20 (twips), u32 off, u32 len; then bit rows (MSB first).
+use std::sync::OnceLock;
+
+struct Entry { name: &'static str, frames: Vec<(i32, i32, i32, i32, usize, usize)> }
+static INDEX: OnceLock<Vec<Entry>> = OnceLock::new();
+static DATA_OFF: OnceLock<usize> = OnceLock::new();
+static BLOB: &[u8] = include_bytes!("monster_masks.bin");
+
+fn index() -> &'static [Entry] {
+    INDEX.get_or_init(|| {
+        // Fallible parse (cont634): the blob is compile-time embedded and
+        // generator-verified, but never panic on malformed bytes - an empty
+        // index makes mask_hit return false (arrows pass through) instead.
+        let b = BLOB;
+        let mut p = 0usize;
+        fn rd32(b: &[u8], p: &mut usize) -> Option<u32> {
+            let v = u32::from_le_bytes(b.get(*p..*p + 4)?.try_into().ok()?);
+            *p += 4;
+            Some(v)
+        }
+        let mut parse = || -> Option<(Vec<Entry>, usize)> {
+            let n = rd32(b, &mut p)? as usize;
+            let mut v = Vec::new();
+            for _ in 0..n {
+                let nl = *b.get(p)? as usize; p += 1;
+                let name = std::str::from_utf8(b.get(p..p + nl)?).ok()?; p += nl;
+                let nf = *b.get(p)? as usize; p += 1;
+                let mut frames = Vec::new();
+                for _ in 0..nf {
+                    let w = rd32(b, &mut p)? as i32; let h = rd32(b, &mut p)? as i32;
+                    let ox = rd32(b, &mut p)? as i32; let oy = rd32(b, &mut p)? as i32;
+                    let off = rd32(b, &mut p)? as usize; let len = rd32(b, &mut p)? as usize;
+                    frames.push((w, h, ox, oy, off, len));
+                }
+                v.push(Entry { name, frames });
+            }
+            Some((v, p))
+        };
+        match parse() {
+            Some((v, end)) => { let _ = DATA_OFF.set(end); v }
+            None => Vec::new(),
+        }
+    })
+}
+
+pub fn mask_hit(link: &str, frame: usize, lx: f64, ly: f64) -> bool {
+    // lx,ly: sprite-local px rel to SWF registration origin (0,0), x right, y down, unscaled.
+    for e in index() {
+        if e.name == link {
+            let (w, h, ox20, oy20, off, len) = e.frames[frame.min(e.frames.len() - 1)];
+            // ox20/oy20 are twips (1/20 px): bitmap px = floor(local*20 + o*20)/20 -> floor(lx+ox) at 1/20px grid
+            // epsilon: locals on exact twips grid (e.g. 0.45) must not round down via float error
+            let xi = (((lx * 20.0) + 1e-9) as i32 + ox20).div_euclid(20); let yi = (((ly * 20.0) + 1e-9) as i32 + oy20).div_euclid(20);
+            if xi < 0 || yi < 0 || xi >= w || yi >= h { return false; }
+            let rowb = ((w + 7) / 8) as usize;
+            let idx = *DATA_OFF.get().unwrap_or(&0) + off + (yi as usize) * rowb + ((xi as usize) >> 3); // off is blob-relative; file = header + blob
+            if idx >= BLOB.len() { return false; }
+            let _ = len;
+            return BLOB[idx] & (0x80u8 >> ((xi as usize) & 7)) != 0;
+        }
+    }
+    false
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mask_shape_sanity() {
+        let mut hits = 0; let mut total = 0;
+        for xi in 0..43 { for yi in 0..33 {
+            total += 1;
+            if mask_hit("greensnail", 0, xi as f64, yi as f64 - 7.0) { hits += 1; }
+        }}
+        assert!(hits > total / 4, "greensnail mask too sparse: {hits}/{total}");
+        assert!(!mask_hit("greensnail", 0, -50.0, -50.0));
+        assert!(!mask_hit("greensnail", 0, 500.0, 500.0));
+        assert!(!mask_hit("nonexistent", 0, 0.0, 0.0));
+    }
+}

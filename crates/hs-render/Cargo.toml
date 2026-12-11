@@ -1,0 +1,9 @@
+[package]
+name = "hs-render"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+hs-core = { path = "../hs-core" }
+hs-assets = { path = "../hs-assets" }
+ab_glyph = "0.2"

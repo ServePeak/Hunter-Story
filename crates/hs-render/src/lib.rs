@@ -1,0 +1,2522 @@
+//! Shared CPU renderer: `Sim` -> 640x300 RGBA framebuffer + clickable zones.
+//!
+//! Every shell (wgpu desktop/mobile, canvas2d web) blits this framebuffer;
+//! all layout, text and game-specific drawing lives here, once.
+#![allow(clippy::all)]
+
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use hs_assets::{AssetPack, Rect, FRAME_H, FRAME_W};
+use hs_core::{apply_commas, Phase, Sim, BADGES, MISSIONS, WEAPONS};
+
+pub const W: u32 = FRAME_W;
+pub const H: u32 = FRAME_H;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiAction {
+    OpenPanel(Panel),
+    StartMission(String),
+    StartAscendance,
+    AscendNagNext,
+    AscendNagPrev,
+    AscendNagYes,
+    AscendNagNo,
+    AscendAlloc(usize),
+    AscendResetBp,
+    AscendCancel,
+    AscendConfirm,
+    BuyBow(usize),
+    BuySpReset,
+    BuyFortune,
+    BuyScoreType,
+    SpendSkill(usize, bool),
+    ToggleDmgGfx,
+    SetSkillTab(usize),
+    SetSkillPage(bool),
+    SetScoreDisp(i32),
+    ToggleOops,
+    QuitToResults,
+    Page(Panel, i32),
+    Noop,
+    UnlockZakum,
+    BuyTotalStats,
+    DeleteSave,
+    SecretBadges,
+    Credits,
+    KeyPickDigit(i32),
+    KeyAssign(i32),
+    CycleQuality,
+    IntroNext,
+    IntroPrev,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Panel {
+    Intro,
+    Menu,
+    Missions,
+    Shop,
+    Skills,
+    Badges,
+    Options,
+    Curiosity,
+    AscendNag,
+    AscendAlloc,
+    TotalStats,
+    SecretBadges,
+    DeleteConfirm,
+    Credits,
+}
+
+// SWF truth (hunter.xml): 1375@(18,-46) rel frame2; 1224@(217.1,-8) rel 1375
+// => 1224 abs origin (235.1,-54). Rows (mlister): _y=45*i+11, i=1..5, minfo_mc
+// template at rel1224 (220.5,0) => row origin (455.6, 45*i-43).
+// 1197 children rel row: grade (-10.7,-0.35) scale .463/.455, score (36,4),
+// battle btn 1194 (-43,2.35) 30x28, name (-243.9,8.25).
+// Buttons rel1224: prev 1201 (85.4,285.35) 35x29, next 1202 flipped (295.3,285.4),
+// shop 1207 (-14.45,284.4) 90x33, options 1210 (-14.45,318.55) 90x33,
+// badges 1214 (304.3,318.6), scoredisp 1223 (122.3,321) sprite.
+// Intro: 1181@(38.1,8) frame1; arrow 1178 place (586.9,237.3) scaleX-1 rel1181
+// => abs x 38.1+586.9-35=590..625, y 245.3..274.3 (35x29). Click -> hub.
+// Shop frame5: 1496@(196.5,-39.35); bow rows 38*i+36 rel (294.5,0) template;
+// buy 1460 (101,0) rel1467 30x28. Curiosity btn 1488 rel1496 (328.8,287.4)
+// => abs (525.3,248.1) -> frame8. Prev/next 1468/1469 rel1496 (98.4,287.35)/
+// (308.3,287.4 flipped) 35x29; back 1482 (-6.4,287.4) 90x33.
+// Frame8: spreset 1544 (490.6,58.15): name (-229.9,9.85), cost (-37.05,2),
+// buy 1541 (101,0) 30x28; fortune 1553 (491,109.55) same; ascend 1568
+// (491.1,199.6) same; shop btn 1558 (425.4,248) 90x33; mission 1557 (533,248).
+
+#[derive(Clone, Debug)]
+pub struct Zone {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub action: UiAction,
+    pub label: String,
+}
+
+impl Zone {
+    pub fn hit(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+pub fn hit_test(zones: &[Zone], x: f32, y: f32) -> Option<UiAction> {
+    for z in zones.iter().rev() {
+        if z.hit(x, y) {
+            return Some(z.action.clone());
+        }
+    }
+    None
+}
+
+#[derive(Clone)]
+pub struct Framebuffer {
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u8>, // RGBA8
+}
+
+impl Framebuffer {
+    pub fn new() -> Self {
+        Self { w: W, h: H, pixels: vec![0u8; (W * H * 4) as usize] }
+    }
+    pub fn as_rgba(&self) -> &[u8] {
+        &self.pixels
+    }
+    fn idx(&self, x: i32, y: i32) -> Option<usize> {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
+            return None;
+        }
+        Some(((y as u32 * self.w + x as u32) * 4) as usize)
+    }
+    pub fn blend(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
+        if let Some(i) = self.idx(x, y) {
+            let a = a.clamp(0.0, 1.0);
+            if a <= 0.0 {
+                return;
+            }
+            let inv = 1.0 - a;
+            self.pixels[i] = (r as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
+            self.pixels[i + 1] = (g as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
+            self.pixels[i + 2] = (b as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
+            self.pixels[i + 3] = 255;
+        }
+    }
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                if let Some(i) = self.idx(xx, yy) {
+                    self.pixels[i..i + 4].copy_from_slice(&c);
+                }
+            }
+        }
+    }
+    /// Recolor a baked button-state face: fill interior with `c` but restore
+    /// dark baked ink (outline + label glyphs) from the pre-fill framebuffer.
+    pub fn fill_button_face(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+        let mut saved: Vec<[u8; 4]> = Vec::with_capacity((w.max(0) * h.max(0)) as usize);
+        for yy in y..y + h { for xx in x..x + w {
+            match self.idx(xx, yy) { Some(i) => saved.push([self.pixels[i], self.pixels[i + 1], self.pixels[i + 2], self.pixels[i + 3]]), None => saved.push(c) }
+        }}
+        self.fill_rect(x, y, w, h, c);
+        let mut n = 0usize;
+        for yy in y..y + h { for xx in x..x + w {
+            let s = saved[n]; n += 1;
+            if (s[0] as u32 + s[1] as u32 + s[2] as u32) < 420 {
+                if let Some(i) = self.idx(xx, yy) { self.pixels[i..i + 4].copy_from_slice(&s); }
+            }
+        }}
+    }
+    pub fn border_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+        self.fill_rect(x, y, w, 1, c);
+        self.fill_rect(x, y + h - 1, w, 1, c);
+        self.fill_rect(x, y, 1, h, c);
+        self.fill_rect(x + w - 1, y, 1, h, c);
+    }
+    /// Axis-aligned rounded-rect fill with analytic per-pixel coverage (SWF
+    /// shape fills render this way): (x,y,w,h) in px, corner radius r.
+    pub fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 4]) {
+        let x0 = x.floor() as i32; let x1 = (x + w).ceil() as i32;
+        let y0 = y.floor() as i32; let y1 = (y + h).ceil() as i32;
+        for py in y0..y1 { for px in x0..x1 {
+            let cx = px as f32 + 0.5; let cy = py as f32 + 0.5;
+            // signed distance to rounded rect (negative inside)
+            let ax = (cx - (x + w * 0.5)).abs() - (w * 0.5 - r);
+            let ay = (cy - (y + h * 0.5)).abs() - (h * 0.5 - r);
+            let dx = ax.max(0.0); let dy = ay.max(0.0);
+            let d = (dx * dx + dy * dy).sqrt() + ax.max(ay).min(0.0) - r;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.003 {
+                let a = cov * (c[3] as f32 / 255.0);
+                let i = match self.idx(px, py) { Some(i) => i, None => continue };
+                let inv = 1.0 - a;
+                self.pixels[i] = (c[0] as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
+                self.pixels[i + 1] = (c[1] as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
+                self.pixels[i + 2] = (c[2] as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
+                self.pixels[i + 3] = 255;
+            }
+        }}
+    }
+    /// Rounded-rect pill: 1px black stroke (SWF LINESTYLE width=1px centered on
+    /// the path edge) + fill inset by the stroke's inner half. Path rect (x,y,w,h).
+    pub fn pill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: [u8; 4]) {
+        self.fill_rrect(x - 0.5, y - 0.5, w + 1.0, h + 1.0, r + 0.5, [0, 0, 0, 255]);
+        self.fill_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r.max(0.5), fill);
+    }
+    /// Exact area sample of a parallelogram footprint (the dest pixel mapped
+    /// into source space) against the rect texel grid: Sutherland-Hodgman
+    /// clip per candidate texel, area-weighted premultiplied accumulation.
+    /// `corners` are the footprint polygon in source coords; its area is the
+    /// normalization (1.0 for rotation, |det^-1| for affine). Returns straight
+    /// RGBA averages with alpha = covered fraction. Replaces the AABB
+    /// approximation in rotated/affine blits (cont574): per-pixel alpha error
+    /// vs the AABB path reached 0.15 of full coverage at 30-45deg.
+    fn sample_poly(&self, pack: &AssetPack, r: &Rect, corners: [(f32, f32); 4]) -> (f32, f32, f32, f32) {
+        fn poly_area(p: &[(f32, f32)]) -> f32 {
+            let mut a = 0.0f32;
+            for i in 0..p.len() {
+                let (x1, y1) = p[i];
+                let (x2, y2) = p[(i + 1) % p.len()];
+                a += x1 * y2 - x2 * y1;
+            }
+            (a * 0.5).abs()
+        }
+        // Clip `poly` to the half-plane p >= bound on one axis (axis 0=x, 1=y; keep_ge=true keeps p>=bound).
+        fn clip_half(poly: &[(f32, f32)], axis: usize, bound: f32, keep_ge: bool) -> Vec<(f32, f32)> {
+            if poly.is_empty() { return Vec::new(); }
+            let inside = |pt: (f32, f32)| if keep_ge { pt.axis(axis) >= bound } else { pt.axis(axis) <= bound };
+            let mut out = Vec::with_capacity(poly.len() + 1);
+            let mut prev = poly[poly.len() - 1];
+            let mut prev_in = inside(prev);
+            for &cur in poly {
+                let cur_in = inside(cur);
+                if cur_in != prev_in {
+                    let t = (bound - prev.axis(axis)) / (cur.axis(axis) - prev.axis(axis));
+                    out.push((prev.0 + (cur.0 - prev.0) * t, prev.1 + (cur.1 - prev.1) * t));
+                }
+                if cur_in { out.push(cur); }
+                prev = cur; prev_in = cur_in;
+            }
+            out
+        }
+        trait Axis { fn axis(self, a: usize) -> f32; }
+        impl Axis for (f32, f32) { fn axis(self, a: usize) -> f32 { if a == 0 { self.0 } else { self.1 } } }
+        fn clip_rect(poly: &[(f32, f32)], x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<(f32, f32)> {
+            let p = clip_half(poly, 0, x0, true);
+            let p = clip_half(&p, 0, x1, false);
+            let p = clip_half(&p, 1, y0, true);
+            clip_half(&p, 1, y1, false)
+        }
+        let (mut mnx, mut mxx, mut mny, mut mxy) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+        for &(x, y) in &corners { mnx = mnx.min(x); mxx = mxx.max(x); mny = mny.min(y); mxy = mxy.max(y); }
+        let total_area = poly_area(&corners);
+        if total_area <= 0.0 { return (0.0, 0.0, 0.0, 0.0); }
+        let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for sy in mny.floor() as i32..mxy.ceil() as i32 {
+            for sx in mnx.floor() as i32..mxx.ceil() as i32 {
+                if sx < 0 || sy < 0 || sx >= r.w as i32 || sy >= r.h as i32 { continue; }
+                let clipped = clip_rect(&corners, sx as f32, sy as f32, sx as f32 + 1.0, sy as f32 + 1.0);
+                if clipped.len() < 3 { continue; }
+                let wgt = poly_area(&clipped);
+                if wgt <= 0.0 { continue; }
+                let gx = r.x + sx as u32; let gy = r.y + sy as u32;
+                if gx >= pack.atlas_w || gy >= pack.atlas_h { continue; }
+                let si = ((gy * pack.atlas_w + gx) * 4) as usize;
+                if si + 3 >= pack.atlas.len() { continue; }
+                let a = pack.atlas[si + 3] as f32 / 255.0;
+                sr += pack.atlas[si] as f32 * a * wgt;
+                sg += pack.atlas[si + 1] as f32 * a * wgt;
+                sb += pack.atlas[si + 2] as f32 * a * wgt;
+                sa += a * wgt;
+            }
+        }
+        if sa <= 0.0 { return (0.0, 0.0, 0.0, 0.0); }
+        (sr / sa, sg / sa, sb / sa, (sa / total_area).min(1.0))
+    }
+    /// Blit atlas rect with its SWF registration origin at (ox, oy), uniform
+    /// scale, optional flip. Transparent pixels are skipped.
+    pub fn blit_at(&mut self, pack: &AssetPack, r: Rect, ox: f32, oy: f32, scale: f32, flip: bool, alpha: f32) {
+        self.blit_at_aniso(pack, r, ox, oy, scale, scale, flip, alpha);
+    }
+    /// Anisotropic variant (SWF places with scaleX != scaleY, e.g. hub grade_mc).
+    pub fn blit_at_aniso(&mut self, pack: &AssetPack, r: Rect, ox: f32, oy: f32, sx: f32, sy: f32, flip: bool, alpha: f32) {
+        if r.w == 0 || r.h == 0 || sx == 0.0 || sy == 0.0 { return; }
+        // Exact fractional dest rect (Flash places at fractional coords with
+        // analytic coverage). The old round()-snapped origin + stretched fw
+        // misplaced edges by up to a pixel at fractional scales (cont575).
+        let (dx0, dx1) = if flip {
+            (ox - (r.w as f32 - r.ox) * sx, ox + r.ox * sx)
+        } else {
+            (ox - r.ox * sx, ox + (r.w as f32 - r.ox) * sx)
+        };
+        let dy0 = oy - r.oy * sy;
+        let dy1 = oy + (r.h as f32 - r.oy) * sy;
+        let exact11 = (sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6 && !flip
+            && (dx0 - dx0.round()).abs() < 1e-6 && (dy0 - dy0.round()).abs() < 1e-6;
+        for py in dy0.floor() as i32..dy1.ceil() as i32 {
+            for px in dx0.floor() as i32..dx1.ceil() as i32 {
+                if exact11 {
+                    // exact 1:1 fast path (most sprites): dest pixel maps 1:1
+                    let gx = r.x + (px as f32 - dx0) as u32; let gy = r.y + (py as f32 - dy0) as u32;
+                    if gx >= pack.atlas_w || gy >= pack.atlas_h { continue; }
+                    let si = ((gy * pack.atlas_w + gx) * 4) as usize;
+                    if si + 3 >= pack.atlas.len() { continue; }
+                    let a = pack.atlas[si + 3] as f32 / 255.0 * alpha;
+                    if a > 0.003 { self.blend(px, py, pack.atlas[si], pack.atlas[si + 1], pack.atlas[si + 2], a); }
+                    continue;
+                }
+                // Source-space footprint: dest pixel ∩ dest rect, mapped back.
+                let ix0 = (px as f32).max(dx0); let ix1 = (px as f32 + 1.0).min(dx1);
+                let iy0 = (py as f32).max(dy0); let iy1 = (py as f32 + 1.0).min(dy1);
+                if ix1 <= ix0 || iy1 <= iy0 { continue; }
+                let (sx0, sx1) = if flip {
+                    (r.w as f32 - (ix1 - dx0) / sx, r.w as f32 - (ix0 - dx0) / sx)
+                } else {
+                    ((ix0 - dx0) / sx, (ix1 - dx0) / sx)
+                };
+                let sy0 = (iy0 - dy0) / sy; let sy1 = (iy1 - dy0) / sy;
+                // sample_poly normalizes by footprint area; scale alpha by the
+                // covered fraction of the full dest pixel so edge AA matches.
+                let corners = [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)];
+                let (sr, sg, sb, sa) = self.sample_poly(pack, &r, corners);
+                let cov = (ix1 - ix0) * (iy1 - iy0);
+                let a = sa * cov * alpha;
+                if a > 0.003 { self.blend(px, py, sr.round() as u8, sg.round() as u8, sb.round() as u8, a); }
+            }
+        }
+    }
+    /// Blit with alpha tint multiplication (cosmetic).
+    pub fn blit_at_alpha(&mut self, pack: &AssetPack, r: Rect, ox: f32, oy: f32, scale: f32, flip: bool, alpha: f32) {
+        self.blit_at(pack, r, ox, oy, scale, flip, alpha);
+    }
+    /// Blit rect at SWF origin tinted: RGB multiplied by tint/255 (AS2 CXFORM mult).
+    pub fn blit_tinted(&mut self, pack: &AssetPack, r: Option<Rect>, ox: f32, oy: f32, tint: [u8; 3]) {
+        self.blit_cxform(pack, r, ox, oy, [tint[0] as i32 * 256 / 255, tint[1] as i32 * 256 / 255, tint[2] as i32 * 256 / 255], [0, 0, 0]);
+    }
+    /// CXFORMWITHALPHA: out = clamp(src*mult/256 + add) per channel (Flash semantics; marker mend/mstart).
+    pub fn blit_cxform(&mut self, pack: &AssetPack, r: Option<Rect>, ox: f32, oy: f32, mult: [i32; 3], add: [i32; 3]) {
+        self.blit_cxform_scaled(pack, r, ox, oy, 1.0, false, 1.0, mult, add, 256);
+    }
+    pub fn blit_cxform_scaled(&mut self, pack: &AssetPack, r: Option<Rect>, ox: f32, oy: f32, scale: f32, flip: bool, alpha: f32, mult: [i32; 3], add: [i32; 3], amult: i32) {
+        let r = match r { Some(r) => r, None => return };
+        if r.w == 0 || r.h == 0 { return; }
+        if scale == 0.0 { return; }
+        // Same exact fractional dest rect as blit_at_aniso (cont575).
+        let (dx0, dx1) = if flip {
+            (ox - (r.w as f32 - r.ox) * scale, ox + r.ox * scale)
+        } else {
+            (ox - r.ox * scale, ox + (r.w as f32 - r.ox) * scale)
+        };
+        let dy0 = oy - r.oy * scale;
+        let dy1 = oy + (r.h as f32 - r.oy) * scale;
+        let f = |src: f32, m: i32, ad: i32| -> u8 { (((src as i32) * m) / 256 + ad).clamp(0, 255) as u8 };
+        let exact11 = (scale - 1.0).abs() < 1e-6 && !flip
+            && (dx0 - dx0.round()).abs() < 1e-6 && (dy0 - dy0.round()).abs() < 1e-6;
+        for py in dy0.floor() as i32..dy1.ceil() as i32 {
+            for px in dx0.floor() as i32..dx1.ceil() as i32 {
+                if exact11 {
+                    let gx = r.x + (px as f32 - dx0) as u32; let gy = r.y + (py as f32 - dy0) as u32;
+                    if gx >= pack.atlas_w || gy >= pack.atlas_h { continue; }
+                    let si = ((gy * pack.atlas_w + gx) * 4) as usize;
+                    if si + 3 >= pack.atlas.len() { continue; }
+                    let sa0 = pack.atlas[si + 3] as f32 / 255.0;
+                    let a = sa0 * (amult as f32 / 256.0) * alpha;
+                    if a > 0.003 {
+                        self.blend(px, py, f(pack.atlas[si] as f32, mult[0], add[0]), f(pack.atlas[si + 1] as f32, mult[1], add[1]), f(pack.atlas[si + 2] as f32, mult[2], add[2]), a);
+                    }
+                    continue;
+                }
+                let ix0 = (px as f32).max(dx0); let ix1 = (px as f32 + 1.0).min(dx1);
+                let iy0 = (py as f32).max(dy0); let iy1 = (py as f32 + 1.0).min(dy1);
+                if ix1 <= ix0 || iy1 <= iy0 { continue; }
+                let (sx0, sx1) = if flip {
+                    (r.w as f32 - (ix1 - dx0) / scale, r.w as f32 - (ix0 - dx0) / scale)
+                } else {
+                    ((ix0 - dx0) / scale, (ix1 - dx0) / scale)
+                };
+                let sy0 = (iy0 - dy0) / scale; let sy1 = (iy1 - dy0) / scale;
+                let corners = [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)];
+                let (sr, sg, sb, sa) = self.sample_poly(pack, &r, corners);
+                let cov = (ix1 - ix0) * (iy1 - iy0);
+                let a = sa * cov * (amult as f32 / 256.0) * alpha;
+                if a > 0.003 {
+                    self.blend(px, py, f(sr, mult[0], add[0]), f(sg, mult[1], add[1]), f(sb, mult[2], add[2]), a);
+                }
+            }
+        }
+    }
+    /// Blit atlas rect rotated (degrees, clockwise positive screen-space) around center.
+    pub fn blit_rotated(&mut self, pack: &AssetPack, r: Rect, cx: f32, cy: f32, rot_deg: f32) {
+        self.blit_rotated_cx(pack, r, cx, cy, rot_deg, [256, 256, 256], [0, 0, 0], 256);
+    }
+    /// Rotated blit with CXFORMWITHALPHA: out = clamp(src*mult/256 + add), alpha *= amult/256.
+    pub fn blit_rotated_cx(&mut self, pack: &AssetPack, r: Rect, cx: f32, cy: f32, rot_deg: f32, mult: [i32; 3], add: [i32; 3], amult: i32) {
+        let rad = rot_deg.to_radians();
+        let (sin, cos) = rad.sin_cos();
+        // rotation is about the registration point (ox,oy): box must cover the farthest
+        // slack-expanded corner from registration, not the bitmap-center radius (arrows:
+        // corner radius 19.3+slack vs center radius 17 - old box clipped diagonal extremes)
+        let rad_box = [(-1.0f32, -1.0f32), (r.w as f32 + 1.0, -1.0), (-1.0, r.h as f32 + 1.0), (r.w as f32 + 1.0, r.h as f32 + 1.0)]
+            .iter().map(|&(cx, cy)| (cx - r.ox).hypot(cy - r.oy)).fold(0.0f32, f32::max).ceil() as i32;
+        // Dest pixel centers are at integer+0.5 in screen space; the registration point
+        // (cx, cy) is fractional in SWF. Sample dest centers relative to (cx, cy) so
+        // subpixel placement is honored instead of truncating the center to i32.
+        let x0 = (cx - rad_box as f32).floor() as i32;
+        let y0 = (cy - rad_box as f32).floor() as i32;
+        for py in y0..=(cy + rad_box as f32).floor() as i32 {
+            for px in x0..=(cx + rad_box as f32).floor() as i32 {
+                let dx = px as f32 + 0.5 - cx;
+                let dy = py as f32 + 0.5 - cy;
+                // inverse rotate dest offset -> source offset
+                let sx_f = dx * cos + dy * sin;
+                let sy_f = -dx * sin + dy * cos;
+                // SWF rotates about the clip registration point (ox,oy), not bitmap center
+                let sx = sx_f + r.ox;
+                let sy = sy_f + r.oy;
+                if sx < -1.0 || sy < -1.0 || sx >= r.w as f32 + 1.0 || sy >= r.h as f32 + 1.0 {
+                    continue;
+                }
+                // Dest pixel footprint mapped to source space is a rotated 1x1
+                // square; integrate it exactly (polygon clip per texel) (cont574).
+                let corners = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(ex, ey)| {
+                    let lx = dx + ex; let ly = dy + ey;
+                    (lx * cos + ly * sin + r.ox, -lx * sin + ly * cos + r.oy)
+                });
+                let (sr, sg, sb, sa) = self.sample_poly(pack, &r, corners);
+                if sa > 0.003 {
+                    let f = |src: f32, i: usize| -> u8 { ((src.round() as i32) * mult[i] / 256 + add[i]).clamp(0, 255) as u8 };
+                    self.blend(px, py, f(sr, 0), f(sg, 1), f(sb, 2), sa * amult as f32 / 256.0);
+                }
+            }
+        }
+    }
+    /// Blit with SWF place matrix [[a, b], [c, d]] (no rotation term) about the
+    /// rect registration point, placed at (ox, oy): dest = (ox,oy) + M*(src-reg).
+    /// Used for key_mc (1509 place skew -0.6865692). Inverse-mapped area sampling.
+    pub fn blit_affine(&mut self, pack: &AssetPack, r: Rect, ox: f32, oy: f32, a: f32, b: f32, c: f32, d: f32) {
+        let det = a * d - b * c;
+        if det.abs() < 1e-9 || r.w == 0 || r.h == 0 { return; }
+        let corners = [(-1.0f32, -1.0f32), (r.w as f32 + 1.0, -1.0), (-1.0, r.h as f32 + 1.0), (r.w as f32 + 1.0, r.h as f32 + 1.0)];
+        let (mut mnx, mut mny, mut mxx, mut mxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &(px, py) in &corners {
+            let ex = px - r.ox; let ey = py - r.oy;
+            let dx = ox + a * ex + b * ey; let dy = oy + c * ex + d * ey;
+            mnx = mnx.min(dx); mxx = mxx.max(dx); mny = mny.min(dy); mxy = mxy.max(dy);
+        }
+        let (ia, ib, ic, idd) = (d / det, -b / det, -c / det, a / det);
+        for py in mny.floor() as i32..=mxy.floor() as i32 {
+            for px in mnx.floor() as i32..=mxx.floor() as i32 {
+                let dx = px as f32 + 0.5 - ox; let dy = py as f32 + 0.5 - oy;
+                let sx = ia * dx + ib * dy + r.ox;
+                let sy = ic * dx + idd * dy + r.oy;
+                if sx < -1.0 || sy < -1.0 || sx >= r.w as f32 + 1.0 || sy >= r.h as f32 + 1.0 { continue; }
+                // Exact dest-pixel parallelogram: inverse-mapped unit square (cont574).
+                let corners = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(ex, ey)| {
+                    let lx = dx + ex; let ly = dy + ey;
+                    (ia * lx + ib * ly + r.ox, ic * lx + idd * ly + r.oy)
+                });
+                let (sr, sg, sb, sa) = self.sample_poly(pack, &r, corners);
+                if sa > 0.003 { self.blend(px, py, sr.round() as u8, sg.round() as u8, sb.round() as u8, sa); }
+            }
+        }
+    }
+    pub fn blit_frame_bg(&mut self, pack: &AssetPack, frame_no: usize) {
+        if let Some(f) = pack.frame(frame_no) {
+            let n = (W * H * 4) as usize;
+            if f.len() >= n {
+                self.pixels[..n].copy_from_slice(&f[..n]);
+                // force opaque
+                for i in (3..n).step_by(4) {
+                    self.pixels[i] = 255;
+                }
+            }
+        } else {
+            self.fill_rect(0, 0, W as i32, H as i32, [32, 32, 40, 255]);
+        }
+    }
+}
+
+pub struct Renderer {
+    font: FontVec,
+    font_bold: FontVec,
+    font_bold_sub: FontVec,
+    font_full: FontVec,
+    // ab_glyph scales by height_unscaled (ascent-descent), not units_per_em:
+    // subset factor 962/1024, system fonts 2288/2048. Multiply requested em
+    // size by height/upem so advances+outlines land at true fontHeight px
+    // (cont641 #2 root cause: 6-11% systematic metric error on every string).
+    fscale: f32,
+    fscale_bold: f32,
+    fscale_bold_sub: f32,
+    fscale_full: f32,
+    pub mouse: (f32, f32),
+    pub mouse_down: bool,
+    // btn1501 key_mc vertical offsets (press +16 / dragOut -16 / release -16; drift quirk preserved)
+    digit_dy: [std::cell::Cell<i32>; 6],
+    digit_press: std::cell::Cell<i32>,
+    digit_prev_down: std::cell::Cell<bool>,
+    digit_prev_hover: std::cell::Cell<i32>,
+    // btn1565 cost_txt: press sets "1", dragOut/releaseOutside restores "99,999,999"
+    asc_cost_one: std::cell::Cell<bool>,
+    asc_prev_down: std::cell::Cell<bool>,
+    asc_prev_hover: std::cell::Cell<bool>,
+    last_panel: std::cell::Cell<Panel>,
+}
+
+const WHITE: [u8; 4] = [255, 255, 255, 255];
+const BLACK: [u8; 3] = [0, 0, 0];
+const TXT: [u8; 3] = [240, 240, 235];
+const TXT_DIM: [u8; 3] = [170, 175, 185];
+
+impl Renderer {
+    pub fn new(pack: &AssetPack) -> Self {
+        let font = FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse");
+        let font_bold = FontVec::try_from_vec(pack.font_bold.clone()).unwrap_or_else(|_| FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse"));
+        // Full system Arial: per-glyph fallback for glyphs missing from the 1191
+        // subset cmap (Flash substitutes device fonts likewise). Falls back to
+        // the subset itself when unavailable.
+        let font_bold_sub = if pack.font_bold_sub.is_empty() { FontVec::try_from_vec(pack.font_bold.clone()).ok() } else { FontVec::try_from_vec(pack.font_bold_sub.clone()).ok() }.unwrap_or_else(|| FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse"));
+        let font_full = if pack.font_full.is_empty() { FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse") } else { FontVec::try_from_vec(pack.font_full.clone()).unwrap_or_else(|_| FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse")) };
+        fn scale_of(f: &FontVec) -> f32 {
+            use ab_glyph::Font as _;
+            match f.units_per_em() { Some(u) if u > 0.0 => f.height_unscaled() / u, _ => 1.0 }
+        }
+        let (fscale, fscale_bold, fscale_bold_sub, fscale_full) = (scale_of(&font), scale_of(&font_bold), scale_of(&font_bold_sub), scale_of(&font_full));
+        Self { font, font_bold, font_bold_sub, font_full, fscale, fscale_bold, fscale_bold_sub, fscale_full, mouse: (-100.0, -100.0), mouse_down: false, digit_dy: [const { std::cell::Cell::new(0) }; 6], digit_press: std::cell::Cell::new(0), digit_prev_down: std::cell::Cell::new(false), digit_prev_hover: std::cell::Cell::new(0), asc_cost_one: std::cell::Cell::new(false), asc_prev_down: std::cell::Cell::new(false), asc_prev_hover: std::cell::Cell::new(false), last_panel: std::cell::Cell::new(Panel::Intro) }
+    }
+
+    fn px_for(&self, font: &FontVec, size: f32) -> PxScale {
+        let f = if std::ptr::eq(font, &self.font) { self.fscale } else if std::ptr::eq(font, &self.font_bold) { self.fscale_bold } else if std::ptr::eq(font, &self.font_bold_sub) { self.fscale_bold_sub } else { self.fscale_full };
+        PxScale::from(size * f)
+    }
+    fn text_width(&self, size: f32, s: &str) -> f32 {
+        let scaled = self.font.as_scaled(self.px_for(&self.font, size));
+        let scaled_full = self.font_full.as_scaled(self.px_for(&self.font_full, size));
+        // Pairwise kerning mirrors draw_text_font (cont580).
+        let mut total = 0.0f32;
+        let mut prev: Option<(ab_glyph::GlyphId, bool)> = None; // (gid, isFallback)
+        for c in s.chars() {
+            if c == '\n' { prev = None; continue; }
+            let gid = self.font.glyph_id(c);
+            let mut use_full = false;
+            let mut eff_gid = gid;
+            if gid.0 == 0 && c != ' ' {
+                let fgid = self.font_full.glyph_id(c);
+                if fgid.0 != 0 { use_full = true; eff_gid = fgid; }
+            }
+            if let Some((pgid, pfull)) = prev {
+                if pfull == use_full {
+                    total += if use_full { scaled_full.kern(pgid, eff_gid) } else { scaled.kern(pgid, eff_gid) };
+                }
+            }
+            total += if use_full { scaled_full.h_advance(eff_gid) } else { scaled.h_advance(eff_gid) };
+            prev = Some((eff_gid, use_full));
+        }
+        total
+    }
+
+    pub fn draw_text(&self, fb: &mut Framebuffer, x: i32, y: i32, size: f32, color: [u8; 3], s: &str) {
+        self.draw_text_ex(fb, x, y, size, color, s, 1.0);
+    }
+
+    pub fn draw_text_ex(&self, fb: &mut Framebuffer, x: i32, y: i32, size: f32, color: [u8; 3], s: &str, alpha: f32) {
+        self.draw_text_font(fb, &self.font, x as f32, y as f32, size, color, s, alpha);
+    }
+    pub fn draw_text_bold(&self, fb: &mut Framebuffer, x: i32, y: i32, size: f32, color: [u8; 3], s: &str) {
+        self.draw_text_font(fb, &self.font_bold, x as f32, y as f32, size, color, s, 1.0);
+    }
+    fn draw_text_font(&self, fb: &mut Framebuffer, font: &FontVec, x: f32, y: f32, size: f32, color: [u8; 3], s: &str, alpha: f32) {
+        // Regular-subset fallback: glyphs missing from the 1191 subset cmap
+        // (gid 0, e.g. 'G','z','9',':') are drawn from the full system Arial,
+        // mirroring Flash's device-font substitution.
+        let use_fallback = std::ptr::eq(font, &self.font);
+        // Bold (1205) fields: Flash renders embedded 1205 outlines where the
+        // subset has the glyph (no layout table -> device Arial Bold advances,
+        // substitution for missing glyphs). Mirror: subset outline, Arial advance (cont678).
+        let use_bold_sub = std::ptr::eq(font, &self.font_bold);
+        let scaled = font.as_scaled(self.px_for(font, size));
+        let mut caret_x = x;
+        let mut baseline_y = y + scaled.ascent();
+        let mut prev_glyph: Option<(ab_glyph::GlyphId, &FontVec)> = None;
+        for ch in s.chars() {
+            if ch == '\n' { caret_x = x; baseline_y += size * 1.25; prev_glyph = None; continue; }
+            let mut gid = font.glyph_id(ch);
+            let mut active: &FontVec = font;
+            let mut outline_font: Option<&FontVec> = None;
+            if use_bold_sub && ch != ' ' {
+                let sgid = self.font_bold_sub.glyph_id(ch);
+                if sgid.0 != 0 { outline_font = Some(&self.font_bold_sub); gid = sgid; }
+            }
+            if use_fallback && gid.0 == 0 && ch != ' ' {
+                let fgid = self.font_full.glyph_id(ch);
+                if fgid.0 != 0 { active = &self.font_full; gid = fgid; }
+            }
+            let scaled = active.as_scaled(self.px_for(active, size));
+            // Flash text layout applies font kerning between pairs drawn from
+            // the same font instance (cont580); fallback-substituted glyphs
+            // break the pair (device-font substitution in the player too).
+            if let Some((pgid, pactive)) = prev_glyph {
+                if std::ptr::eq(pactive, active) { caret_x += scaled.kern(pgid, gid); }
+            }
+            // Advance glyph (for kern pairs + caret) stays the device font's;
+            // only the outline may come from the 1205 subset.
+            let adv_gid = if outline_font.is_some() { font.glyph_id(ch) } else { gid };
+            prev_glyph = Some((adv_gid, active));
+            let (ofont, ogid) = match outline_font { Some(f) => (f, gid), None => (active, gid) };
+            let oscaled = ofont.as_scaled(self.px_for(ofont, size));
+            // Rasterize at the glyph's own fractional origin (ab_glyph handles subpixel placement
+            // correctly in glyph-local coords); translate by the outline's pixel bounds origin.
+            let glyph = ogid.with_scale_and_position(self.px_for(ofont, size), ab_glyph::point(caret_x, baseline_y));
+            if let Some(outlined) = oscaled.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                outlined.draw(|gx, gy, cov| {
+                    fb.blend((bounds.min.x + gx as f32).round() as i32, (bounds.min.y + gy as f32).round() as i32, color[0], color[1], color[2], cov * alpha);
+                });
+            }
+            caret_x += scaled.h_advance(adv_gid);
+        }
+    }
+    fn text_width_bold(&self, size: f32, s: &str) -> f32 {
+        let scaled = self.font_bold.as_scaled(self.px_for(&self.font_bold, size));
+        let mut total = 0.0f32;
+        let mut prev: Option<ab_glyph::GlyphId> = None;
+        for c in s.chars() {
+            if c == '\n' { prev = None; continue; }
+            let gid = self.font_bold.glyph_id(c);
+            if let Some(pgid) = prev { total += scaled.kern(pgid, gid); }
+            total += scaled.h_advance(gid);
+            prev = Some(gid);
+        }
+        total
+    }
+    /// Bold variant of draw_field (font 1205 fields).
+    fn draw_field_b(&self, fb: &mut Framebuffer, x: f32, y: f32, size: f32, color: [u8; 3], s: &str, align: u8, boxw: i32, erase: Option<[u8; 4]>) {
+        let lines: Vec<&str> = s.split('\n').collect();
+        let lh = size * 1.25; // float pitch, cumulative (cont351; was per-line rounded)
+        if let Some(c) = erase { fb.fill_rect(x.round() as i32, y.round() as i32, boxw.max(1), ((lh * lines.len() as f32).ceil() as i32).max(2), c); }
+        // Flash edit-field baseline = placeY + fontHeight (measured vs FFDec exports
+        // at fh 11/16/19/23/25, cont680); draw_text_font baselines at y+ascent, so
+        // shift by (size - ascent) to land on the true baseline.
+        let dy = size - self.font_bold.as_scaled(self.px_for(&self.font_bold, size)).ascent();
+        let mut cy = y + dy;
+        for line in &lines {
+            let w = self.text_width_bold(size, line);
+            // Flash lays out text at fractional x (center/right alignment is not snapped);
+            // keep the subpixel offset so ab_glyph AA matches the player rasterizer.
+            let sx = match align { 1 => x + (boxw as f32 - w) / 2.0, 2 => x + boxw as f32 - w, _ => x };
+            self.draw_text_font(fb, &self.font_bold, sx, cy, size, color, line, 1.0);
+            cy += lh;
+        }
+    }
+    /// AS2 edit-text field: align 0=left 1=center 2=right; box x..x+boxw.
+    /// Erases the box with `erase` first when Some (field bg in the frame).
+    fn draw_field(&self, fb: &mut Framebuffer, x: f32, y: f32, size: f32, color: [u8; 3], s: &str, align: u8, boxw: i32, erase: Option<[u8; 4]>) {
+        let lines: Vec<&str> = s.split('\n').collect();
+        let lh = size * 1.25; // float pitch, cumulative (cont351; was per-line rounded)
+        if let Some(c) = erase { fb.fill_rect(x.round() as i32, y.round() as i32, boxw.max(1), ((lh * lines.len() as f32).ceil() as i32).max(2), c); }
+        // Flash edit-field baseline = placeY + fontHeight (cont680); shift past draw_text_font's y+ascent.
+        let dy = size - self.font.as_scaled(self.px_for(&self.font, size)).ascent();
+        let mut cy = y + dy;
+        for line in &lines {
+            let w = self.text_width(size, line);
+            let sx = match align { 1 => x + (boxw as f32 - w) / 2.0, 2 => x + boxw as f32 - w, _ => x };
+            self.draw_text_font(fb, &self.font, sx, cy, size, color, line, 1.0);
+            cy += lh;
+        }
+    }
+    fn zone(zones: &mut Vec<Zone>, x: f32, y: f32, w: f32, h: f32, action: UiAction, label: &str) {
+        zones.push(Zone { x, y, w, h, action, label: label.to_string() });
+    }
+    fn blit(&self, fb: &mut Framebuffer, pack: &AssetPack, name: &str, frame: usize, ox: f32, oy: f32, scale: f32, flip: bool, alpha: f32) {
+        if let Some(r) = pack.rect(name, frame) { fb.blit_at(pack, r, ox, oy, scale, flip, alpha); }
+    }
+    fn blit_aniso(&self, fb: &mut Framebuffer, pack: &AssetPack, name: &str, frame: usize, ox: f32, oy: f32, sx: f32, sy: f32) {
+        if let Some(r) = pack.rect(name, frame) { fb.blit_at_aniso(pack, r, ox, oy, sx, sy, false, 1.0); }
+    }
+    /// Render one frame. Returns clickable zones for the current screen.
+    pub fn render(&self, sim: &Sim, pack: &AssetPack, panel: Panel, page: i32, fb: &mut Framebuffer) -> Vec<Zone> {
+        // SWF sprites 1533 (Options) / 1496 (Curiosity) unload when their main
+        // frame is left: keycap dy drift + ascend cost latch reset on re-entry (cont672).
+        let prev_panel = self.last_panel.get();
+        if prev_panel != panel {
+            if panel == Panel::Options {
+                for c in &self.digit_dy { c.set(0); }
+                self.digit_press.set(0); self.digit_prev_down.set(false); self.digit_prev_hover.set(0);
+            }
+            if panel == Panel::Curiosity {
+                self.asc_cost_one.set(false); self.asc_prev_down.set(false); self.asc_prev_hover.set(false);
+            }
+            self.last_panel.set(panel);
+        }
+        let mut zones = Vec::new();
+        match sim.phase {
+            Phase::Combat => self.render_combat(sim, pack, fb),
+            Phase::Results => self.render_results(sim, pack, fb, &mut zones),
+            Phase::Menu => self.render_menu(sim, pack, panel, page, fb, &mut zones),
+        }
+        zones
+    }
+
+    fn render_menu(&self, sim: &Sim, pack: &AssetPack, panel: Panel, page: i32, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        let s = &sim.save;
+        match panel {
+            Panel::Intro => {
+                // 1181 sub-pages: f1 btn1153->f2; f2 btn1175->f3, btn1176->f1; f3 btn1178->hub, btn1153->f2.
+                // places rel1181@(38.1,8): next @(586.9,237.3) 35x29 flipped => abs (590,245); prev @(496.9,237.3) => abs (535,245).
+                let pg = sim.intro_page.clamp(1, 3) as usize;
+                fb.fill_rect(0, 0, 640, 300, WHITE); // stage bg white (SetBackgroundColor); sprite art is transparent-backed
+                self.blit(fb, pack, &format!("intro{}", pg), 0, 38.1, 8.0, 1.0, false, 1.0);
+                if pg < 3 { Self::zone(zones, 590.5, 244.8, 35.0, 29.0, UiAction::IntroNext, "intro-next"); } // shape1152 hit flipped: place abs (625,245.3) scaleX-1
+                else { Self::zone(zones, 590.5, 244.8, 35.0, 29.0, UiAction::OpenPanel(Panel::Menu), "intro-enter"); } // shape1152 hit flipped
+                if pg > 1 { Self::zone(zones, 534.5, 244.8, 35.0, 29.0, UiAction::IntroPrev, "intro-prev"); } // shape1152 hit
+            }
+            Panel::Shop => { fb.blit_frame_bg(pack, 5); self.render_shop(sim, pack, fb, zones); }
+            Panel::Curiosity => { fb.blit_frame_bg(pack, 8); self.render_curiosity(sim, pack, fb, zones); }
+            Panel::Options => { fb.blit_frame_bg(pack, 6); self.render_options(sim, pack, fb, zones); }
+            Panel::Badges => { fb.blit_frame_bg(pack, 10); self.render_badges(sim, pack, fb, zones); }
+            Panel::TotalStats => { fb.blit_frame_bg(pack, 9); self.render_total_stats(sim, fb, zones); }
+            Panel::SecretBadges => { fb.blit_frame_bg(pack, 11); self.render_secret_badges(sim, pack, fb, zones); }
+            Panel::DeleteConfirm => { fb.blit_frame_bg(pack, 7); Self::zone(zones, 232.6, 220.7, 21.9, 13.0, UiAction::DeleteSave, "delete-yes"); Self::zone(zones, 310.8, 181.4, 154.4, 103.8, UiAction::OpenPanel(Panel::Menu), "delete-no"); } // btn1537 place scale .25 hit1535; btn1539 scale 2.0 hit1521 (cont303)
+            Panel::Credits => { fb.blit_frame_bg(pack, 16); }
+            Panel::AscendNag => { fb.blit_frame_bg(pack, 13); self.render_ascend_nag(sim, fb, zones); }
+            Panel::AscendAlloc => { fb.blit_frame_bg(pack, 14); self.render_ascend_alloc(sim, fb, zones); }
+            Panel::Skills => { fb.blit_frame_bg(pack, 2); self.render_hub(sim, pack, fb, zones, s.skillpage); }
+            _ => { fb.blit_frame_bg(pack, 2); self.render_hub(sim, pack, fb, zones, s.skillpage); }
+        }
+        let _ = (s, page);
+    }
+
+    fn render_hub(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer, zones: &mut Vec<Zone>, skills: bool) {
+        let s = &sim.save;
+        // 1224 missions sprite abs origin (235,-54); rows at rel y 45*i+11, x455 abs
+        let off = (s.pageoffset.clamp(0.0, 85.0)) as i32;
+        let howmany = sim.howmany_missions() as i32;
+        for i in 1..=5i32 {
+            let mid = off + i;
+            if mid > howmany { break; }
+            let m = match MISSIONS.iter().find(|m| m.key == mid.to_string()) { Some(m) => m, None => continue };
+            let row_y = 45 * i - 43; // SWF row origin abs y (see notes above)
+            let locked = !sim.mission_unlocked(m);
+            // grade medal 1190 rel row (-10.7,-0.35) = abs (444.9,row_y-0.35) scale .463.
+            // 1197 frame2 (locked/placeholder rows) has NO grade_mc place (levelname replaces
+            // it at depth1) - medal only on unlocked frame1 rows.
+            if !locked {
+                let gframe = s.missiongrade.get(&mid.to_string()).map(|g| (*g as usize).saturating_sub(1)).unwrap_or(8);
+                self.blit_aniso(fb, pack, "grade", gframe, 444.9, (row_y as f32) - 0.35, 0.4627838, 0.45455933); // 1190 place scale (cont391; was uniform .463)
+                // btn1194 battle disc (shape 1193, place rel1197 (-43,2.35) -> abs (412.6,row_y+2.35)); frame1 rows only (cont641 #6)
+                self.blit(fb, pack, "battlebtn", 0, 412.6, row_y as f32 + 2.35, 1.0, false, 1.0);
+                Self::zone(zones, 412.6, row_y as f32 + 2.35, 30.0, 28.0, UiAction::StartMission(mid.to_string()), m.name); // btn1194 in 1197 f1 only; f2 removes d4 (cont651)
+            }
+            // score 1192 rel row (36,4) => abs (491.6,row_y+4); SWF: g==undefined -> score_txt=""
+            let score = s.missionscore.get(&mid.to_string()).copied().unwrap_or(0.0);
+            let played = s.missiongrade.contains_key(&mid.to_string());
+            let stext = if !played { String::new() } else { match s.scoredisptype as i32 {
+                2 => { let gs = m.gs.max(1.0); let gp = (10000.0 * score / gs).round() / 100.0; format!("{}%", fmt_as2f(gp)) } // 1197 load: gradepart% AS2 number string
+                3 => { let gp = (10000.0 * score / m.gs.max(1.0)).round() / 100.0; apply_commas((gp * mid as f64).round()) }
+                _ => apply_commas(score),
+            } };
+            self.draw_field(fb, 492.0, row_y as f32 + 4.0, 22.0, BLACK, &stext, 0, 151, None); // 1192 fh22 align0 w151 abs (491.6,row_y+4); no erase: pack cell blanked white, red band under-art must show (cont280)
+            let unlocked = !locked;
+            // NOTE cont303 comment claimed btn1194 persists into frame2; tags prove
+            // RemoveObject2 depth4 in 1197 f2 - locked rows have NO button (cont651).
+            // 1197 load assigns levelname color BEFORE frame2 text replacement:
+            // locked/placeholder text retains blue/red (cont621). Ours must too.
+            let ncol = if m.a.odds == 13370.0 { [0, 0, 255] } else if m.a.odds <= 980.0 || m.b.odds <= 980.0 || m.c.odds <= 980.0 { [255, 0, 0] } else { BLACK };
+            if unlocked {
+                self.draw_field(fb, 212.0, row_y as f32 + 8.0, 16.0, ncol, m.name, 2, 192, Some(WHITE)); // 1195 align1 textw191.9
+            } else if m.is_placeholder() {
+                self.draw_field(fb, 212.0, row_y as f32 + 8.0, 14.0, ncol, "(Placeholder for future mission)", 1, 397, Some(WHITE)); // 1196 align2 textw396.9
+            } else if mid < 80 {
+                let need = (m.req_gp - s.totalgp).max(0.0) as i64;
+                self.draw_field(fb, 212.0, row_y as f32 + 8.0, 14.0, ncol, &format!("{} Grade Points required.", need), 1, 397, Some(WHITE));
+            } else {
+                self.draw_field(fb, 212.0, row_y as f32 + 8.0, 14.0, ncol, "", 1, 397, Some(WHITE));
+            }
+        }
+        // page_txt 1203 rel1224 (135.95,287.4) => abs (371.05,233.4); prev 1201 (85.4,285.35)=>abs (320.5,231.35) 35x29; next 1202 flipped at (530.4,231.4)
+        self.draw_field(fb, 371.0, 233.0, 23.0, BLACK, &format!("Page {}", off / 5 + 1), 1, 110, None); // 1203 align2 textw110; no erase: red band (cont280)
+        Self::zone(zones, 320.0, 230.85, 35.0, 29.0, UiAction::Page(Panel::Missions, -1), "prev"); // shape1152 @-0.5,-0.5
+        Self::zone(zones, 495.9, 230.9, 35.0, 29.0, UiAction::Page(Panel::Missions, 1), "next"); // 1202 flipped scaleX-1: hit x495.9..530.9 (was disjoint!)
+        // SHOP 1207 rel1224 (-14.45,284.4) => abs (220.65,230.4) 90x33; OPTIONS 1210 (-14.45,318.55) => (220.65,264.55)
+        Self::zone(zones, 219.65, 229.4, 90.0, 33.0, UiAction::OpenPanel(Panel::Shop), "Shop"); // shape1204 hit 90x33 @-1,-1
+        Self::zone(zones, 219.65, 263.55, 90.0, 33.0, UiAction::OpenPanel(Panel::Options), "Options"); // shape1208 hit
+        if s.level >= 10.0 {
+            Self::zone(zones, 543.2, 263.6, 90.0, 33.0, UiAction::OpenPanel(Panel::Badges), "Badges"); // shape1211 hit @btn abs (544.2,264.6)
+        }
+        if s.dynascoretype {
+            // 1223 sprite abs (357.4,267): btns 1218@(0,0) 1218->type1, 1220@(50,0)->type2, 1222@(100,0)->type3, each 44x33
+            for (k, ty) in [(0i32, 1i32), (50, 2), (100, 3)] {
+                Self::zone(zones, 356.4 + k as f32, 266.0, 44.0, 33.0, UiAction::SetScoreDisp(ty), "scoredisp"); // shape1215 hit 44x33 @-1,-1
+            }
+            // up-state art (cont396): 1215 light-red face + black outline + 1205 label (2,4).
+            // Not in pack bg: 1223 frame2 only shown when dynascoretype (load script).
+            for (k, lab) in [(0i32, "Sc"), (50, "%"), (100, "%S")] {
+                let bx = 356.4 + k as f32;
+                fb.fill_rect(bx as i32, 266, 44, 33, [255, 153, 153, 255]);
+                fb.border_rect(bx as i32, 266, 44, 33, [0, 0, 0, 255]);
+                self.draw_text_bold(fb, (bx + 3.0) as i32, 271, 20.0, BLACK, lab);
+            }
+            // button state art (cont396): hover/press = pure red (1217) over baked up (1215 light red)
+            for k in [0i32, 50, 100] {
+                let bx = 356.4 + k as f32;
+                let hov = self.mouse.0 >= bx && self.mouse.0 < bx + 44.0 && self.mouse.1 >= 266.0 && self.mouse.1 < 299.0;
+                if hov { fb.fill_button_face(bx as i32, 266, 44, 33, [255, 0, 0, 255]); } // cont396: face recolor keeps baked outline/label
+            }
+        }
+        if skills { self.render_skillstat(sim, pack, fb, zones); } else { self.render_stats(sim, fb); }
+        // Side tabs 1375 d54(1369)/d57(1374) sit ABOVE 1363 d25 (tabs inside it): zones added
+        // last so reversed hit_test gives them priority in the 1px overlap strip (cont305).
+        Self::zone(zones, 6.5, 40.05, 20.0, 34.5, UiAction::SetSkillPage(true), "side-skills"); // shape1364 hit (-0.5,0.05,19.5,34.55)
+        Self::zone(zones, 6.5, 74.05, 20.0, 34.5, UiAction::SetSkillPage(false), "side-stats"); // shape1370 hit
+    }
+
+    fn render_stats(&self, sim: &Sim, fb: &mut Framebuffer) {
+        // Sprite 1363 frame2 (frame3 if ascended) at abs (26,13): replaces skillmain (1333).
+        // Panel 1334/1352: 232-gray 186x171 (279 ascended), label col 1335 maroon (204,0,102) x7.45..58.5 y6.55..165.5.
+        // Value fields rel1363 x70 w111 fh11 align1 center; labels rel x9..11 static.
+        let s = &sim.save;
+        let asc = s.ascents > 0.0;
+        // SWF 1363 frame2 REMOVES skillmain entirely; our pack bg bakes frame1
+        // (skills) art statically. Erase its full extent first (cont641 #3):
+        // panel slab abs (25.5,39.5)-(213.5,270.5) + tabs (26,13)-(215,41).
+        fb.fill_rect(26, 13, 189, 258, WHITE);
+        // Panel 1334/1352 (cont680): path (-0.5,-0.4) 186x171 (279 tall ascended) rel1363,
+        // 1px black stroke centered on edge. Ref gray ink bbox sprite x1..184 y1..169.
+        {
+            let ph = if asc { 279.0 } else { 171.0 };
+            fb.fill_rrect(25.0, 12.0, 188.0, ph + 2.0, 0.5, [0, 0, 0, 255]); // stroke outer (path +-0.5)
+            fb.fill_rect(27, 14, 184, if asc { 277 } else { 169 }, [232, 232, 232, 255]); // fill inside stroke
+        }
+        // Label pills 1335 (cont680): 8 rounded rects r=3 rel1363 x8..48 (ATTACK 8..58),
+        // y bands 7.05..25.05 +20k; pink fill, 1px black stroke. Gray gaps show between.
+        for &(py, pw) in &[(7.05f32, 40.0f32), (27.0, 40.0), (47.0, 50.0), (67.0, 40.0), (87.0, 40.0), (107.0, 40.0), (127.0, 40.0), (147.0, 40.0)] {
+            fb.pill(26.0 + 8.0, 13.0 + py, pw, 18.0, 3.0, [204, 0, 102, 255]);
+        }
+        if asc {
+            // 1353 blue pills (frame3): same x/w, y bands 185.05..203.05 +20k (4 pills)
+            for k in 0..4 {
+                fb.pill(26.0 + 8.0, 13.0 + 185.05 + 20.0 * k as f32, 40.0, 18.0, 3.0, [0, 0, 255, 255]);
+            }
+        }
+        let exppct = if s.exptnl > 0.0 { (100.0 * s.exptotal / s.exptnl).round() as i64 } else { 0 };
+        let mpr = (s.mprecov * 300.0).round() / 10.0;
+        let spd = if s.bowwindup > 0.0 { (100.0 * s.bowwindmax / (30.0 * s.bowwindup)).round() / 100.0 } else { 0.0 };
+        let dex_txt = if s.dexbonus > 0.0 { format!("{} ({}+{})", as_i(s.dex), as_i(s.level * 5.0), as_i(s.dexbonus * 5.0)) } else { format!("{}", as_i(s.dex)) };
+        // abs y = 13 + relY: lvl 8, exp 29, atk 50, mp 70, mpr 89.7, spd 110.2, dex 130.2, fam 150.2; asc: xpb 188.2 meb 207.7 skb 227 spb 248.2
+        // widths = SWF textw (bounds-4): 1344:107 1345:123(exp) 1346-1351:107 1359-1362:107 (cont367)
+        let rows: [(&str, i32, i32, u8, i32); 12] = [
+            (&format!("{}", as_i(s.level)), 96, 21, 1, 107),
+            (&format!("{} ({}%)", as_i(s.exptotal), exppct), 80, 42, 1, 123), // 1345 place x80 (cont641)
+            (&format!("{} ~ {}", as_i(sim.min_damage()), as_i(sim.max_damage())), 96, 63, 1, 107),
+            (&format!("{}", s.mp.round() as i64), 96, 83, 1, 107),
+            (&format!("{} MP/s", fmt_num(mpr)), 96, 103, 1, 107),
+            (&format!("{}s to 100% pow", fmt_num(spd)), 96, 123, 1, 107),
+            (&dex_txt, 96, 143, 1, 107),
+            (&format!("{}", as_i(s.ascents)), 96, 163, 1, 107),
+            (&format!("{}%", as_i(100.0 + s.expbonus * 7.0)), 96, 201, 2, 107),
+            (&format!("{}%", as_i(100.0 + s.mesobonus * 15.0)), 96, 221, 2, 107),
+            (&format!("+{} max sk. lvl.", as_i(s.skillmax)), 96, 240, 2, 107),
+            (&format!("+{} SP", as_i(s.spbonus * 3.0)), 96, 261, 2, 107),
+        ];
+        for (v, x, y, sec, bw) in rows.iter() {
+            if *sec == 2 && !asc { continue; }
+            self.draw_field_b(fb, *x as f32, *y as f32, 11.0, BLACK, v, 2, *bw, None); // 1344-1362 font1205 bold
+        }
+        // label texts (static DefineText, white on maroon/blue): lvl/exp/atk/mp/mpr/spd/dex/fam at rel x~10
+        // labels on maroon col (rel1363 x~10 => abs x36): rows at relY 10.1/30/50/70/90/110/130/150
+        let labels = ["LEVEL", "EXP.", "ATTACK", "FAME", "MP", "Recov", "Speed", "DEX"];
+        // order by place depth: 1336 lvl@10.1, 1337 exp@30, 1338 atk@50, 1339 fam@150, 1340 mp@70, 1341 mpr@90, 1342 spd@110, 1343 dex@130
+        // glyph origin = place + xOffset/20 (cont680): LEVEL 11+0, EXP 9.95+6, ATTACK 10.05+0, MP 11+8, Recov 11+0, Speed 11+0, DEX 11+7, FAME 9+3 (rel1363; +26 abs)
+        let lab_rows: [(&str, i32, i32); 8] = [("LEVEL", 37, 23), ("EXP.", 42, 43), ("ATTACK", 36, 63), ("MP", 45, 83), ("Recov", 37, 103), ("Speed", 37, 123), ("DEX", 44, 143), ("FAME", 38, 163)];
+        let _ = labels;
+        for (lab, x, y) in lab_rows.iter() {
+            self.draw_text_bold(fb, *x, *y, 11.0, [255, 255, 255], lab); // 1336-1343 font1205 bold (cont389; was regular draw_text)
+        }
+        if asc {
+            self.draw_text_bold(fb, 90, 183, 11.0, [255, 0, 0], "BONUSES"); // 1358: place (38,169.8) rel1363, glyph origin rel 38+26=64 => abs 90 (bounds x27.05..87.6 rel1363 incl. place? ink rel 65.05..125.6) (cont680)
+            for (lab, y, x) in [("XP", 201, 46), ("Meso", 221, 40), ("Skill", 240, 42), ("SP", 261, 46)] {
+                self.draw_text_bold(fb, x, y, 11.0, [255, 255, 255], lab); // 1354-1357 places+xOff (11+9 / 10.95+3 / 11+5 / 11+9 rel1363, cont680)
+            }
+        }
+    }
+
+    fn render_skillstat(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        // 1331 abs origin (32,52) (1375@(18,-46)+1363@(8,59)+1333@(59,117)+1331@(-53,-78)).
+        // Grid frame = save.skilltab (1..6), NOT unlocked count. Cells 32x32 per SWF buttons.
+        let tab = sim.save.skilltab.clamp(1, 6);
+        self.blit(fb, pack, "skillgrid", tab - 1, 32.5, 52.5, 1.0, false, 1.0); // integer dest (26,40): 1:1 texel path, no area blur (cont641 #4)
+        // spleft 1240 rel1331 (34,185) => abs (66,237)
+        self.draw_field(fb, 66.0, 237.0, 14.0, BLACK, &format!("Skill points: {}", as_i(sim.save.skillpoints)), 0, 97, Some([153, 153, 153, 255])); // textw97 (cont641) // erase baked initialText "Skill Points: 90" in skillgrid export (cont480)
+        for (n, cx, cy) in skill_cells_for_tab(tab).iter() {
+            Self::zone(zones, (32 + cx) as f32, (52 + cy) as f32, 32.0, 32.0, UiAction::SpendSkill(*n, false), &format!("skill {}", n));
+        }
+        // tabs 1237 abs origin (26,13): btns 1226@(0,0) 1228@(47,0) 1230@(94,0) 1232@(139.95,0) 1234@(150,0) 1236@(155.8,0), each ~48x28.
+        // Visible only up to tabs_unlocked (tabschecker frame). Click sets skillpage=tab n (truthy => skills panel).
+        let tabs = sim.save.tabs_unlocked();
+        self.blit(fb, pack, "tabs", tabs.saturating_sub(1), 26.0, 13.0, 1.0, false, 1.0);
+        // Tabs sprite 1237 frames 5/6 MOVE-scale earlier tab buttons (scaleX .798/.664):
+        // hit boxes squeeze with the graphics. (x,w) per unlocked-count from place matrices.
+        let tab_boxes: &[(f32, f32)] = match tabs {
+            5 => &[(0.0, 37.9), (37.5, 37.9), (75.0, 37.9), (112.5, 37.9), (150.0, 37.9)],
+            6 => &[(0.0, 31.5), (31.2, 31.5), (62.7, 31.5), (94.0, 31.5), (125.2, 31.5), (155.8, 31.6)], // cont477: last tabs scaled too (was 47.5)
+            _ => &[(0.0, 47.5), (47.0, 47.5), (94.0, 47.5), (139.9, 47.5), (150.0, 47.5), (155.8, 47.5)],
+        };
+        for tt in 1..=tabs {
+            let (tx, tw) = tab_boxes[tt - 1];
+            Self::zone(zones, 26.0 + tx - 0.5, 12.5, tw, 28.0, UiAction::SetSkillTab(tt), "tab");
+        }
+        // skillinfo_mc (1304): follows mouse (event_mc enterFrame), shown on rollOver of a cell button.
+        let (mx, my) = self.mouse;
+        if mx >= 0.0 {
+            for (n, cx, cy) in skill_cells_for_tab(tab).iter() {
+                let (gx, gy) = ((32 + cx) as f32, (52 + cy) as f32);
+                if mx >= gx && mx < gx + 32.0 && my >= gy && my < gy + 32.0 {
+                    self.render_skill_popup(sim, pack, fb, *n, mx, my);
+                    break;
+                }
+            }
+        }
+        // dumppts_txt 1332 abs (28,273) fh14 align0 w188 (font1239 Arial reg): state from 1333 load/Space handler
+        {
+            let (txt, col): (&str, [u8; 3]) = if sim.shiftkeydown {
+                ("Click to add 5 points to a skill", [255, 0, 0])
+            } else if sim.dumppts_toggled {
+                ("Click to add 5 points to a skill", [255, 255, 255])
+            } else if sim.save.skillpoints >= 10.0 {
+                ("SPACE to toggle 5 SP/click", [0, 0, 255])
+            } else {
+                ("Click to add 5 points to a skill", [255, 255, 255])
+            };
+            self.draw_field(fb, 28.0, 273.0, 14.0, col, txt, 0, 188, None);
+        }
+    }
+
+    fn render_skill_popup(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer, n: usize, mx: f32, my: f32) {
+        // 1304 frame2: bg 1256 navy (0,0,102) 182x120 at (-4.3,-4.3) scale(1,1.304); fields rel below.
+        let mut info = sim.save.skill_info(n);
+        if n == 24 && sim.popup_allows { info.info_a = "Allows you to take the ascendance".to_string(); } // btn1330 release rewrote skinfo (cont472)
+        let pw = 182i32; let ph = 120i32;
+        let ox = mx as i32; // SWF skillinfo_mc follows mouse unclamped (may draw offscreen; fb clips)
+        let oy = my as i32;
+        // 1304 f2 bg shape 1256 alphaMultTerm 192 (75% over panel) - direct blended fill over clipped rect
+        {
+            let x0 = (ox - 4).max(0); let y0 = (oy - 4).max(0);
+            let x1 = (ox - 4 + pw).min(fb.w as i32); let y1 = (oy - 4 + ph).min(fb.h as i32);
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let i = (((yy as u32) * fb.w + xx as u32) * 4) as usize;
+                    fb.pixels[i] = (0.0f32 * 0.75 + fb.pixels[i] as f32 * 0.25).round() as u8;
+                    fb.pixels[i + 1] = (0.0f32 * 0.75 + fb.pixels[i + 1] as f32 * 0.25).round() as u8;
+                    fb.pixels[i + 2] = (102.0f32 * 0.75 + fb.pixels[i + 2] as f32 * 0.25).round() as u8;
+                }
+            }
+        }
+        let red: [u8; 3] = [255, 102, 100];
+        let wh: [u8; 3] = [255, 255, 255];
+        let pk: [u8; 3] = [255, 204, 204];
+        let hc = if info.red { red } else { wh };
+        let tc = if info.red { wh } else { pk };
+        // Icon tile: SWF per-skill frames place a 32x32 shape at local (0,0); the pack
+        // frame is the whole 1304 export whose canvas origin sits at bounds-min
+        // (-4.3,-4.3), so the tile lives at export (+4,+4). Crop exactly that (cont666);
+        // the old (0,0,40x40) crop shifted the icon +4,+4 with navy margin showing.
+        if let Some(fr) = pack.rect("skillinfo", n) {
+            let ir = hs_assets::Rect { x: fr.x + 4, y: fr.y + 4, w: 32, h: 32, ox: 0.0, oy: 0.0, frame: 0 };
+            fb.blit_at(pack, ir, ox as f32, oy as f32, 1.0, false, 1.0);
+        }
+        self.draw_field_b(fb, ox as f32 + 39.0, oy as f32 - 2.35, 14.0, hc, &info.name, 0, 140, None); // 1257 place (39,-2.35) fh14 bold (cont681)
+        self.draw_field(fb, ox as f32 + 39.0, oy as f32 + 17.25, 11.0, hc, &info.level, 0, 80, None); // 1258 place (39,17.25) fh11 (cont681)
+        self.draw_field(fb, ox as f32 + 122.95, oy as f32 + 17.3, 11.0, hc, &info.mp, 1, 46, None); // 1263 place (122.95,17.3) align1 (cont681)
+        self.draw_field(fb, ox as f32 + 2.0, oy as f32 + 33.45, 11.0, hc, &info.info_a, 0, 176, None); // 1259 place (2,33.45) (cont681)
+        self.draw_field(fb, ox as f32 + 2.0, oy as f32 + 47.7, 11.0, hc, &info.info_b, 0, 176, None); // 1264 place (2,47.7) (cont681)
+        self.draw_field(fb, ox as f32 + 2.05, oy as f32 + 63.9, 9.0, tc, &info.this_lv, 0, 176, None); // 1260 place (2.05,63.9) fh9 (cont681)
+        if !info.next_lv.is_empty() {
+            self.draw_field(fb, ox as f32 + 2.0, oy as f32 + 84.05, 10.0, hc, "Next Level", 0, 176, None); // 1261 place (2,84.05) fh10 (cont681)
+            self.draw_field(fb, ox as f32 + 2.05, oy as f32 + 99.25, 9.0, tc, &info.next_lv, 0, 176, None); // 1262 place (2.05,99.25) fh9 (cont681)
+        }
+    }
+    fn render_shop(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        let s = &sim.save;
+        // 1479 static instance (1496 d15 @ abs (491,1.7)): frame1 blue placeholder texts
+        // remain visible above rows in SWF (never scripted/cleared; stripped in pack cleans).
+        // Fonts: 1472/1473/1474 all 1205 bold (fh 16/19/16).
+        self.draw_field_b(fb, 192.1, 11.55, 16.0, [0, 0, 255], "Name of Bow", 2, 177, None);
+        self.draw_field_b(fb, 386.0, 10.4, 19.0, [0, 0, 255], "ATK", 1, 51, None);
+        self.draw_field_b(fb, 453.5, 11.7, 16.0, [0, 0, 255], "Cost", 0, 98, None);
+        self.draw_field(fb, 5.0, 104.0, 23.0, BLACK, &apply_commas(s.totalscore), 2, 169, Some(WHITE)); // 1493 textw168.5
+        self.draw_field(fb, 6.0, 43.0, 23.0, BLACK, &format!("{}", as_i(s.totalgp)), 2, 169, Some(WHITE)); // 1495 textw168.5
+        self.draw_field(fb, 21.5, 250.0, 25.0, BLACK, &apply_commas(s.mesos), 2, 152, Some(WHITE)); // 1471 text-left=21.5 (cont370; was fitted 20)
+        let (mn, mx) = (as_i(sim.min_damage()), as_i(sim.max_damage()));
+        let dsz = if mn > 9999 { 19.0 } else { 25.0 };
+        self.draw_field(fb, 21.5, 172.0, dsz, BLACK, &format!("{} ~ {}", mn, mx), 2, if mn > 9999 { 150 } else { 152 }, Some(WHITE)); // 1490/1491 place x21.5 (cont641)
+        let off = s.bowpageoffset.clamp(0.0, 50.0) as i32;
+        let howmanybows = hs_core::howmany_bows(s.yourbow) as i32;
+        for i in 1..=5i32 {
+            let bid = (off + i) as usize;
+            if bid as i32 > howmanybows { break; }
+            let w = match WEAPONS.get(bid - 1) { Some(w) => w, None => continue };
+            let row_y = 38.0 * i as f32 - 3.35; // true origin: 1496@(196.5,-39.35)+puty 38i+36 (cont651)
+            let owned = bid as f64 == s.yourbow;
+            let older = (bid as f64) < s.yourbow;
+            let atktxt = if bid >= 49 { "???".to_string() } else { format!("{}", as_i(w.atk_rep)) }; // w49-51a is "???" string in SWF (cont483)
+            let locked = s.totalscore < w.req_s;
+            if older {
+                self.draw_field(fb, 192.0, row_y + 9.85, 16.0, BLACK, "", 2, 177, Some(WHITE)); // 1461 textw176.95 rel-place +9.85 (cont651)
+            } else if owned {
+                self.draw_field(fb, 192.0, row_y + 9.85, 16.0, BLACK, w.name, 2, 177, Some(WHITE));
+                self.draw_field(fb, 386.0, row_y + 2.0, 25.0, BLACK, &atktxt, 1, 50, Some(WHITE)); // 1462 rel-place +2 (cont651)
+                self.draw_field(fb, 454.0, row_y + 9.8, 16.0, [255, 0, 0], "You have this bow.", 0, 177, Some(WHITE)); // 1465 rel-place +9.8 (cont651)
+            } else if locked {
+                let need = (w.req_s - s.totalscore) as i64;
+                self.draw_field(fb, 193.0, row_y + 9.8, 16.0, BLACK, &format!("- {} more points required -", need), 1, 376, Some(WHITE)); // 1466 rel-place +9.8 (cont651)
+            } else {
+                let cost = sim.bow_cost(bid).unwrap_or(0.0);
+                self.draw_field(fb, 192.0, row_y + 9.85, 16.0, BLACK, w.name, 2, 177, Some(WHITE));
+                self.draw_field(fb, 386.0, row_y + 2.0, 25.0, BLACK, &atktxt, 1, 50, Some(WHITE)); // 1464 rel-place +2 (cont651)
+                self.draw_field(fb, 454.0, row_y + 2.0, 25.0, BLACK, &apply_commas(cost), 0, 128, Some(WHITE)); // 1459 rel-place +2, shares ATK baseline (cont651)
+                self.blit(fb, pack, "battlebtn", 0, 592.0, row_y, 1.0, false, 1.0); // btn1460 disc (shape1193), frame1 only (cont680; was zone-only, tick missing)
+                Self::zone(zones, 592.0, row_y, 30.0, 28.0, UiAction::BuyBow(bid), w.name); // buy btn place rel row origin (1460) (cont651)
+            }
+        }
+        // page_txt rel1496 (148.95,289.4) => abs (345.45,250.05); prev 1468 (98.4,287.35)=>abs (294.9,248) 35x29;
+        // next 1469 flipped (308.3,287.4)=>abs (504.8,248.05); back 1482 (-6.4,287.4)=>abs (190.1,248.05) 90x33;
+        // curiosity 1488 in 1489 rel1496 (328.8,287.4)=>abs (525.3,248.05) -> frame8 (level>=30 gate in 1489 load)
+        self.draw_field(fb, 345.45, 250.0, 23.0, BLACK, &format!("Page {}", off / 5 + 1), 1, 110, Some(WHITE)); // 1470 text-left=345.45 (cont370; was 343)
+        Self::zone(zones, 294.4, 247.5, 35.0, 29.0, UiAction::Page(Panel::Shop, -1), "bowprev"); // shape1152 @-0.5,-0.5
+        Self::zone(zones, 469.8, 247.55, 35.0, 29.0, UiAction::Page(Panel::Shop, 1), "bownext"); // 1469 flipped scaleX-1: hit x469.8..504.8 (was disjoint!)
+        Self::zone(zones, 189.1, 247.05, 90.0, 33.0, UiAction::OpenPanel(Panel::Menu), "back"); // shape1482 hit 90x33 @-1,-1
+        if s.level >= 30.0 { Self::zone(zones, 524.3, 247.05, 90.0, 33.0, UiAction::OpenPanel(Panel::Curiosity), "curiosity"); } // btn1488 hit 90x33
+        let _ = pack;
+    }
+
+    fn render_curiosity(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        // Frame 8: 1544 spreset (490.6,58.15), 1553 fortune (491,109.55), 1568 ascend (491.1,199.6)
+        let s = &sim.save;
+        self.draw_field(fb, 5.0, 104.0, 23.0, BLACK, &apply_commas(s.totalscore), 2, 169, Some(WHITE)); // 1555 textw168.5
+        self.draw_field(fb, 21.5, 250.0, 25.0, BLACK, &apply_commas(s.mesos), 2, 152, Some(WHITE)); // 1554 text-left=21.5 textw152 (cont370)
+        let (mn, mx) = (as_i(sim.min_damage()), as_i(sim.max_damage()));
+        self.draw_field(fb, 21.5, 172.0, if mn > 9999 { 19.0 } else { 25.0 }, BLACK, &format!("{} ~ {}", mn, mx), 2, if mn > 9999 { 150 } else { 152 }, Some(WHITE)); // 1490/1491 place x21.5 (cont641)
+        // spreset row: name rel1544 (-229.9,9.85) => abs (260.7,68); cost (-37.05,2)=>(453.55,60.15); buy 1541 (101,0)=>(591.6,58.15) 30x28
+        if sim.sp_reset_done {
+            // sprite1544 frame2 (1543 name align2 w380 abs x256.6): message only, no cost/button
+            self.draw_field(fb, 257.0, 68.0, 16.0, BLACK, "All skill points have been reset.", 1, 376, Some(WHITE)); // 1543 textw376
+        } else {
+            let spc = sim.sp_reset_cost();
+            self.draw_field(fb, 261.0, 68.0, 16.0, BLACK, "SP Reset", 2, 177, Some(WHITE)); // 1542 textw176.95
+            self.draw_field(fb, 454.0, 60.0, 25.0, BLACK, &apply_commas(spc), 2, 128, Some(WHITE)); // 1540 textw128
+            self.blit(fb, pack, "battlebtn", 0, 591.6, 58.15, 1.0, false, 1.0); // btn1541 disc (cont680)
+            Self::zone(zones, 591.6, 58.15, 30.0, 28.0, UiAction::BuySpReset, "SP Reset");
+        }
+        // fortune row 1553 states (load script): frame3 offer when canzakum && !dynascoretype && ascents>0;
+        // frame2 after any buy this session (name only, align2 w380 abs x257, no button/cost);
+        // else frame1 Fortune Cookie cost1. Re-entry reload resets to load state.
+        if let Some(m) = sim.fortune_msg {
+            self.draw_field(fb, 257.0, 119.0, 16.0, BLACK, m, 1, 376, Some(WHITE)); // frame2 name 1548 textw376
+        } else if s.canzakum && !s.dynascoretype && s.ascents > 0.0 {
+            self.draw_field(fb, 261.0, 119.0, 16.0, BLACK, "% Score Display", 2, 177, Some(WHITE)); // 1551 textw176.95
+            self.draw_field(fb, 454.0, 112.0, 25.0, BLACK, &format!("{}", sim.score_type_cost() as i64), 2, 128, Some(WHITE)); // 1549 textw128; raw 9999999
+            self.blit(fb, pack, "battlebtn", 0, 592.0, 109.55, 1.0, false, 1.0); // btn1550 disc (cont680)
+            Self::zone(zones, 592.0, 109.55, 30.0, 28.0, UiAction::BuyScoreType, "fortune");
+        } else {
+            self.draw_field(fb, 261.0, 119.0, 16.0, BLACK, "Fortune Cookie", 2, 177, Some(WHITE));
+            self.draw_field(fb, 454.0, 112.0, 25.0, BLACK, "1", 2, 128, Some(WHITE)); // 1545 textw128
+            self.blit(fb, pack, "battlebtn", 0, 592.0, 109.55, 1.0, false, 1.0); // btn1546 disc (cont680)
+            Self::zone(zones, 592.0, 109.55, 30.0, 28.0, UiAction::BuyFortune, "fortune");
+        }
+        // ascend row 1568: places ONLY on frame2; load gotoAndStop(2) iff sk24==11 - row invisible otherwise
+        if s.sk(24) == 11.0 { // SWF 1568 load: sk24==11 exactly
+            self.draw_field(fb, 261.0, 209.0, 16.0, BLACK, " Ascendance Test", 2, 181, Some(WHITE)); // 1566 textw180.95; leading space verbatim
+            // btn1565: on(press) cost_txt=1 iff mesos>=99999999; on(releaseOutside) restores
+            // "99,999,999" (dragOut counts: press-out-in-hold shows full price again, SWF-verbatim).
+            let hover_asc = self.mouse.0 >= 592.1 && self.mouse.0 < 622.1 && self.mouse.1 >= 199.6 && self.mouse.1 < 228.6;
+            let prev_down = self.asc_prev_down.get();
+            let prev_hover = self.asc_prev_hover.get();
+            if self.mouse_down && !prev_down && hover_asc {
+                self.asc_cost_one.set(true);
+            }
+            if self.mouse_down && prev_hover && !hover_asc {
+                self.asc_cost_one.set(false); // dragOut -> releaseOutside text restore
+            }
+            if !self.mouse_down && prev_down {
+                self.asc_cost_one.set(false);
+            }
+            self.asc_prev_down.set(self.mouse_down);
+            self.asc_prev_hover.set(hover_asc);
+            let asc_cost = if self.asc_cost_one.get() && s.mesos >= 99999999.0 { "1" } else { "99,999,999" };
+            self.draw_field(fb, 454.0, 202.0, 25.0, BLACK, asc_cost, 2, 128, Some(WHITE)); // 1564 textw128
+            self.blit(fb, pack, "battlebtn", 0, 592.1, 199.6, 1.0, false, 1.0); // btn1565 disc (cont680)
+            Self::zone(zones, 592.1, 199.6, 30.0, 28.0, UiAction::StartAscendance, "ascend");
+        }
+        // totals row: btn 1561 @(592,155.2) chars 1496-family (check glyph: button at right edge 30x28) costs 1234 mesos -> frame9; label texts 1560/1561 static in bg
+        self.blit(fb, pack, "battlebtn", 0, 592.0, 155.2, 1.0, false, 1.0); // btn1561 disc (cont680)
+        Self::zone(zones, 592.0, 155.2, 30.0, 28.0, UiAction::BuyTotalStats, "totalstats");
+        // bottom: shop 1558 (425.4,248) 90x33 -> frame5; mission 1557 (533,248) 90x33 -> frame2.
+        // badluck==true (bad fortune): BOTH buttons start mission 80 instead (btns 1557/1558).
+        if sim.badluck {
+            Self::zone(zones, 424.4, 247.0, 90.0, 33.0, UiAction::UnlockZakum, "to-shop-zakum");
+            Self::zone(zones, 532.0, 247.0, 90.0, 33.0, UiAction::UnlockZakum, "to-mission-zakum");
+        } else {
+            Self::zone(zones, 424.4, 247.0, 90.0, 33.0, UiAction::OpenPanel(Panel::Shop), "to-shop");
+            Self::zone(zones, 532.0, 247.0, 90.0, 33.0, UiAction::OpenPanel(Panel::Menu), "to-mission");
+        }
+        let _ = pack;
+    }
+
+    fn render_options(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        let s = &sim.save;
+        // Draw order follows SWF 1533 depths: keyboard_mc d1 (digit dim) < hotkey_mc d7
+        // (pick icons) < fcurhotkey d11 (follow icon) < qual_txt d14 < toggles d23/d27.
+        // Zone creation order is unchanged (hit_test is reversed: last zone wins).
+        // Key-config (1533 abs (-86.15,29.35)): digit btns 1501 shape 76x64 at rel1533
+        // d1 (120,100) d2 (184,100) d3 (248,100) d4 (120,148) d5 (184,148) d6 (248,148) => abs below.
+        // Digit button 1501 states + key_mc shift quirk (cont323): press +16, dragOut -16,
+        // release-over -16 (press->out->in->release drifts to -16 permanently, as in SWF).
+        // Polling derivation mirrors Flash button events frame-to-frame.
+        {
+            let cells = [(1, 33.85, 129.35), (2, 97.85, 129.35), (3, 161.85, 129.35), (4, 33.85, 177.35), (5, 97.85, 177.35), (6, 161.85, 177.35)];
+            let (mx, my) = self.mouse;
+            let hover_d: i32 = cells.iter().find(|(_, gx, gy)| mx >= *gx && mx < gx + 76.0 && my >= *gy && my < gy + 64.0).map(|(d, _, _)| *d).unwrap_or(0);
+            let down = self.mouse_down;
+            let prev_down = self.digit_prev_down.get();
+            let prev_hover = self.digit_prev_hover.get();
+            let mut press_d = self.digit_press.get();
+            if down && !prev_down && hover_d > 0 {
+                // on(press): key_mc._y += 16
+                self.digit_dy[(hover_d - 1) as usize].set(self.digit_dy[(hover_d - 1) as usize].get() + 16);
+                press_d = hover_d;
+            }
+            if down && press_d > 0 && prev_hover == press_d && hover_d != press_d {
+                // on(dragOut): key_mc._y -= 16
+                self.digit_dy[(press_d - 1) as usize].set(self.digit_dy[(press_d - 1) as usize].get() - 16);
+            }
+            if !down && prev_down {
+                // on(release) fires only when released over the pressed button: key_mc._y -= 16
+                if press_d > 0 && hover_d == press_d {
+                    self.digit_dy[(press_d - 1) as usize].set(self.digit_dy[(press_d - 1) as usize].get() - 16);
+                }
+                press_d = 0;
+            }
+            self.digit_press.set(press_d);
+            self.digit_prev_down.set(down);
+            self.digit_prev_hover.set(hover_d);
+            for (d, gx, gy) in cells {
+                let dy = self.digit_dy[(d - 1) as usize].get();
+                let pressed_in = down && press_d == d && hover_d == d;
+                if dy != 0 || pressed_in {
+                    // redraw glyph zone: white patch (panel behind keys is white), face, shifted glyph.
+                    // Patch = glyph ink bbox union over dy range (stays left of next cell at +64 pitch).
+                    fb.fill_rect((gx + 33.0) as i32, (gy as i32) - 1 + dy.min(0), 30, 24 + dy.abs(), WHITE);
+                    let face = if pressed_in { "digitdown" } else if hover_d == d { "digitover" } else { "digitup" };
+                    self.blit(fb, pack, face, 0, gx, gy, 1.0, false, 1.0);
+                    if let Some(r) = pack.rect("digitkey", (d - 1) as usize) { fb.blit_affine(pack, r, gx + 34.2, gy + 5.1 + dy as f32, 1.0031128, -0.6865692, 0.0, 0.99853516); } // key_mc 1509 place matrix (cont392; was unrotated)
+                } else {
+                    // Idle/hover: SWF clones keyboard_mc for digits 2-6 at runtime (event_mc load);
+                    // the static bg bakes only digit 1's cap. Draw face+glyph every frame for all
+                    // six (cont641 #1) - transparent face exports leave the white panel intact.
+                    let face = if hover_d == d && !down { "digitover" } else { "digitup" };
+                    self.blit(fb, pack, face, 0, gx, gy, 1.0, false, 1.0);
+                    if let Some(r) = pack.rect("digitkey", (d - 1) as usize) { fb.blit_affine(pack, r, gx + 34.2, gy + 5.1, 1.0031128, -0.6865692, 0.0, 0.99853516); }
+                }
+            }
+        }
+        // Picking: hotkey choice icons (1514 sprites in hotkey_mc d7 @rel1533 origin):
+        // animated spawn from click point (sim pick_icons, rel1533 coords -> abs via (-86.15,29.35)).
+        // Normal state = pickicon (1514 composite: icon + button1513 up tile 1510 black@127).
+        // Hover/press (1513 over==down char 1511): icon full-strength (shottype 1415 art;
+        // st1 arrow has no 1415 frame - keeps tiled composite) + pickframe overlay.
+        if sim.now_picking {
+            let (mx, my) = self.mouse;
+            for ic in &sim.pick_icons {
+                let ax = -86.15 + ic.x as f32;
+                let ay = 29.35 + ic.y as f32;
+                let st = ic.st.clamp(1, 14);
+                let hovered = mx >= ax - 0.5 && mx < ax + 32.5 && my >= ay - 0.5 && my < ay + 32.5;
+                if hovered && st >= 2 {
+                    self.blit(fb, pack, "shottype", (st - 1) as usize, ax, ay, 1.0, false, 1.0);
+                    self.blit(fb, pack, "pickframe", 0, ax, ay, 1.0, false, 1.0);
+                } else if hovered {
+                    // st1: plain-arrow icon (1172 placed at sprite (8.5,13.35) in 1514 f1) full-strength + frame
+                    self.blit(fb, pack, "arrow", 0, ax + 8.5, ay + 13.35, 1.0, false, 1.0);
+                    self.blit(fb, pack, "pickframe", 0, ax, ay, 1.0, false, 1.0);
+                } else {
+                    self.blit(fb, pack, "pickicon", (st - 1) as usize, ax, ay, 1.0, false, 1.0);
+                }
+            }
+        }
+        // curhotkey follow (1533 enterFrame, d11): icon at (mouse.x, mouse.y-32), frame = hovered digit's st (1501 rollOver), blank(frame1) elsewhere.
+        // While picking it freezes at the click point (enterFrame gated on !nowpicking).
+        if sim.now_picking {
+            let (px, py) = sim.pick_cursor;
+            // SWF rollOver is ungated: hovering another digit while picking
+            // re-frames the frozen icon to that digit's st (position frozen,
+            // frame follows rollOver; rollOut gated on !nowpicking) (cont667).
+            let mut st = sim.pick_cursor_st;
+            for (d, gx, gy) in [(1, 33.85f32, 129.35f32), (2, 97.85, 129.35), (3, 161.85, 129.35), (4, 33.85, 177.35), (5, 97.85, 177.35), (6, 161.85, 177.35)] {
+                if self.mouse.0 >= gx && self.mouse.0 < gx + 76.0 && self.mouse.1 >= gy && self.mouse.1 < gy + 64.0 {
+                    let q = s.keyconfig[(d - 1) as usize] as i32;
+                    if (1..=14).contains(&q) { st = q; }
+                    break;
+                }
+            }
+            if (1..=14).contains(&st) { self.blit(fb, pack, "shottype", (st - 1) as usize, px as f32, py as f32, 1.0, false, 195.0 / 256.0); }
+        } else {
+            let (mx, my) = self.mouse;
+            if mx >= 0.0 {
+                // SWF: curhotkey follows mouse always (!nowpicking); frame = hovered digit's
+                // keyconfig st (rollOver), else frame1 plain arrow (rollOut) (cont456)
+                let mut st = 1i32;
+                for (d, gx, gy) in [(1, 33.85, 129.35), (2, 97.85, 129.35), (3, 161.85, 129.35), (4, 33.85, 177.35), (5, 97.85, 177.35), (6, 161.85, 177.35)] {
+                    if mx >= gx && mx < gx + 76.0 && my >= gy && my < gy + 64.0 { st = s.keyconfig[(d - 1) as usize] as i32; break; }
+                }
+                if st >= 1 { self.blit(fb, pack, "shottype", (st.clamp(1, 14) - 1) as usize, mx, my - 32.0, 1.0, false, 195.0 / 256.0); }
+            }
+        }
+        self.draw_field(fb, 490.0, 11.0, 20.0, BLACK, sim.qual_display(), 0, 105, Some(WHITE)); // qual_txt 1516 abs (490.1,10.9) w105 fh20 align0
+        Self::zone(zones, 600.8, 7.25, 30.0, 28.0, UiAction::CycleQuality, "quality"); // btn 1517 cycles _quality only (not dmggfx)
+        // Toggles are SWF sprites 1532 (dmggfx) abs (582.8,60.55) and 1527 (oops) abs (582.8,139.95), scale .65 => 49x33
+        Self::zone(zones, 582.8, 60.55, 49.0, 32.6, UiAction::ToggleDmgGfx, "dmggfx-toggle");
+        Self::zone(zones, 582.8, 139.95, 49.0, 32.6, UiAction::ToggleOops, "oops-toggle");
+        // toggle sprite frames: 1532 dmggfx f1=on(true)/f2=off; 1527 oops f1=on(true)/f2=off; place scale .6487.
+        // Pack bg bakes frame1-state toggles: white-out rects first (bg there is plain white).
+        fb.fill_rect(582, 60, 50, 34, WHITE);
+        fb.fill_rect(582, 139, 50, 34, WHITE);
+        self.blit(fb, pack, if s.dmggfx { "toggle_dmg_f1" } else { "toggle_dmg_f2" }, 0, 582.8, 60.55, 0.6487, false, 1.0);
+        self.blit(fb, pack, if s.oops { "toggle_oops_f1" } else { "toggle_oops_f2" }, 0, 582.8, 139.95, 0.6487, false, 1.0);
+        Self::zone(zones, 457.95, 237.25, 90.0, 33.0, UiAction::OpenPanel(Panel::Menu), "back"); // btn1482 hit 90x33 @-1,-1, place abs (458.95,238.25)
+        for (d, gx, gy) in [(1, 33.85, 129.35), (2, 97.85, 129.35), (3, 161.85, 129.35), (4, 33.85, 177.35), (5, 97.85, 177.35), (6, 161.85, 177.35)] {
+            Self::zone(zones, gx, gy, 76.0, 64.0, UiAction::KeyPickDigit(d), "keydigit");
+        }
+        if sim.now_picking {
+            for ic in &sim.pick_icons {
+                let ax = -86.15 + ic.x as f32;
+                let ay = 29.35 + ic.y as f32;
+                Self::zone(zones, ax - 0.5, ay - 0.5, 33.0, 33.0, UiAction::KeyAssign(ic.st), "hotkey-choice"); // btn1513 hit shape1512 33x33 @-0.5,-0.5
+            }
+        }
+        let _ = pack;
+    }
+
+    fn render_ascend_nag(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        // Frame 13: nag_mc 1632 @(16,8.9). Pack frame_13 bg has PAGE-1 text baked in, so pages
+        // 2-4 must erase the text area and draw their own (pages 2/3 decoded 1617/1618 glyphs).
+        const P2: &str = "If you want this game to remain fun, you'll click the green button. Doing so will reset your earned BP to 200 (The result of 16 ascents, from 5BP for the first to 20BP for the 16th). You'll be able to redistribute those on the next screen. After that, you'll get 20BP every ascent.\n\nIf you're a stubborn you-know-what who loves bragging about being able to one-hit Zakum 2 at level 1 and you think you enjoy watching all 1000 arrows of hurricane cut through the screen like a warm knife through butter (you don't), then by all means click the red button. You'll keep all your precious, ill-gotten BP, and you can continue being the god of HunterStory. But you'll still only get 20 BP on subsequent ascents, and you'll always have the option of resetting your file to 200BP.\n\nI won't nag you again though. I have a heart.\nUnlike you.";
+        const P3: &str = "So, those are your options. Either voluntarily reset your file to 200BP and make the game fun again, or don't and be invincible and bored. If you love HunterStory, you'll click the green button.";
+        if sim.nag_page == 4 {
+            fb.fill_rect(0, 16, 640, 284, WHITE);
+            self.draw_field(fb, 18.0, 31.0, 13.0, BLACK, &sim.nag_text(), 1, 604, Some(WHITE)); // 1620 align2 textw603.95 (was align1!)
+            // Buttons 1626/1631 not baked in pack bg: shapes 1621 red / 1627 green, 307x40, black outline 4px(?) (width80 tw=4)
+            let (nc, yc) = {
+                let hov = |x0: f32, y0: f32| self.mouse.0 >= x0 && self.mouse.0 < x0 + 309.0 && self.mouse.1 >= y0 && self.mouse.1 < y0 + 42.0;
+                let dn = self.mouse_down;
+                let nc = if hov(5.85, 155.45) { if dn { [153u8, 0, 0] } else { [255, 102, 102] } } else { [255, 0, 0] }; // 1626 states 1621/1623/1624 (cont396)
+                let yc = if hov(321.8, 156.45) { if dn { [0u8, 153, 0] } else { [102, 255, 102] } } else { [0, 255, 0] }; // 1631 states 1627/1629/1630
+                (nc, yc)
+            };
+            fb.fill_rect(8, 157, 309, 42, [nc[0], nc[1], nc[2], 255]);
+            fb.fill_rect(324, 158, 309, 42, [yc[0], yc[1], yc[2], 255]);
+            self.draw_text_wrapped(fb, 27, 168, 13.0, BLACK, "I want to keep my four gajillion BP and 164,817% EXP and one million DEX", 271);
+            self.draw_text_wrapped(fb, 350, 168, 13.0, BLACK, "Sure, I'll reset myself to 200 total BP", 271);
+            Self::zone(zones, 5.85, 155.45, 309.0, 42.0, UiAction::AscendNagNo, "nag-no"); // shape1621 bounds (-2,-2,307,40) => 309x42; place abs (7.85,157.45)
+            Self::zone(zones, 321.8, 156.45, 309.0, 42.0, UiAction::AscendNagYes, "nag-yes"); // shape1627 bounds (-2,-2,307,40); place abs (323.8,158.45)
+        } else {
+            if sim.nag_page == 2 { fb.fill_rect(0, 16, 640, 232, WHITE); self.draw_nag_records(fb, P2, &[(8.0,28.0,106),(9.0,45.0,108),(113.0,61.0,67),(9.0,94.0,101),(7.0,111.0,103),(5.0,127.0,110),(13.0,144.0,101),(92.0,160.0,75),(174.0,193.0,45),(270.0,226.0,11)]); }
+            if sim.nag_page == 3 { fb.fill_rect(0, 16, 640, 232, WHITE); self.draw_nag_records(fb, P3, &[(8.0,28.0,104),(53.0,45.0,90)]); let noas = as_i(sim.save.ascents); let atxt = if noas > 500 { format!("And I know you freaking love HunterStory, because you've ascended {} freaking times.", noas) } else if noas > 200 { format!("And I know you love HunterStory a lot, because you've ascended {} times.", noas) } else if noas > 100 { format!("And I know you really do, because you've ascended {} times.", noas) } else if noas > 20 { format!("And I know you do, because you've ascended {} times.", noas) } else { "And I know you do, because you've ascended 4000 times.".to_string() }; self.draw_field(fb, 18.0, 77.2, 13.0, BLACK, &atxt, 1, 604, None); } // 1619 acount 1632f3 script thresholds; abs (18,77.2) align2 textw603.95 (cont387; was missing)
+            if sim.nag_page > 1 { Self::zone(zones, 19.5, 249.5, 35.0, 29.0, UiAction::AscendNagPrev, "nag-prev"); } // shape1152 @-0.5,-0.5
+            if sim.nag_page < 4 { Self::zone(zones, 579.5, 249.5, 35.0, 29.0, UiAction::AscendNagNext, "nag-next"); } // 1634 flipped scaleX-1: hit x579.5..614.5 (was disjoint)
+        }
+        let _ = sim.save.ascents;
+    }
+
+    fn render_ascend_alloc(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        // Frame 14: dynamic fields only (static labels in pack frame_14 bg). Field bounds 130.55x21.85 fh15 left.
+        let s = &sim.save;
+        let g = sim.ascend_guilt;
+        let expv = if g { 100.0 + sim.pend[0] * 7.0 } else { 100.0 + (s.expbonus + sim.pend[0]) * 7.0 };
+        let mesv = if g { 100.0 + sim.pend[1] * 15.0 } else { 100.0 + (s.mesobonus + sim.pend[1]) * 15.0 };
+        let dexv = if g { 5.0 + sim.pend[2] * 5.0 } else { 5.0 + (s.dexbonus + sim.pend[2]) * 5.0 };
+        let skv = if g { sim.pend[3] } else { s.skillmax + sim.pend[3] };
+        let spv = if g { sim.pend[4] * 3.0 } else { (s.spbonus + sim.pend[4]) * 3.0 };
+        self.draw_field(fb, 10.45, 166.1, 15.0, [0, 153, 51], &format!("Currently: {}%", expv as i64), 2, 127, Some(WHITE)); // 1652 bonusexp (0,153,51)
+        self.draw_field(fb, 10.4, 225.2, 15.0, [255, 153, 0], &format!("Currently: {}%", mesv as i64), 2, 127, Some(WHITE)); // 1649 bonusmeso (255,153,0)
+        self.draw_field(fb, 236.65, 166.1, 15.0, [255, 0, 0], &format!("Currently: {} DEX", dexv as i64), 2, 127, Some(WHITE)); // 1655 bonusdex (255,0,0)
+        self.draw_field(fb, 236.8, 226.1, 15.0, [0, 0, 255], &format!("Currently: +{}", skv as i64), 2, 127, Some(WHITE)); // 1658 bonusskill (0,0,255)
+        self.draw_field(fb, 446.55, 166.1, 15.0, [153, 0, 255], &format!("Currently: {} SP", spv as i64), 2, 127, Some(WHITE)); // 1662 bonussp (153,0,255)
+        self.draw_field(fb, 10.0, 112.0, 13.0, [0, 0, 255], &sim.ascend_msg, 1, 617, Some(WHITE)); // 1659 bpcount (0,0,255)
+        Self::zone(zones, 151.0, 135.35, 30.0, 28.0, UiAction::AscendAlloc(0), "bp-exp"); // 1663
+        Self::zone(zones, 151.0, 194.0, 30.0, 28.0, UiAction::AscendAlloc(1), "bp-meso"); // 1664
+        Self::zone(zones, 377.9, 134.5, 30.0, 28.0, UiAction::AscendAlloc(2), "bp-dex"); // 1665
+        Self::zone(zones, 377.9, 193.5, 30.0, 28.0, UiAction::AscendAlloc(3), "bp-skill"); // 1666
+        Self::zone(zones, 589.9, 135.5, 30.0, 28.0, UiAction::AscendAlloc(4), "bp-sp"); // 1667
+        Self::zone(zones, 494.8, 214.85, 135.0, 33.0, UiAction::AscendResetBp, "bp-reset"); // shape1671 bounds (-1,-1,134,32) => 135x33
+        Self::zone(zones, 10.0, 253.0, 309.0, 42.0, UiAction::AscendCancel, "ascend-cancel"); // shape1637 bounds (-2,-2,307,40) => 309x42
+        Self::zone(zones, 321.8, 253.0, 309.0, 42.0, UiAction::AscendConfirm, "ascend-confirm"); // shape1642 bounds (-2,-2,307,40)
+        // button state art (cont396): hover/down fills over baked up-state (inset 1px keeps outline/labels)
+        for (bx, by, bw, bh, over, down) in [
+            (10.0f32, 253.0f32, 309.0f32, 42.0f32, [255u8, 153, 153], [255u8, 153, 102]), // 1641 cancel 1637/1639/1640
+            (321.8f32, 253.0f32, 309.0f32, 42.0f32, [153u8, 255, 153], [153u8, 255, 51]), // 1646 confirm 1642/1644/1645
+            (494.8f32, 214.85f32, 135.0f32, 33.0f32, [51u8, 153, 255], [51u8, 153, 255]), // 1672 reset 1668/1670 (over=down)
+        ] {
+            let hov = self.mouse.0 >= bx && self.mouse.0 < bx + bw && self.mouse.1 >= by && self.mouse.1 < by + bh;
+            if hov {
+                let c = if self.mouse_down { down } else { over };
+                fb.fill_button_face(bx as i32, by as i32, bw as i32, bh as i32, [c[0], c[1], c[2], 255]); // cont396: keeps baked label/outline
+            }
+        }
+    }
+
+    fn render_total_stats(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        // Frame 9: fields (align1 center). points 1569 @(11,33.35) w624 fh54; damage 1571 @(11,122.5) fh25;
+        // kills 1573 @(36,180.5) fh40; crits 1577 @(61.5,255.3) fh30; attempts 1579 @(252,122.5) fh40;
+        // wins 1581 @(280.05,192.9) fh32; arrows 1575 @(252,255.3) fh30; losses 1583 @(454,135.9) fh28; quits 1585 @(520,198.2) fh28.
+        let s = &sim.save;
+        self.draw_field(fb, 11.0, 33.0, 54.0, BLACK, &apply_commas(s.alltotalpoints), 2, 620, Some(WHITE)); // 1569 textw619.9
+        self.draw_field(fb, 11.0, 123.0, 25.0, [255, 102, 0], &apply_commas(s.alltotaldamage), 2, 210, Some(WHITE)); // 1571 default (255,102,0) orange (cont374; was black)
+        self.draw_field(fb, 36.0, 181.0, 40.0, [255, 0, 0], &apply_commas(s.alltotalkills), 2, 185, Some(WHITE)); // 1573 default (255,0,0); script sets text only (cont386; was black)
+        self.draw_field(fb, 61.5, 255.3, 30.0, [0, 0, 255], &apply_commas(s.alltotalcrits), 2, 159, Some(WHITE)); // 1577 default (0,0,255) (cont386; was black)
+        self.draw_field(fb, 252.0, 123.0, 40.0, [102, 0, 102], &apply_commas(s.alltotalmissions), 2, 185, Some(WHITE)); // 1579 default (102,0,102); attempts_txt = alltotalmissions (cont386; was black)
+        self.draw_field(fb, 280.05, 192.9, 32.0, [0, 102, 0], &apply_commas(s.alltotalwins), 2, 157, Some(WHITE)); // 1581 default (0,102,0) (cont386; was black)
+        self.draw_field(fb, 252.0, 255.0, 30.0, [102, 51, 0], &apply_commas(s.alltotalarrows), 2, 157, Some(WHITE)); // 1575 default (102,51,0) (cont386; was black)
+        self.draw_field(fb, 454.0, 136.0, 28.0, [255, 0, 51], &apply_commas(s.alltotallosses), 2, 111, Some(WHITE)); // 1583 default (255,0,51) (cont386; was black)
+        self.draw_field(fb, 520.0, 198.0, 28.0, [204, 153, 51], &apply_commas(s.alltotalquits), 2, 111, Some(WHITE)); // 1585 default (204,153,51) (cont386; was black)
+        Self::zone(zones, 498.65, 240.5, 77.2, 51.9, UiAction::OpenPanel(Panel::Curiosity), "stats-ok"); // btn1588 place (500.25,242.1) shape1521 (-1.6,-1.6,75.6,50.3)
+    }
+
+    fn render_secret_badges(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        // Frame 11: badge_mc 1600 @(398.35,-88.65) same card code as frame10; sbadgepageoffset; arrows 1611/1612; back 1604 -> frame10.
+        let s = &sim.save;
+        let off = s.sbadgepageoffset.clamp(0.0, 20.0) as i32;
+        let earned = (0..4).filter(|&i| s.badgx[i]).count();
+        self.draw_field_b(fb, 19.4, 273.3, 20.0, [255, 0, 0], &format!("You've earned {} secret badges so far.", earned), 1, 451, Some(WHITE)); // 1615 textw450.55
+        // scrollsphere: script positions _y = 54 + offset*118/badgepages (1603). Patch baked ball (white bg there).
+        fb.fill_rect(589, 40, 36, 48, WHITE); // full baked ball ink bbox (589..624, 40..87) incl. top outline
+        let pages = sim.sbadge_pages().max(1) as f32; // frame11: floor((highbadge-1)/7), ++ if 0; offset 0 whenever pages<=0 so divisor guard is inert
+        let sy = 54.0 + off as f32 * 118.0 / pages;
+        self.blit(fb, pack, "sphere", 0, 588.6, sy - 1.25, 1.15, false, 1.0); // pack crop is tight 30px ink of 34.5px shape 1601 @(-1.25,-1.25) rel1603@(591,sy): scale 34.5/30 to restore bounds
+        self.draw_field_b(fb, 594.5, sy + 2.0, 25.0, BLACK, &format!("{}", off + 1), 1, 24, None); // 1602 align2 fh25 font1205 w28-4; black default (cont386; was white centered (592,align1,28))
+        Self::zone(zones, 591.8, 11.85, 29.0, 35.0, UiAction::Page(Panel::SecretBadges, -1), "sbadge-prev"); // 1611 rot90 hit rect (matrix-verified cont303)
+        Self::zone(zones, 593.4, 211.5, 29.0, 35.0, UiAction::Page(Panel::SecretBadges, 1), "sbadge-next"); // 1612 rot-90
+        for j in 0..4i32 {
+            let idx = (off * 7 + j) as usize;
+            if idx >= 4 { break; }
+            let (cx, cy) = if j < 3 { (20, 80 + 65 * j) } else { (296, 15) };
+            fb.fill_rect(cx, cy, 262, 60, WHITE);
+            let b = BADGES.iter().find(|b| b.key == ["x1", "x2", "x3", "x4"][idx]);
+            let highx = (1..=4).rev().find(|&i| s.badgx[i - 1]).unwrap_or(0) as i32;
+            if (idx + 1) as i32 > highx { continue; } // 1600 load (frame11): bid>highbadge -> frame4 blank
+            if s.badgx[idx] {
+                if let Some(b) = b {
+                    let seen = sim.badge_seen_snap.get(["x1", "x2", "x3", "x4"][idx]).copied().unwrap_or(false);
+                    // 1600 f2/f3: full-card bg shape 1593 navy(0,0,101)/red(204,0,20) at alpha192 over white; no black field rects
+                    let bgc = if seen { [64, 64, 140, 255] } else { [217, 64, 79, 255] };
+                    fb.fill_rect(cx, cy, 262, 60, bgc);
+                    self.blit(fb, pack, if seen { "badgeicon" } else { "badgeicon3" }, 0, cx as f32 - 0.7, cy as f32 - 1.3, 1.0, false, 1.0); // pack art already at display size (gold ink 23px @rect(5,6)); lands gold at rel (3.3,1.7) like SWF 1593@0.5
+                    self.draw_field_b(fb, cx as f32 + 39.0, cy as f32 - 1.35, 14.0, [255, 255, 255], &format!("#{} - {}", ["x1", "x2", "x3", "x4"][idx], b.name), 0, 220, None); // 1597 place (39,-1.35) fh14 bold (cont681)
+                    // 1595/1596 DefineText wordWrap=false: single line, overflow runs off-card (SWF verbatim)
+                    self.draw_field(fb, cx as f32 + 39.0, cy as f32 + 18.25, 11.0, [255, 255, 255], b.desc, 0, 220, None); // 1598 place (39,18.25) fh11 (cont681)
+                    self.draw_field(fb, cx as f32 + 2.45, cy as f32 + 36.15, 11.0, [255, 255, 255], b.earn, 0, 258, None); // 1599 place (2.45,36.15) fh11 (cont681)
+                }
+            } else {
+                fb.blit_cxform_scaled(pack, pack.rect("badgeicon", 0), cx as f32 - 0.7, cy as f32 - 1.3, 1.0, false, 1.0, [0, 0, 0], [0, 0, 0], 87); // 1600 f1: neg mults clamp to black silhouette, alpha87
+                self.draw_field_b(fb, cx as f32 + 1.5, cy as f32 + 1.75, 32.0, [204, 204, 204], &format!("#{}", ["x1", "x2", "x3", "x4"][idx]), 0, 120, None); // 1591 place (1.5,1.75) fh32 bold (cont681)
+            }
+        }
+        Self::zone(zones, 587.4, 258.5, 35.0, 29.0, UiAction::OpenPanel(Panel::Badges), "sbadge-back"); // 1604 shape1152 hit 35x29
+    }
+
+    fn render_badges(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        let s = &sim.save;
+        let off = s.badgepageoffset.clamp(0.0, 20.0) as i32;
+        let mut earned = 0i64;
+        for k in 1..=86 { if s.badge(&k.to_string()) { earned += 1; } } // howmanybadges=86 loop; text still says 83 (SWF verbatim)
+        self.draw_field_b(fb, 19.4, 273.3, 20.0, [255, 204, 0], &format!("You've earned {} of 83 badges so far.", earned), 1, 451, Some(WHITE)); // 1606 (cont470; was "out of")
+        // scrollsphere: script positions _y = 54 + offset*118/badgepages (1603 sprite, page_txt inside).
+        fb.fill_rect(589, 40, 36, 48, WHITE); // erase baked ball: full ink bbox (589..624, 40..87) on white bg
+        let pages = sim.badge_pages().max(1) as f32;
+        let sy = 54.0 + off as f32 * 118.0 / pages;
+        self.blit(fb, pack, "sphere", 0, 588.6, sy - 1.25, 1.15, false, 1.0); // pack crop is tight 30px ink of 34.5px shape 1601 @(-1.25,-1.25) rel1603@(591,sy): scale 34.5/30 to restore bounds
+        self.draw_field_b(fb, 594.5, sy + 2.0, 25.0, BLACK, &format!("{}", off + 1), 1, 24, None); // 1602 align2 fh25 font1205 w28-4; black default (cont386; was white centered (592,align1,28))
+        // scrollsphere drag area (1603 @(591,54)) + arrows: 1589 prev @(620.3,12.35) rot90, 1590 next @(593.9,246) rot-90, 35x29 rotated => ~29x35 boxes
+        Self::zone(zones, 591.8, 11.85, 29.0, 35.0, UiAction::Page(Panel::Badges, -1), "badge-prev"); // 1589 rot90: x'=-y+620.3, y'=x+12.35
+        Self::zone(zones, 593.4, 211.5, 29.0, 35.0, UiAction::Page(Panel::Badges, 1), "badge-next"); // 1590 rot-90: x'=y+593.9, y'=-x+246
+        for j in 0..7i32 {
+            let bid = off * 7 + j + 1;
+            let (cx, cy) = if j < 3 { (20, 80 + 65 * j) } else { (296, 15 + 65 * (j - 3)) };
+            let b = BADGES.get((bid - 1) as usize);
+            fb.fill_rect(cx, cy, 262, 60, WHITE);
+            if let Some(b) = b {
+                let has = s.badge(b.key);
+                let highbadge = (1..=86).rev().find(|&k| s.badge(&k.to_string())).unwrap_or(0);
+                if bid > highbadge { continue; } // 1600 load: bid>highbadge -> gotoAndStop(4) blank card
+                // Card 1600 rel: icon (-5.7,-6.3) scale1.51; bname (39,-1.35) fh14; bdesc1 (39,18.25) fh11; bdesc2 (2.45,36.15) fh11. Earned texts white on black field bg.
+                if has {
+                    let seen = sim.badge_seen_snap.get(b.key).copied().unwrap_or(false);
+                    let bgc = if seen { [64, 64, 140, 255] } else { [217, 64, 79, 255] }; // 1593 alpha192 navy/red over white
+                    fb.fill_rect(cx, cy, 262, 60, bgc);
+                    self.blit(fb, pack, if seen { "badgeicon" } else { "badgeicon3" }, 0, cx as f32 - 0.7, cy as f32 - 1.3, 1.0, false, 1.0); // pack art at display size; gold ink lands rel (3.3,1.7) (SWF 1593@0.5 ink)
+                    self.draw_field_b(fb, cx as f32 + 39.0, cy as f32 - 1.35, 14.0, [255, 255, 255], &format!("#{} - {}", bid, b.name), 0, 220, None); // 1594 place (39,-1.35) fh14 bold (cont681)
+                    // 1595/1596 DefineText wordWrap=false: single line, overflow runs off-card (SWF verbatim)
+                    self.draw_field(fb, cx as f32 + 39.0, cy as f32 + 18.25, 11.0, [255, 255, 255], b.desc, 0, 220, None); // 1595 place (39,18.25) fh11 (cont681)
+                    self.draw_field(fb, cx as f32 + 2.45, cy as f32 + 36.15, 11.0, [255, 255, 255], b.earn, 0, 258, None); // 1596 place (2.45,36.15) fh11 (cont681)
+                } else {
+                    // Locked frame1: shield icon + bname "#bid" in grey (1591 color 204,204,204, font1205)
+                    fb.blit_cxform_scaled(pack, pack.rect("badgeicon", 0), cx as f32 - 0.7, cy as f32 - 1.3, 1.0, false, 1.0, [0, 0, 0], [0, 0, 0], 87); // 1600 f1: neg mults clamp to black silhouette, alpha87 // 1600 f1 icon alphaMult 87/256
+                    self.draw_field_b(fb, cx as f32 + 1.5, cy as f32 + 1.75, 32.0, [204, 204, 204], &format!("#{}", bid), 0, 120, None); // 1591 place (1.5,1.75) fh32 bold (cont681)
+                }
+            }
+        }
+        if s.hasxbadge { Self::zone(zones, 476.5, 268.9, 90.0, 28.0, UiAction::SecretBadges, "secret-badges"); } // btn1609 hit shape1607 (-1,-1,89,27) => 90x28
+        Self::zone(zones, 587.4, 258.5, 35.0, 29.0, UiAction::OpenPanel(Panel::Menu), "back"); // 1604 sprite @(587.9,259), shape1152 hit 35x29
+    }
+
+    fn draw_text_wrapped(&self, fb: &mut Framebuffer, x: i32, y: i32, size: f32, color: [u8; 3], s: &str, maxw: i32) {
+        // Float-cumulative line pitch (size*1.25 per line, no per-line rounding):
+        // matches Flash float layout (cont349: integer pitch drifted ~0.5px/line).
+        let mut cy = y as f32; let mut line = String::new();
+        for part in s.split('\n') {
+            for word in part.split(' ') {
+                let cand = if line.is_empty() { word.to_string() } else { format!("{} {}", line, word) };
+                if self.text_width(size, &cand) > maxw as f32 && !line.is_empty() {
+                    self.draw_text_font(fb, &self.font, x as f32, cy, size, color, &line, 1.0); cy += size * 1.25; line = word.to_string();
+                } else { line = cand; }
+            }
+            if !line.is_empty() { self.draw_text_font(fb, &self.font, x as f32, cy, size, color, &line, 1.0); line.clear(); }
+            cy += size * 1.25; // blank paragraph still occupies a line height (Flash)
+
+        }
+    }
+    /// Nag pages 2/3: draw at SWF-stored DefineText record offsets (1617/1618 in 1632 @ (16,8.9)).
+    /// Segments split the flattened text by record glyph counts (spaces included, '\n' skipped).
+    fn draw_nag_records(&self, fb: &mut Framebuffer, s: &str, records: &[(f32, f32, usize)]) {
+        use ab_glyph::Font as _;
+        let ascent = self.font.as_scaled(self.px_for(&self.font, 13.0)).ascent();
+        let flat: Vec<char> = s.chars().filter(|c| *c != '\n').collect();
+        let mut idx = 0usize;
+        for &(xoff, yoff, count) in records {
+            let seg: String = flat.iter().skip(idx).take(count).collect();
+            idx += count;
+            let seg = seg.trim_end();
+            if seg.is_empty() { continue; }
+            let baseline = 8.9 + yoff;
+            self.draw_text_font(fb, &self.font, 16.0 + xoff, baseline - ascent, 13.0, [0, 0, 0], seg, 1.0);
+        }
+    }
+
+    fn render_results(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        fb.blit_frame_bg(pack, 4);
+        if let Some(r) = &sim.results {
+            let acc = fmt_pct(r.accuracy);
+            let rep = if r.failed { "0%".to_string() } else { fmt_pct(r.repel) };
+            let tot = if r.failed { "0".to_string() } else { apply_commas(r.totalscore) };
+            // 1449-1452 places x290 fh28 align0 blue; labels 1445-48 at x111 end ~271
+            self.draw_field(fb, 290.0, 10.15, 28.0, [0, 0, 255], &apply_commas(sim.points), 0, 218, None); // bg is grey panel; per-frame bg blit prevents ghosts
+            self.draw_field(fb, 290.0, 45.45, 28.0, [0, 0, 255], &acc, 0, 147, None);
+            self.draw_field(fb, 290.0, 80.75, 28.0, [0, 0, 255], &rep, 0, 147, None);
+            self.draw_field_b(fb, 290.0, 131.8, 28.0, [0, 0, 255], &tot, 0, 224, None); // 1452 font1205; grey panel bg, no erase
+            let gf = if r.failed { 7usize } else { (r.grade.max(1) as usize - 1).min(8) };
+            fb.fill_rect(450, 170, 85, 85, WHITE); // erase baked frame1 medal in pack bg before grade draw
+            self.blit(fb, pack, "grade", gf, 455.0, 175.0, 1.0, false, 1.0);
+            self.draw_field_b(fb, 185.0, 186.25, 24.0, [0, 0, 102], &format!("+{} mesos", apply_commas(r.earnedmeso)), 0, 187, Some(WHITE)); // 1455 textw187 (cont655)
+            let etxt = if let Some(w) = &r.unlocked_bow { format!("+1 {}", w) } else if r.bonusexp > 0.0 && r.grade <= 6 && r.grade != 0 { format!("+{} EXP", apply_commas(r.bonusexp)) } else { String::new() }; // grader overwrites exp_txt on bow unlock
+            self.draw_field_b(fb, 57.1, 217.1, 24.0, [102, 0, 51], &etxt, 2, 376, Some(WHITE)); // 1456 textw375.9 align1
+            let gpmap = ["15 GP", "13 GP", "12 GP", "10 GP", "8 GP", "5 GP", "3 GP"];
+            let gptxt = if r.failed { "" } else { gpmap[(r.grade.clamp(1, 7) - 1) as usize] };
+            self.draw_field_b(fb, 461.85, 247.2, 20.0, BLACK, gptxt, 1, 67, Some(WHITE)); // 1457 textw (72.9-4)*.9747 (cont655)
+            let gp2 = if r.gp_earned > 0.0 { format!("(+{})", as_i(r.gp_earned)) } else { String::new() };
+            self.draw_field_b(fb, 461.85, 273.6, 20.0, [0, 0, 255], &gp2, 1, 67, Some(WHITE)); // 1458 textw (cont655)
+        }
+        let ok_action = if sim.save.missionid == "X1" && sim.results.as_ref().map(|r| r.grade) == Some(1) { UiAction::OpenPanel(Panel::AscendNag) } else { UiAction::OpenPanel(Panel::Menu) };
+        Self::zone(zones, 356.1, 260.4, 30.0, 28.0, ok_action, "ok"); // btn 1453 @(356.1,260.4) shape 30x28; X1+grade1 -> frame13 nag
+    }
+
+    fn hunter_frame(s: &hs_core::Save) -> usize { hunter_frame_of(&s.missionid, s.level) }
+    /// Animated arrow cxforms: 1172 frames 9/11/12/14 host sub-sprites (1166/1168
+    /// 14-frame ping-pong sweeps; 1169/1171 100-frame red->green sweeps) whose
+    /// playheads advance with arrow age (hangtime ticks). Pack arrow frames are
+    /// sub-frame-1 exports; Flash colors cycle during flight (cont393).
+    fn arrow_cxform(st: i32, hangtime: f64) -> ([i32; 3], [i32; 3], i32) {
+        let age = hangtime.max(0.0) as i64;
+        match st {
+            9 => {
+                const M: [i32; 14] = [256, 219, 183, 146, 110, 73, 37, 0, 37, 73, 110, 146, 182, 219];
+                let m = M[(age % 14) as usize];
+                ([m, m, m], [0, (255 - m).max(0), 0], 256)
+            }
+            11 => {
+                if age % 14 == 0 { return ([172, 172, 172], [84, 17, 0], 256); }
+                const M: [i32; 14] = [172, 147, 123, 98, 74, 49, 25, 0, 25, 49, 74, 98, 122, 147];
+                let m = M[(age % 14) as usize];
+                let ga = 255 - m;
+                ([m, m, m], [ga, (ga as f32 / 5.0).round() as i32, 0], 256)
+            }
+            12 | 14 => {
+                let k = age % 100;
+                let m = (256.0 - 256.0 * k as f32 / 99.0).round() as i32;
+                let ra = (255.0 * k as f32 / 99.0).round() as i32;
+                ([m, m, m], [ra, 0, 0], 256) // st14: layer1 here; ghost layers 2-3 drawn in render_combat (cont394)
+            }
+            _ => ([256, 256, 256], [0, 0, 0], 256),
+        }
+    }
+    fn render_combat(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer) {
+        fb.blit_frame_bg(pack, 3);
+        let s = &sim.save;
+        // Baked-hunter/marker patches MUST run before entity draws (cont641 #8):
+        // strip-copying after monsters/arrows smeared live entity pixels into
+        // the hunter/marker zones (ghost duplication). Source strips are clean
+        // bg only while the framebuffer holds just the background.
+        // pack frame_3 bg has hunter frame1 baked in: flipped ink spans x6..52,y194..260
+        // (dest left -7 + sprite ink 57..103). Patch the full live dest rect (x0..109,
+        // y168..270) from clean strip +140 before entities (cont651 #8 residual A).
+        for yy in 168..270i32 {
+            for xx in 0..109i32 {
+                let si = (((yy as u32) * fb.w + (xx + 140) as u32) * 4) as usize;
+                if si + 3 < fb.pixels.len() {
+                    let px = [fb.pixels[si], fb.pixels[si + 1], fb.pixels[si + 2], fb.pixels[si + 3]];
+                    let di = (((yy as u32) * fb.w + xx as u32) * 4) as usize;
+                    fb.pixels[di..di + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        // patch baked markers in frame_3 bg (mend@12, mnow@354, mstart@464) with grass strip copy.
+        // bx=462 copies from -180: +180 would exceed fb.w and wrap rows (cont651 #8 residual B).
+        for (bx, bw, soff) in [(10i32, 22i32, 180i32), (352, 22, 180), (462, 22, -180)] {
+            for yy in 259..282i32 {
+                for xx in bx..bx + bw {
+                    let si = (((yy as u32) * fb.w + (xx + soff) as u32) * 4) as usize;
+                    if si + 3 < fb.pixels.len() {
+                        let px = [fb.pixels[si], fb.pixels[si + 1], fb.pixels[si + 2], fb.pixels[si + 3]];
+                        let di = (((yy as u32) * fb.w + xx as u32) * 4) as usize;
+                        fb.pixels[di..di + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+        }
+
+        for m in &sim.monsters {
+            let alpha = (m.alpha / 100.0).clamp(0.0, 1.0) as f32;
+            let fidx = (m.anim_frame.saturating_sub(1)).min(1);
+            if let Some(r) = pack.rect(&m.link, fidx) {
+                let sc = if m.bossres.is_some() { m.scale.max(0.2) as f32 } else { 1.0 };
+                // spawn/elite tint via monster clip frame CXFORM (1378 f2..f6; elite -> f5 mult64)
+                let tint: Option<([i32; 3], [i32; 3], i32)> = if m.elite { Some(([64, 64, 64], [0, 0, 0], 256)) } else {
+                    match m.fx {
+                        2 => Some(([128, 128, 128], [0, 128, 0], 256)),
+                        3 => Some(([102, 102, 102], [153, 0, 0], 256)),
+                        4 => Some(([256, 256, 256], [0, 0, 0], 128)),
+                        5 => Some(([64, 64, 64], [0, 0, 0], 256)),
+                        6 => Some(([256, 0, 256], [255, -255, 0], 125)),
+                        _ => None,
+                    }
+                };
+                match tint {
+                    Some((mult, add, am)) => fb.blit_cxform_scaled(pack, Some(r), m.x as f32 + 1.0, m.y as f32 - 1.0, sc, false, alpha, mult, add, am), // abs = local+(1,-1) (cont660)
+                    None => fb.blit_at(pack, r, m.x as f32 + 1.0, m.y as f32 - 1.0, sc, false, alpha), // abs offset (cont660); SWF monsters face left natively
+                }
+            } else {
+                fb.fill_rect((m.x - 16.0) as i32, (m.y - 30.0) as i32, 32, 40, [200, 60, 60, 255]);
+            }
+        }
+        for a in &sim.arrows {
+            let fidx = (a.st.clamp(1, 14) - 1) as usize;
+            if let Some(r) = pack.rect("arrow", fidx) {
+                let (mult, add, am) = Self::arrow_cxform(a.st, a.hangtime); // 1172 sub-sprite sweeps (cont393)
+                fb.blit_rotated_cx(pack, r, a.x as f32 + 1.0, a.y as f32 - 1.0, a.rot as f32, mult, add, am); // abs offset (cont660)
+                if a.st == 14 {
+                    // 1171: three depths of shape 1165 trailing ghosts (cont394)
+                    let k = (a.hangtime.max(0.0) as i64) % 100;
+                    let ra = (255.0 * k as f32 / 99.0).round() as i32;
+                    let am2 = (256.0 - 166.0 * k as f32 / 99.0).round() as i32;
+                    let rad = (a.rot as f32).to_radians();
+                    let (sn, cs) = rad.sin_cos();
+                    let off2 = -7.0 * k as f32 / 99.0;
+                    let off3 = -14.0 * k as f32 / 99.0;
+                    fb.blit_rotated_cx(pack, r, a.x as f32 + 1.0 + off2 * cs, a.y as f32 - 1.0 + off2 * sn, a.rot as f32, [256, 256, 256], [ra, 0, 0], am2);
+                    fb.blit_rotated_cx(pack, r, a.x as f32 + 1.0 + off3 * cs, a.y as f32 - 1.0 + off3 * sn, a.rot as f32, [256, 256, 256], [0, 0, 0], 256);
+                }
+            } else {
+                fb.fill_rect((a.x - 8.0) as i32, (a.y - 2.0) as i32, 16, 4, [240, 220, 120, 255]);
+            }
+        }
+        // hunter 1406 load: frame1 +1 per level>=20,30,...,110 (11 frames); missionid==90 -> frame12.
+        // (X1 has no special frame - it enters at level>=160 so level-based frame 11 applies.)
+        let hf = Self::hunter_frame(s);
+        self.blit(fb, pack, "hunter", hf, 53.0, 193.0, 1.0, true, 1.0); // 1406 abs (53,193) = rel(52,194)+root(1,-1) (cont654)
+        let hcol: [u8; 3] = if sim.hit_testing { BLACK } else { [255, 255, 255] }; // 1407 white; btn1443 '?' sets textColor 0
+        self.draw_field(fb, 383.0, 58.0, 13.0, hcol, &format!("hitTesting {} arrows per monster per frame", sim.arrowsout), 2, 250, None); // 1407 text-top = place58+0 (cont369; was FFDec-fitted 57)
+        self.draw_field(fb, 8.0, 31.45, 15.0, BLACK, &format!("Points: {}", apply_commas(sim.fakepoints.round())), 0, 250, None); // 1408 place abs (8,31.45) fh15 (cont681)
+        if sim.bowpower > 0.0 && sim.bowpower <= s.bowwindmax { // SWF text retains 100% at cap (cont604)
+            let pct = if s.bowwindmax > 0.0 { (100.0 * sim.bowpower / s.bowwindmax).round() as i64 } else { 0 };
+            self.draw_field(fb, 8.0, 56.4, 16.0, BLACK, &format!("Power: {}%", pct), 0, 135, Some(WHITE)); // 1409 abs (8,56.4) (cont654)
+        } else {
+            self.draw_field(fb, 8.0, 56.4, 16.0, BLACK, "", 0, 135, Some(WHITE));
+        }
+        if s.dmggfx {
+            for d in &sim.dmgnums { draw_damage_hi(self, fb, pack, d.x as f32 + 1.0, d.y as f32 - 1.0, &format!("{}", as_i(d.value)), d.crit && s.sk(2) > 0.0); } // 1410 abs offset (cont660)
+        }
+        let atf = if sim.specmult <= 1.0 { 0usize } else if sim.specmult <= 1.25 { 1 } else if sim.specmult <= 1.5 { 2 } else if sim.specmult <= 1.75 { 3 } else { 4 };
+        self.blit(fb, pack, "arrowtype", atf, 153.0, 29.0, 1.0, false, 1.0); // 1414 abs (153.3,29.05)
+        if atf > 0 { self.draw_field_b(fb, 175.3, 47.0, 12.0, BLACK, &format!("{}", as_i(sim.specarrow)), 2, 26, None); } // 1413 xmin5.9: text-left=place+7.9, textw26
+        let sta = if sim.wantshot > 0 { 0.5 } else { 1.0 };
+        let show_st = if sim.wantshot > 0 { sim.wantshot } else { sim.shottype }; // 1443 keyPress: icon shows pending skill dimmed
+        self.blit(fb, pack, "shottype", (show_st.clamp(1, 14) - 1) as usize, 205.0, 28.0, 1.0, false, sta); // 1415 abs (205.35,28.05)
+        self.draw_field(fb, 249.85, 35.1, 16.0, BLACK, &format!("{}", as_i(sim.killcount.max(0.0))), 0, 100, None); // 1416 edit field abs (249.85,35.1) fh16 (cont681; was draw_text ascent-baseline)
+        self.blit(fb, pack, "marker_now", 0, sim.mnow as f32 + 1.0, 260.0, 1.0, false, 1.0); // abs (cont660)
+        fb.blit_cxform(pack, pack.rect("marker_now", 0), sim.mend as f32 + 1.0, 260.0, [0, 0, 0], [255, 0, 0]); // mend abs (cont660)
+        fb.blit_cxform(pack, pack.rect("marker_now", 0), sim.mstart as f32 + 1.0, 260.0, [0, 0, 0], [0, 0, 255]); // mstart abs (cont660)
+        fb.fill_rect(153, 64, 87, 16, [102, 153, 153, 255]); // mpbar scale .7466: 116x21 -> 87x16 at abs (153.3,64.15)
+        let mpf = if s.mp > 0.0 { sim.mpout / s.mp } else { 0.0 };
+        // SWF _xscale is unclamped: negative mpout mirrors the fill left of the
+        // bar (no mask on 1424); >1 overshoots right. Match both (cont607).
+        let fw = (87.0 * mpf) as i32;
+        if fw >= 0 { fb.fill_rect(153, 64, fw.min(87), 16, [0, 0, 255, 255]); }
+        else { fb.fill_rect(153 + fw, 64, -fw, 16, [0, 0, 255, 255]); }
+        // fill_mc plain blue (0,0,255), no CXFORM in 1424
+        self.draw_field(fb, 159.3, 64.5, 12.0, [255, 255, 255], &format!("{}/{}", as_i(sim.mpout), as_i(s.mp)), 1, 75, None); // 1422 abs (159.3,64.5) (cont654)
+        if sim.bossfight {
+            if let Some((hp, maxhp)) = sim.boss_hp() {
+                // hpbar_mc 1429 frame2 at (335.4,6.0) scale (.7466,.7448): bg 1425 400x24 RGB(158,97,97);
+                // fill 1420 red scaled (3.448,1.143)=400x24, script _xscale=40000*hp/(maxhp*116) (fraction of 400);
+                // border 1428 black stroke 2 (20 twips) around 400x24; hp_txt rel (62,1.9), bossname rel (122.5,26)
+                fb.fill_rect(335, 6, 299, 18, [158, 97, 97, 255]);
+                let f = if maxhp > 0.0 { (hp / maxhp).clamp(0.0, 1.0) } else { 0.0 };
+                fb.fill_rect(335, 6, (299.0 * f) as i32, 18, [255, 0, 0, 255]);
+                fb.fill_rect(335, 6, 299, 1, [0, 0, 0, 255]); fb.fill_rect(335, 23, 299, 1, [0, 0, 0, 255]);
+                fb.fill_rect(335, 6, 1, 18, [0, 0, 0, 255]); fb.fill_rect(633, 6, 1, 18, [0, 0, 0, 255]);
+                let hp_txt = if sim.boss_present() { hs_core::save::fmt_as2(hp) } else { "undefined".to_string() };
+                self.draw_field_b(fb, 382.0, 7.0, 13.0, [255, 255, 255], &format!("{}/{}", hp_txt, hs_core::save::fmt_as2(maxhp)), 1, 206, None); // 1426 textw275.5*.7466=205.7
+                self.draw_field_b(fb, 427.0, 25.0, 13.0, BLACK, &sim.spawna.boss, 2, 206, Some(WHITE)); // 1427 textw275.5*.7466=205.7
+            }
+        }
+        let shown = "Gimme a 'C'! Gimme an 'R'! Gimme an 'O'! Gimme a 'V'! Gimme a 'Y'! What does that spell?"; // 1430 initialText verbatim (never changes; J only recolors at mlast==0)
+        let acol = if sim.mlast_white { [255, 255, 255] } else { [0, 153, 0] }; // SWF: white only from exact-zero J press this mission (cont620)
+        self.draw_field(fb, 20.0, 284.0, 13.0, acol, &shown, 1, 594, None); // 1430 textw593.8
+        if !s.dmggfx {
+            // damagelo 1432: field 1431 fh20 bold1205 initial color RED; crit (crit>100&&sk02>0): textColor=255 (blue!) + clip scale 1.3
+            for d in &sim.dmgnums {
+                let styled = d.crit && s.sk(2) > 0.0;
+                let col = if styled { [0, 0, 255] } else { [255, 0, 0] };
+                let sz = if styled { 26.0 } else { 20.0 };
+                self.draw_field_b(fb, d.x as f32 + 3.0, d.y as f32 + 1.0, sz, col, &format!("{}", as_i(d.value)), 0, 120, None); // 1431 place rel1432 (2,2); sprite (damagex+10,damagey-25-stack) (cont681)
+            }
+        }
+        // expbar_mc 1436 @(5,5): bg 1433 300x21 (0,153,0); fill width = 300*fakexp/exptnl; exp_txt rel(19,2) w258 fh16 a2
+        fb.fill_rect(6, 4, 261, 18, [0, 153, 0, 255]);
+        let efillw = if s.exptnl > 0.0 { (261.0 * sim.fakexp / s.exptnl).clamp(0.0, 261.0) } else { 0.0 };
+        fb.fill_rect(6, 4, efillw as i32, 18, [0, 255, 0, 255]); // fill_mc CXFORM green-add -> (0,255,0) on (0,153,0) bg
+        self.draw_field(fb, 22.6, 5.7, 16.0, BLACK, &format!("{}/{}", as_i(s.exptotal), as_i(s.exptnl)), 1, 221, None); // 1434 abs box (cont654/660)
+        self.draw_text_bold(fb, 8, 5, 18.0, BLACK, &format!("LV.{}", as_i(s.level))); // 1437 edit field abs place (7,4.4) fh18: baseline placeY+fh (cont681; was ascent-baseline 2px high)
+        if !sim.combo_display.is_empty() {
+            self.draw_text_bold(fb, 18, 169, 12.0, BLACK, &sim.combo_display); // 1438 bounds Xmin130 => text-left abs 18; edit baseline placeY(168)+fh12 => draw y169 (cont681; was 167)
+            if (2..=6).contains(&sim.combo_frame) {
+                // ccc_mc(1441) frames2-6 = burst 1440 (frames1..8, alpha fade baked) with
+                // flat CXFORM adds (cont450; was frame2-only untinted): mult0 -> solid tint.
+                let add = match sim.combo_frame { 2 => [255, 255, 0], 3 => [255, 102, 0], 4 => [255, 0, 0], 5 => [0, 0, 255], _ => [102, 0, 102] };
+                let elapsed = sim.frame.saturating_sub(sim.combo_shot_frame);
+                if elapsed < 8 {
+                    if let Some(r) = pack.rect("burst", elapsed as usize) { fb.blit_cxform(pack, Some(r), 56.0, 234.0, [0, 0, 0], add); }
+                }
+            }
+        }
+    }
+}
+fn fmt_num(v: f64) -> String { fmt_as2f(v) }
+fn fmt_as2f(v: f64) -> String {
+    // AS2 number-to-string: integers bare, else shortest decimal (e.g. 1.48, 12.5);
+    // Infinity/-Infinity/NaN spelled out per AS2 Number::toString.
+    if v.is_infinite() { return if v > 0.0 { "Infinity".into() } else { "-Infinity".into() }; }
+    if v.is_nan() { return "NaN".into(); }
+    if (v - v.round()).abs() < 0.001 { format!("{}", v.round() as i64) } else { format!("{}", v) }
+}
+fn fmt_pct(v: f64) -> String {
+    // AS2: grader pre-rounds via Math.round(x*10)*0.1, then raw Number::toString
+    // (e.g. 833*0.1 prints "83.30000000000001" in Flash - shortest-repr artifacts
+    // are literal parity, cont447; was re-rounded to 1 decimal here)
+    format!("{}%", fmt_as2f(v))
+}
+fn draw_damage_hi(r: &Renderer, fb: &mut Framebuffer, pack: &AssetPack, x: f32, y: f32, digits: &str, crit: bool) {
+    // 1410 load: crit (sk02>0) -> stylex 'x' at (0,-13), xoffset start 25, digits step 21, yoffset zigzag -3/+3;
+    // noncrit -> step 19. Center: _x -= xoffset/2 (xoffset measured after last digit step).
+    let step = if crit { 21.0 } else { 19.0 };
+    let start_off = if crit { 25.0 } else { 0.0 };
+    let total_w = start_off + digits.len() as f32 * step;
+    let mut cx = x - total_w / 2.0; // x already = damagex+10 from sim (SWF _x = damagex+10, then _x -= xoffset/2)
+    let base_y = y;
+    if crit {
+        r.blit(fb, pack, "damagex", 10, cx, base_y - 13.0, 1.0, false, 1.0); // stylex frame11
+        cx += 25.0;
+    }
+    let mut yo = -3.0f32;
+    for ch in digits.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            let (name, idx) = if crit { ("damagex", (d as usize).min(9)) } else { ("damage", (d as usize).min(9)) };
+            r.blit(fb, pack, name, idx, cx, base_y + yo, 1.0, false, 1.0);
+            cx += step;
+            yo *= -1.0;
+        }
+    }
+}
+
+/// Hunter sprite 1406 frame index: level thresholds 20..110 step 10 give frames 0..10;
+/// missionid "90" -> frame 12 (idx 11). SWF load: nextFrame per threshold, then
+/// if(missionid==90) gotoAndStop(12). (X1 is NOT special-cased.)
+pub fn hunter_frame_of(missionid: &str, level: f64) -> usize {
+    // SWF load: stop() at frame1, then nextFrame() per threshold 20,30,...,110 (10 calls -> max idx 10).
+    if missionid == "90" { 11 } else { (0..10usize).filter(|k| level >= 20.0 + 10.0 * *k as f64).count() }
+}
+fn skill_cells_for_tab(tab: usize) -> Vec<(usize, i32, i32)> {
+    // SWF 1331 frames: button -> sk number (from release scripts), cell rel1331 (32x32 icons, 64px pitch)
+    match tab {
+        1 => vec![(1, 0, 0), (6, 64, 0), (2, 128, 0), (4, 0, 64), (3, 64, 64)],
+        2 => vec![(7, 0, 0), (8, 64, 0), (5, 128, 0), (9, 0, 64), (10, 64, 64)],
+        3 => vec![(14, 0, 0), (11, 64, 0), (12, 0, 64), (13, 64, 64), (15, 128, 64)],
+        4 => vec![(16, 0, 0), (19, 128, 0), (20, 0, 64), (18, 64, 64), (17, 128, 64)],
+        5 => vec![(21, 1, 0), (23, 64, 0), (25, 0, 64), (22, 64, 64)],
+        _ => vec![(24, 0, 0)], // tab6: sk24 only (cont479; was sk25)
+    }
+}
+fn as_i(v: f64) -> i64 {
+    v.round() as i64
+}
+/// free fn used to keep the skills loop readable
+pub fn skill_row(r: &Renderer, fb: &mut Framebuffer, sim: &Sim, x: i32, y: i32, n: usize, name: &str) {
+    let cur = sim.save.sk(n) as i64;
+    let max = sim.save.skill_max(n) as i64;
+    let locked = !sim.save.skill_prereq_met(n);
+    let col = if locked { TXT_DIM } else if cur >= max { [255, 205, 80] } else { TXT };
+    r.draw_text(fb, x, y, 12.0, col, &format!("{:>2} {} {}/{}", n, name, cur, max));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn solid_pack() -> AssetPack {
+        // 4x4 atlas, alpha 255 everywhere, pure red; rect covers all.
+        let mut atlas = vec![0u8; 4 * 4 * 4];
+        for i in 0..16 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
+        AssetPack { atlas, atlas_w: 4, atlas_h: 4, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() }
+    }
+    #[test]
+    fn rotated_blit_honors_subpixel_center() {
+        // Registration at exact center of a pixel vs at a pixel corner must place
+        // the rotated square differently (old code truncated center to i32).
+        let r = Rect { x: 0, y: 0, w: 4, h: 4, ox: 2.0, oy: 2.0, frame: 0 };
+        let pack = solid_pack();
+        let ink = |cx: f32, cy: f32| -> Vec<(i32, i32)> {
+            let mut fb = Framebuffer::new();
+            fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
+            fb.blit_rotated(&pack, r, cx, cy, 30.0);
+            let mut v = Vec::new();
+            for y in 0..fb.h as i32 { for x in 0..fb.w as i32 {
+                let i = ((y as u32 * fb.w + x as u32) * 4) as usize;
+                if fb.pixels[i] == 255 { v.push((x, y)); }
+            }}
+            v
+        };
+        let a = ink(100.0, 100.0);
+        let b = ink(100.5, 100.0);
+        assert_ne!(a, b, "half-pixel center shift must move the rasterization");
+        assert!(!a.is_empty() && a.contains(&(100, 100)));
+        let c = ink(100.0, 100.0);
+        assert_eq!(a, c, "deterministic");
+    }
+    #[test]
+    fn rotated_blit_reaches_registration_corner_extremes() {
+        // Arrow-like rect 33x8, registration (15,1): farthest corner radius 19.3.
+        // Old center-based box (ceil(hypot(16.5,4))=17) clipped diagonal extremes.
+        let mut atlas = vec![0u8; 33 * 8 * 4];
+        for i in 0..33 * 8 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
+        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let r = Rect { x: 0, y: 0, w: 33, h: 8, ox: 15.0, oy: 1.0, frame: 0 };
+        let (cx, cy) = (320.0f32, 150.0f32);
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
+        fb.blit_rotated(&pack, r, cx, cy, 45.0);
+        let mut maxr = 0.0f32;
+        for y in 0..fb.h as i32 { for x in 0..fb.w as i32 {
+            let i = ((y as u32 * fb.w + x as u32) * 4) as usize;
+            if fb.pixels[i] == 255 {
+                let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                if d > maxr { maxr = d; }
+            }
+        }}
+        assert!(maxr > 17.5, "ink must reach registration-corner radius ~19.3, got max {maxr}");
+    }
+    #[test]
+    fn rotated_blit_conserves_opaque_coverage_at_45deg() {
+        // Exact area integration over the rotated dest-pixel footprint must
+        // conserve total coverage: sum(alpha) ~= rect area (264) for a fully
+        // opaque 33x8 rect. The old AABB footprint (area 2x at 45deg) leaks
+        // coverage at every diagonal edge (cont574).
+        let mut atlas = vec![0u8; 33 * 8 * 4];
+        for i in 0..33 * 8 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
+        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let r = Rect { x: 0, y: 0, w: 33, h: 8, ox: 15.0, oy: 1.0, frame: 0 };
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
+        fb.blit_rotated(&pack, r, 320.0, 150.0, 45.0);
+        let mut total = 0f64;
+        for y in 0..fb.h as i32 { for x in 0..fb.w as i32 {
+            let i = ((y as u32 * fb.w + x as u32) * 4) as usize;
+            total += fb.pixels[i] as f64 / 255.0;
+        }}
+        assert!((total - 264.0).abs() < 3.0, "coverage must conserve rect area 264, got {total}");
+    }
+    #[test]
+    fn rotated_blit_affine_skew_conserves_opaque_coverage() {
+        // Same conservation law through the affine (skew) path: the dest
+        // footprint is the inverse-mapped unit square (area |det inv| = 1/|det|).
+        let mut atlas = vec![0u8; 20 * 20 * 4];
+        for i in 0..20 * 20 { atlas[i * 4 + 2] = 255; atlas[i * 4 + 3] = 255; }
+        let pack = AssetPack { atlas, atlas_w: 20, atlas_h: 20, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let r = Rect { x: 0, y: 0, w: 20, h: 20, ox: 10.0, oy: 10.0, frame: 0 };
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
+        // key_mc-class skew: a=1,b=-0.6865692,c=0,d=1 -> det=1, area conserved at 400.
+        fb.blit_affine(&pack, r, 320.0, 150.0, 1.0, -0.6865692, 0.0, 1.0);
+        let mut total = 0f64;
+        for y in 0..fb.h as i32 { for x in 0..fb.w as i32 {
+            let i = ((y as u32 * fb.w + x as u32) * 4 + 2) as usize;
+            total += fb.pixels[i] as f64 / 255.0;
+        }}
+        assert!((total - 400.0).abs() < 5.0, "affine coverage must conserve rect area 400, got {total}");
+    }
+    #[test]
+    fn rotated_blit_does_not_bleed_outside_true_footprint() {
+        // A dest pixel whose exact rotated footprint misses the rect entirely
+        // must receive zero ink. The AABB footprint bleeds into such pixels
+        // (33x8 @45deg: corner-adjacent dest pixels) (cont574).
+        let mut atlas = vec![0u8; 33 * 8 * 4];
+        for i in 0..33 * 8 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
+        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let r = Rect { x: 0, y: 0, w: 33, h: 8, ox: 15.0, oy: 1.0, frame: 0 };
+        let (cx, cy, deg) = (320.0f32, 150.0f32, 45.0f32);
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
+        fb.blit_rotated(&pack, r, cx, cy, deg);
+        let rad = deg.to_radians(); let (sn, cs) = rad.sin_cos();
+        // true footprint corners in source space for a dest pixel center offset (dx,dy)
+        let fp = |dx: f64, dy: f64| -> [(f64, f64); 4] {
+            let mut pts = [(0.0, 0.0); 4];
+            for (k, (ex, ey)) in [(-0.5f64, -0.5f64), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].iter().enumerate() {
+                let lx = dx + ex; let ly = dy + ey;
+                pts[k] = ((lx * cs as f64 + ly * sn as f64) + 15.0, (-lx * sn as f64 + ly * cs as f64) + 1.0);
+            }
+            pts
+        };
+        let mut bleed = 0usize;
+        for y in 0..fb.h as i32 { for x in 0..fb.w as i32 {
+            let dx = x as f64 + 0.5 - cx as f64; let dy = y as f64 + 0.5 - cy as f64;
+            let pts = fp(dx, dy);
+            // footprint fully outside rect [0,33]x[0,8] if all corners beyond one edge
+            let outside = pts.iter().all(|&p| p.0 < 0.0) || pts.iter().all(|&p| p.0 > 33.0)
+                || pts.iter().all(|&p| p.1 < 0.0) || pts.iter().all(|&p| p.1 > 8.0);
+            if outside {
+                let i = ((y as u32 * fb.w + x as u32) * 4) as usize;
+                if fb.pixels[i] > 0 { bleed += 1; }
+            }
+        }}
+        assert_eq!(bleed, 0, "no ink allowed outside the true rotated footprint");
+    }
+    #[test]
+    fn rotated_blit_edge_alpha_matches_exact_footprint() {
+        // Dest pixel (331,164) for the 33x8 rect @45deg: exact rotated-footprint
+        // coverage is 0.104 (alpha 27/255); the AABB footprint overestimates
+        // at 0.228 (58/255). Exact polygon integration must land on 27.
+        let mut atlas = vec![0u8; 33 * 8 * 4];
+        for i in 0..33 * 8 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
+        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let r = Rect { x: 0, y: 0, w: 33, h: 8, ox: 15.0, oy: 1.0, frame: 0 };
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
+        fb.blit_rotated(&pack, r, 320.0, 150.0, 45.0);
+        let i = ((164u32 * fb.w + 331) * 4) as usize;
+        let got = fb.pixels[i] as i32;
+        assert!((got - 27).abs() <= 2, "exact footprint alpha must be ~27/255, got {got}");
+    }
+    #[test]
+    fn scaled_blit_fractional_edge_alpha_exact() {
+        // 33x8 opaque rect, scale 0.6487, origin (50.7, 150.25), reg (5,1):
+        // exact dest span x = 50.7-5*0.6487=47.456 .. 50.7+28*0.6487=68.86.
+        // First dest pixel (47) coverage = (48-47.456) = 0.544 width -> alpha
+        // 139/255 (y fully inside its row band for pixel row containing 150.25-0.6487..).
+        // The old round-to-integer origin + stretched fw put this edge pixel
+        // at alpha ~1.0 or shifted the span by a pixel (cont575).
+        let mut atlas = vec![0u8; 33 * 8 * 4];
+        for i in 0..33 * 8 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
+        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let r = Rect { x: 0, y: 0, w: 33, h: 8, ox: 5.0, oy: 1.0, frame: 0 };
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
+        fb.blit_at(&pack, r, 50.7, 200.25, 0.6487, false, 1.0);
+        // y dest span: 200.25-0.6487=199.601 .. 200.25+7*0.6487=204.79. Row 200 is fully covered vertically.
+        let i = ((200u32 * fb.w + 47) * 4) as usize;
+        let got = fb.pixels[i] as i32;
+        assert!((got - 139).abs() <= 3, "left edge alpha must be ~139/255 (0.544 coverage), got {got}");
+        // Right edge: pixel 68 coverage = 68.86-68 = 0.86 -> alpha 220/255.
+        let j = ((200u32 * fb.w + 68) * 4) as usize;
+        let gotr = fb.pixels[j] as i32;
+        assert!((gotr - 220).abs() <= 3, "right edge alpha must be ~220/255 (0.86 coverage), got {gotr}");
+        // Pixel 69 must be untouched.
+        let k = ((200u32 * fb.w + 69) * 4) as usize;
+        assert_eq!(fb.pixels[k], 0, "no ink past exact dest span");
+    }
+    #[test]
+    fn scaled_blit_flip_mirrors_within_dest_rect() {
+        // Gradient rect (left black -> right white) flipped at scale 0.5:
+        // ink must decrease left->right across the dest span, integral origin.
+        let mut atlas = vec![0u8; 40 * 4 * 4];
+        for y in 0..4 { for x in 0..40u8 {
+            let i = ((y * 40 + x as usize) * 4);
+            atlas[i] = x * 6; atlas[i + 1] = x * 6; atlas[i + 2] = x * 6; atlas[i + 3] = 255;
+        }}
+        let pack = AssetPack { atlas, atlas_w: 40, atlas_h: 4, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let r = Rect { x: 0, y: 0, w: 40, h: 4, ox: 20.0, oy: 2.0, frame: 0 };
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
+        fb.blit_at(&pack, r, 120.0, 100.0, 0.5, true, 1.0);
+        let px = |x: u32| fb.pixels[((100u32 * fb.w + x) * 4) as usize] as i32;
+        assert!(px(112) > px(128), "flipped gradient must decrease left->right: {} vs {}", px(112), px(128));
+        assert!(px(128) > 0, "right side still inked");
+    }
+    #[test]
+    fn unscaled_fractional_origin_splits_alpha_half_pixel() {
+        // Scale 1.0 at half-pixel origin: a solid 10x10 rect's left column
+        // (half covered) must blend at 50% (127..129/255), interior at 100%.
+        // Pre-cont575 integer snapping put the column at full alpha, shifted.
+        let mut atlas = vec![0u8; 10 * 10 * 4];
+        for i in 0..100 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
+        let pack = AssetPack { atlas, atlas_w: 10, atlas_h: 10, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let r = Rect { x: 0, y: 0, w: 10, h: 10, ox: 0.0, oy: 0.0, frame: 0 };
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
+        fb.blit_at(&pack, r, 100.5, 100.0, 1.0, false, 1.0);
+        let px = |x: u32, y: u32| fb.pixels[((y * fb.w + x) * 4) as usize] as i32;
+        let left = px(100, 105);
+        assert!((left - 128).abs() <= 2, "half-covered column alpha ~128, got {left}");
+        assert_eq!(px(101, 105), 255, "interior column full alpha");
+        assert_eq!(px(109, 105), 255, "interior column full alpha");
+        let right = px(110, 105);
+        assert!((right - 128).abs() <= 2, "half-covered right column alpha ~128, got {right}");
+        assert_eq!(px(99, 105), 0, "no ink before dest rect");
+        assert_eq!(px(111, 105), 0, "no ink past dest rect");
+    }
+    #[test]
+    fn bold_text_width_includes_kerning() {
+        // Arial Bold kern pair (A,V) = -76 units of 2048upem: at 22px the
+        // measured width of "Available" must be ~0.82px narrower than the
+        // raw advance sum. Flash's text engine applies kern; ours must too
+        // in BOTH measurement and glyph placement (cont580).
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let scaled = r.font_bold.as_scaled(r.px_for(&r.font_bold, 22.0));
+        let raw: f32 = "Available".chars().map(|c| scaled.h_advance(r.font_bold.glyph_id(c))).sum();
+        let w = r.text_width_bold(22.0, "Available");
+        assert!(w < raw - 0.5, "kerned width {w} must beat raw sum {raw} by >0.5px");
+        assert!((raw - w - 0.82).abs() < 0.15, "kern delta ~0.82px expected, got {}", raw - w);
+    }
+    #[test]
+    fn wrapped_text_blank_paragraph_keeps_pitch() {
+        // "aa\n\nbb": the blank middle paragraph must still consume one
+        // line pitch (16.25px @13px) between the two text lines (cont586).
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [255, 255, 255, 255]);
+        r.draw_text_wrapped(&mut fb, 10, 10, 13.0, [0, 0, 0], "aa\n\nbb", 600);
+        let ink_rows: Vec<i32> = (0..fb.h as i32).filter(|&y| (0..60u32).any(|x| fb.pixels[((y as u32 * fb.w + x) * 4) as usize] < 200)).collect();
+        assert!(!ink_rows.is_empty());
+        let top = ink_rows[0];
+        let bot = *ink_rows.last().unwrap();
+        // two text lines + one blank pitch between them: ink span must exceed
+        // single-pitch span (~16.25px + glyph height ~13 missing one pitch);
+        // without the fix the gap would be one pitch instead of two.
+        assert!(bot - top >= 29, "blank paragraph must add a pitch: ink span {}..{}", top, bot);
+    }
+    #[test]
+    fn text_metrics_match_device_arial_advances() {
+        // cont641 #2/#5 regression gate: SWF fonts have no advance table;
+        // Flash lays out dynamic text with device Arial metrics. The FFDec
+        // TTF's synthesized ink+100 advances (space 100, '1' 370) must never
+        // return: pack.py patches hmtx to system advances at build time.
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let sp = r.text_width(16.0, " ");
+        assert!((sp - 4.45).abs() < 0.15, "space advance @16px must be ~4.45 (device Arial), got {sp}");
+        let p1 = r.text_width(23.0, "Page 1");
+        assert!((p1 - 72.9).abs() < 1.2, "Page 1 width @23 must be ~72.9, got {p1}");
+        let one = r.text_width(25.0, "1");
+        assert!((one - 13.9).abs() < 0.4, "'1' advance @25 must be ~13.9, got {one}");
+    }
+    #[test]
+    fn options_all_six_keycap_glyphs_present_idle() {
+        // cont641 #1 gate: digits 2-6 exist only as AS clones in SWF; idle
+        // frame must draw face+glyph for every cell (bg bakes only Q).
+        let pack = AssetPack::load();
+        let mut r = Renderer::new(&pack);
+        r.mouse = (-100.0, -100.0); r.mouse_down = false;
+        let sim = hs_core::Sim::new(hs_core::Save::default());
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Options, 0, &mut fb);
+        let cells = [(33.85f32, 129.35f32), (97.85, 129.35), (161.85, 129.35), (33.85, 177.35), (97.85, 177.35), (161.85, 177.35)];
+        // Window gx+14..gx+52 (cont651): correct SWF shear (rotateSkew1 = x-by-y)
+        // slopes glyph stems left going down; the old transposed shear kept ink
+        // in gx+36..62. Slope assert locks the orientation.
+        let mut crops: Vec<Vec<u8>> = Vec::new();
+        for (ci, &(gx, gy)) in cells.iter().enumerate() {
+            let mut dark = 0u32;
+            let mut stem = |y0: i32, y1: i32| -> f32 {
+                let (mut sx, mut n) = (0f32, 0u32);
+                for yy in y0..y1 { for xx in (gx as i32 + 14)..(gx as i32 + 52) {
+                    let i = ((yy as u32 * fb.w + xx as u32) * 4) as usize;
+                    if fb.pixels[i] < 100 && fb.pixels[i + 1] < 100 && fb.pixels[i + 2] < 100 { sx += xx as f32; n += 1; }
+                }}
+                if n == 0 { 0.0 } else { sx / n as f32 }
+            };
+            let top_c = stem(gy as i32 + 10, gy as i32 + 16);
+            let bot_c = stem(gy as i32 + 24, gy as i32 + 30);
+            let _ = (top_c, bot_c); // slope checked via bbox below (ring glyphs have static centroids)
+            for yy in (gy as i32 + 8)..(gy as i32 + 32) { for xx in (gx as i32 + 14)..(gx as i32 + 52) {
+                let i = ((yy as u32 * fb.w + xx as u32) * 4) as usize;
+                if fb.pixels[i] < 100 && fb.pixels[i + 1] < 100 && fb.pixels[i + 2] < 100 { dark += 1; }
+            }}
+            assert!(dark > 100, "keycap glyph ink missing in cell at ({gx},{gy}): {dark}px");
+            // Shear-orientation gate (cont651): correct SWF shear slopes the
+            // E stem left going down by ~0.687*dy. Transposed shear slopes it
+            // right/up instead. Measured on cell 3 (E) glyph core only.
+            if ci == 2 {
+                assert!(bot_c <= top_c - 1.5, "E stem must slope left going down (rotateSkew1): top {top_c} bot {bot_c}");
+            }
+            let mut crop = Vec::new();
+            for yy in (gy as i32 + 8)..(gy as i32 + 32) { for xx in (gx as i32 + 14)..(gx as i32 + 52) {
+                let i = ((yy as u32 * fb.w + xx as u32) * 4) as usize;
+                crop.extend_from_slice(&fb.pixels[i..i + 3]);
+            }}
+            crops.push(crop);
+        }
+        for i in 0..6 { for j in i + 1..6 {
+            assert_ne!(crops[i], crops[j], "glyph crops {i} and {j} must differ (distinct letters)");
+        }}
+    }
+    #[test]
+    fn hub_stats_replaces_skills_art() {
+        // cont641 #3 gate: stats mode must erase baked skills panel slab.
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut save = hs_core::Save::default();
+        save.lastver = 122.0; // skip migration (it forces skillpage=true below 122)
+        save.skillpage = false;
+        let sim = hs_core::Sim::new(save);
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+        let mut slab = 0u32;
+        for y in 190..260u32 { for x in 30..200u32 {
+            let i = ((y * fb.w + x) * 4) as usize;
+            if fb.pixels[i] == 153 && fb.pixels[i + 1] == 153 && fb.pixels[i + 2] == 153 { slab += 1; }
+        }}
+        assert_eq!(slab, 0, "baked 153-gray skills slab must be erased in stats mode");
+        let px = |x: u32, y: u32| -> [u8; 3] { let i = ((y * fb.w + x) * 4) as usize; [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]] };
+        let i = ((100u32 * fb.w + 150) * 4) as usize;
+        assert_eq!(&fb.pixels[i..i + 3], &[232, 232, 232], "stats panel interior");
+        { let c = px(50, 29); assert!(c[0] > 180 && c[1] < 80 && c[2] > 80, "stats pill interior must be pink-ish, got {c:?}"); }
+        // cont680 gates: 1px black panel border + per-row pills with gray gaps.
+        assert_eq!(px(100, 13), [0, 0, 0], "panel top border must be black");
+        assert_eq!(px(26, 100), [0, 0, 0], "panel left border must be black");
+        assert_ne!(px(40, 13 + 26), [204, 0, 102], "gap row between pills must not be pink (rel y26)");
+        assert_eq!(px(40, 13 + 16), [204, 0, 102], "pill 1 interior (rel y16)");
+        // pill top stroke: rel y7 (path top 7.05) is black at pill x-center
+        { let c = px(45, 13 + 7); assert!(c[0] < 150 && c[1] < 60, "pill top edge must be stroke-darkened AA boundary, got {c:?}"); }
+    }
+    #[test]
+    fn edit_field_baseline_is_place_plus_fontheight() {
+        // cont680 gate: Flash edit-field baseline = placeY + fontHeight. Shop GP
+        // field (fh23, place abs y43.35): digit ink must sit at y50..66 (FFDec
+        // frame5), not y43..59 (the old y+ascent baseline, ~7px high).
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut save = hs_core::Save::default();
+        save.lastver = 122.0; save.totalgp = 5000.0; save.yourbow = 1.0;
+        let sim = hs_core::Sim::new(save);
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Shop, 0, &mut fb);
+        let (mut top, mut bot) = (i32::MAX, i32::MIN);
+        for y in 40..80i32 { for x in 100..182i32 {
+            let i = ((y as u32 * fb.w + x as u32) * 4) as usize;
+            if fb.pixels[i] < 128 && fb.pixels[i + 1] < 128 && fb.pixels[i + 2] < 128 { top = top.min(y); bot = bot.max(y); }
+        }}
+        assert!((49..=51).contains(&top), "GP digit ink top {top} must match FFDec 50 (placeY+fh baseline)");
+        assert!((64..=66).contains(&bot), "GP digit ink bottom {bot} must match FFDec 66");
+    }
+    #[test]
+    fn shop_buyable_row_shows_disc_owned_row_does_not() {
+        // cont680 gate: btn1460 disc (shape1193) drawn on buyable rows only
+        // (1467 frame1); owned (frame2) / locked / older (frame3) rows have none.
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut save = hs_core::Save::default();
+        save.lastver = 122.0; save.totalscore = 300000.0; save.yourbow = 1.0; // bow2 buyable (req 1), bow3 req 280k buyable in row2
+        let sim = hs_core::Sim::new(save);
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Shop, 0, &mut fb);
+        let disc_ink = |fb: &Framebuffer, row: i32| -> u32 {
+            let y0 = (38.0 * row as f32 - 3.35) as i32;
+            let mut n = 0u32;
+            for y in y0..y0 + 28 { for x in 592..622 {
+                let i = ((y as u32 * fb.w + x as u32) * 4) as usize;
+                if fb.pixels[i] < 60 && fb.pixels[i + 1] < 60 && fb.pixels[i + 2] < 60 { n += 1; }
+            }}
+            n
+        };
+        assert!(disc_ink(&fb, 2) > 400, "buyable row2 disc ink missing");
+        assert_eq!(disc_ink(&fb, 1), 0, "owned row1 must have no disc");
+    }
+    #[test]
+    fn hub_unlocked_row_shows_battle_disc() {
+        // cont641 #6 gate: btn1194 disc art present on unlocked rows only.
+        let pack = AssetPack::load();
+        assert!(pack.rect("battlebtn", 0).is_some(), "battlebtn must be packed");
+        let r = Renderer::new(&pack);
+        let mut save = hs_core::Save::default();
+        save.totalgp = 100000.0;
+        let sim = hs_core::Sim::new(save);
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+        let mut dark = 0u32;
+        for y in 5..30u32 { for x in 415..440u32 {
+            let i = ((y * fb.w + x) * 4) as usize;
+            if fb.pixels[i] < 60 && fb.pixels[i + 1] < 60 && fb.pixels[i + 2] < 60 { dark += 1; }
+        }}
+        assert!(dark > 400, "battle disc ink missing on unlocked row: {dark}px");
+    }
+    #[test]
+    fn exp_text_stays_inside_bar() {
+        // cont654 gate: exp_txt (1434) lives inside expbar scale .8713; its
+        // abs right edge is ~247.5, well inside the 261px bar ending x267.
+        // Pre-fix box (24,w254) right-aligned ink to x278, overflowing the bar.
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut save = hs_core::Save::default();
+        save.lastver = 122.0; save.exptotal = 123456.0; save.exptnl = 200000.0; save.level = 42.0;
+        let mut sim = hs_core::Sim::new(save);
+        sim.start_mission("1");
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+        // Exp text right edge abs ~247.5; band 248..266 (inside bar, before its
+        // right border at 267) must contain no text ink.
+        let mut stray = 0u32;
+        for y in 6..20u32 { for x in 248..266u32 { // text rows only (bar border at y22 excluded)
+            let i = ((y * fb.w + x) * 4) as usize;
+            if fb.pixels[i] < 100 && fb.pixels[i + 1] < 100 && fb.pixels[i + 2] < 100 { stray += 1; }
+        }}
+        assert_eq!(stray, 0, "exp text ink overflowed past x248 inside the bar");
+    }
+    #[test]
+    fn skill_popup_icon_tile_aligned() {
+        // cont666 gate: popup icon (32x32 SWF shape at local (0,0)) must land
+        // exactly at popup origin - white border bbox at rel (2..31, 2..31)
+        // (tile margin), with NO navy margin row above/left of it (the old
+        // (0,0,40x40) crop shifted it +4,+4 leaving a navy frame showing).
+        let pack = AssetPack::load();
+        let mut r = Renderer::new(&pack);
+        r.mouse = (48.0, 68.0); // skill cell 1 abs (32,52)-(64,84)
+        let sim = hs_core::Sim::new(hs_core::Save::default());
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Skills, 0, &mut fb);
+        let (ox, oy) = (48i32, 68i32);
+        // white border pixels of the tile (near-white, above popup navy)
+        let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        for yy in oy..oy + 40 { for xx in ox..ox + 40 {
+            let i = ((yy as u32 * fb.w + xx as u32) * 4) as usize;
+            if fb.pixels[i] > 220 && fb.pixels[i + 1] > 220 && fb.pixels[i + 2] > 220 {
+                x0 = x0.min(xx); x1 = x1.max(xx); y0 = y0.min(yy); y1 = y1.max(yy);
+            }
+        }}
+        assert!(x1 >= x0 && y1 >= y0, "icon white border not found at popup origin");
+        assert!((x0 - ox) <= 5 && (y0 - oy) <= 5, "tile must start within 5px of popup origin (no +4 navy shift): rel ({},{})", x0 - ox, y0 - oy);
+        assert!(x1 - x0 >= 24 && y1 - y0 >= 24, "tile border extent ~28px expected, got {}x{}", x1 - x0, y1 - y0);
+    }
+    #[test]
+    fn fresh_boot_first_frame_renders() {
+        // Opening state: default save -> Intro panel first frame must render
+        // art (non-uniform framebuffer) without panicking (cont638).
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let sim = hs_core::Sim::new(hs_core::Save::default());
+        let mut fb = Framebuffer::new();
+        let zones = r.render(&sim, &pack, Panel::Intro, 0, &mut fb);
+        let uniq: std::collections::HashSet<[u8; 3]> = fb.pixels.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect();
+        assert!(uniq.len() > 8, "intro frame must contain art, got {} colors", uniq.len());
+        assert!(!zones.is_empty(), "intro must expose nav zones");
+    }
+    #[test]
+    fn hunter_frame12_only_on_mission90() {
+        assert_eq!(hunter_frame_of("90", 5.0), 11);
+        assert_eq!(hunter_frame_of("90", 200.0), 11);
+        assert_eq!(hunter_frame_of("X1", 160.0), 10, "X1 uses level thresholds (frame 11)");
+        assert_eq!(hunter_frame_of("1", 19.0), 0);
+        assert_eq!(hunter_frame_of("1", 20.0), 1);
+        assert_eq!(hunter_frame_of("1", 115.0), 10);
+        assert_eq!(hunter_frame_of("1", 1000.0), 10, "10 thresholds max -> frame 11 (idx 10)");
+    }
+    #[test]
+    fn all_game_chars_render_without_tofu() {
+        // Regular subset (1191) cmap lacks G,z,V,W,J,9,:,;,~,",*,<,>,[,],{,},= (cont227);
+        // draw path must fall back per-glyph to full Arial so none render as gid0 boxes.
+        // Render every game char (data tables + punctuation) via draw_text and assert ink
+        // OUTSIDE the .notdef box pattern: compare each char's ink against the gid0 box
+        // shape drawn alone - fallback chars must differ from the box-only render.
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut chars: Vec<char> = Vec::new();
+        let mut add = |s: &str| for c in s.chars() { if !chars.contains(&c) { chars.push(c); } };
+        for b in hs_core::BADGES { add(b.name); add(b.desc); add(b.earn); }
+        for m in hs_core::MISSIONS { add(m.name); }
+        for w in hs_core::WEAPONS { add(w.name); }
+        add("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.,:;!?'-+/()x%~\"&*<>[]{}= ");
+        // reference: render a known-missing char in isolation would be box; instead assert
+        // each char produces ink and (for subset-missing chars) ink differs from space+box.
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [255, 255, 255, 255]);
+        let s: String = chars.iter().collect();
+        r.draw_text(&mut fb, 0, 0, 20.0, [0, 0, 0], &s);
+        let ink = |fb: &Framebuffer| -> i32 {
+            let mut n = 0;
+            for px in fb.pixels.chunks_exact(4) { if px[0] < 128 { n += 1; } }
+            n
+        };
+        assert!(ink(&fb) > 1000, "game chars produced ink: {}", ink(&fb));
+        // specific previously-tofu chars must render via the full-Arial fallback:
+        // their ink pattern must differ from the gid0 .notdef box pattern
+        // (U+10FFFF stays gid0 in both fonts -> pure box reference).
+        let mut fb_box = Framebuffer::new();
+        fb_box.fill_rect(0, 0, fb_box.w as i32, fb_box.h as i32, [255, 255, 255, 255]);
+        let box_s: String = std::iter::repeat('\u{10FFFF}').take(4).collect();
+        r.draw_text(&mut fb_box, 0, 0, 20.0, [0, 0, 0], &box_s);
+        for c in ['G', 'z', '9', ':', 'W', 'J', ';', '~'] {
+            let cs: String = std::iter::repeat(c).take(4).collect();
+            let mut a = Framebuffer::new();
+            a.fill_rect(0, 0, a.w as i32, a.h as i32, [255, 255, 255, 255]);
+            r.draw_text(&mut a, 0, 0, 20.0, [0, 0, 0], &cs);
+            assert!(ink(&a) > 0, "char {} produced no ink", c);
+            assert_ne!(a.pixels, fb_box.pixels, "char {} rendered as gid0 box (fallback failed)", c);
+        }
+    }
+    #[test]
+    fn bold_font_covers_all_game_chars() {
+        // System Arial Bold (pack) must cover every char used in bold-drawn strings;
+        // zero gid0 (.notdef) mappings among game chars + printable ASCII (space excepted).
+        use ab_glyph::Font as _;
+        let pack = AssetPack::load();
+        let font = ab_glyph::FontVec::try_from_vec(pack.font_bold.clone()).expect("bold parse");
+        let mut chars: Vec<char> = Vec::new();
+        let mut add = |s: &str| for c in s.chars() { if !chars.contains(&c) { chars.push(c); } };
+        for b in hs_core::BADGES { add(b.name); add(b.desc); add(b.earn); }
+        for m in hs_core::MISSIONS { add(m.name); }
+        for w in hs_core::WEAPONS { add(w.name); }
+        add("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.,:;!?'-+/()x%~\"&*<>[]{}=");
+        for c in chars {
+            assert!(font.glyph_id(c).0 != 0, "bold font missing glyph for {:?}", c);
+        }
+    }
+    #[test]
+    fn draw_text_newline_advances_line() {
+        let r = Renderer::new(&AssetPack::load());
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [255, 255, 255, 255]);
+        r.draw_text(&mut fb, 10, 10, 20.0, [0, 0, 0], "AB\nCD");
+        let ink_rows = |fb: &Framebuffer, y0: i32, y1: i32| -> i32 {
+            let mut n = 0;
+            for y in y0..y1 { for x in 0..fb.w as i32 {
+                let i = ((y as u32 * fb.w + x as u32) * 4) as usize;
+                if fb.pixels[i] < 128 { n += 1; }
+            }}
+            n
+        };
+        assert!(ink_rows(&fb, 10, 35) > 0, "first line ink");
+        assert!(ink_rows(&fb, 35, 70) > 0, "second line ink below (newline must advance baseline)");
+    }
+    #[test]
+    fn wrapped_text_line_pitch_is_float_cumulative() {
+        // 8 short lines via wrapping at size 13: pitch must average 16.25px
+        // (float-cumulative), not 16.0 (per-line integer rounding drift).
+        let r = Renderer::new(&AssetPack::load());
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [255, 255, 255, 255]);
+        let s = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp";
+        r.draw_text_wrapped(&mut fb, 10, 10, 13.0, [0, 0, 0], s, 60);
+        // find ink line bands
+        let mut bands: Vec<i32> = Vec::new();
+        let mut in_band = false;
+        for y in 0..fb.h as i32 {
+            let mut any = false;
+            for x in 0..fb.w as i32 {
+                let i = ((y as u32 * fb.w + x as u32) * 4) as usize;
+                if fb.pixels[i] < 128 { any = true; break; }
+            }
+            if any && !in_band { bands.push(y); in_band = true; }
+            if !any { in_band = false; }
+        }
+        assert!(bands.len() >= 6, "expected many wrapped lines, got {}", bands.len());
+        let total = bands[bands.len() - 1] - bands[0];
+        let avg = total as f64 / (bands.len() - 1) as f64;
+        assert!((avg - 16.25).abs() < 1.0, "pitch avg {avg} should be ~16.25 (float-cumulative), bands={bands:?}");
+    }
+    #[test]
+    fn blend_alpha_extremes() {
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [10, 20, 30, 255]);
+        fb.blend(5, 5, 200, 100, 50, 0.0);
+        assert_eq!(&fb.pixels[((5u32 * fb.w + 5) * 4) as usize..][..3], &[10, 20, 30]);
+        fb.blend(5, 5, 200, 100, 50, 1.0);
+        assert_eq!(&fb.pixels[((5u32 * fb.w + 5) * 4) as usize..][..3], &[200, 100, 50]);
+        fb.blend(6, 5, 200, 100, 50, 0.5); // over [10,20,30]: (200*.5+10*.5=105, 60, 40)
+        assert_eq!(&fb.pixels[((5u32 * fb.w + 6) * 4) as usize..][..3], &[105, 60, 40]);
+    }
+    #[test]
+    fn digit_button_hover_and_press_states_render() {
+        // SWF button 1501 (options digit cells) is one of only 2/87 buttons with
+        // distinct up/over/down art. Hover must show digitover, press digitdown.
+        let pack = AssetPack::load();
+        let mut r = Renderer::new(&pack);
+        let sim = hs_core::Sim::new(hs_core::Save::default());
+        let cell = |fb: &Framebuffer| -> Vec<u8> {
+            let mut v = Vec::new();
+            for y in 129..193u32 { for x in 34..110u32 {
+                let i = ((y * fb.w + x) * 4) as usize;
+                v.extend_from_slice(&fb.pixels[i..i + 4]);
+            }}
+            v
+        };
+        let render_opts = |r: &Renderer| {
+            let mut fb = Framebuffer::new();
+            // fresh fb: render() assumes frame bg blit fills it (Options does)
+            r.render(&sim, &pack, Panel::Options, 0, &mut fb);
+            fb
+        };
+        r.mouse = (-100.0, -100.0); r.mouse_down = false;
+        let up = cell(&render_opts(&r));
+        r.mouse = (70.0, 160.0); // digit1 cell center (33.85+38, 129.35+32)
+        let over = cell(&render_opts(&r));
+        r.mouse_down = true;
+        let down = cell(&render_opts(&r));
+        assert_ne!(up, over, "hover must switch digit cell to over-state art");
+        assert_ne!(over, down, "press must switch digit cell to down-state art");
+        assert_ne!(up, down, "press state must differ from up state");
+        // key_mc shift quirk: press(+16) -> dragOut(-16) -> dragIn -> release-over(-16) = drift -16 at rest
+        r.mouse = (300.0, 160.0); // dragged out (still down)
+        let dragged_out = cell(&render_opts(&r));
+        assert_eq!(dragged_out, up, "dragOut returns key art to rest position (net 0)");
+        r.mouse = (70.0, 160.0); // drag back in (down)
+        let _back_in = cell(&render_opts(&r));
+        r.mouse_down = false; // release over button: dy -= 16 -> rest drift -16
+        let drifted = cell(&render_opts(&r));
+        assert_ne!(drifted, up, "press-out-in-release must leave key art drifted -16 (SWF quirk)");
+        // cont672: leaving Options unloads sprite 1533 in SWF (placed only on
+        // frame 6): re-entry resets key_mc._y (drift gone) - render reset on
+        // panel transition. Same for a stuck press (release unseen by options).
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+        r.mouse = (-100.0, -100.0); // match `up` capture conditions (no hover)
+        let back = cell(&render_opts(&r));
+        assert_eq!(back, up, "re-entering Options must reset keycap drift (1533 unload/reload)");
+    }
+    #[test]
+    fn pick_icon_up_tile_and_hover_states_render() {
+        // SWF 1514 pick icons: button1513 up tile (1510 black alpha127) dims icon;
+        // hover swaps to 1511 frame over full-strength icon. st1 = plain arrow (1514 f1).
+        let pack = AssetPack::load();
+        let mut r = Renderer::new(&pack);
+        let mut sim = hs_core::Sim::new(hs_core::Save::default());
+        sim.now_picking = true;
+        sim.pick_icons = vec![
+            hs_core::PickIcon { st: 2, x: 200.0, y: 150.0, putx: 200.0, puty: 150.0 },
+            hs_core::PickIcon { st: 1, x: 200.0, y: 190.0, putx: 200.0, puty: 190.0 },
+        ];
+        let region = |fb: &Framebuffer, x0: u32, y0: u32, w: u32, h: u32| -> Vec<u8> {
+            let mut v = Vec::new();
+            for y in y0..y0 + h { for x in x0..x0 + w {
+                let i = ((y * fb.w + x) * 4) as usize;
+                v.extend_from_slice(&fb.pixels[i..i + 4]);
+            }}
+            v
+        };
+        let render_opts = |r: &Renderer| {
+            let mut fb = Framebuffer::new();
+            r.render(&sim, &pack, Panel::Options, 0, &mut fb);
+            fb
+        };
+        r.mouse = (-100.0, -100.0);
+        let fbn = render_opts(&r);
+        let st2_up = region(&fbn, 113, 179, 34, 34);
+        let st1_up = region(&fbn, 113, 219, 34, 34);
+        r.mouse = (125.0, 190.0); // hover st2 icon (abs 113.85..145.85, 179.35..211.35)
+        let fbh = render_opts(&r);
+        let st2_hover = region(&fbh, 113, 179, 34, 34);
+        assert_ne!(st2_up, st2_hover, "hover must swap pick icon to over-state (icon + 1511 frame)");
+        let bg = region(&fbn, 60, 285, 34, 10);
+        assert_ne!(st1_up, bg, "st1 pick icon (plain arrow) must render ink");
+        r.mouse = (125.0, 230.0); // hover st1 icon (abs 113.85..145.85, 219.35..251.35)
+        let fbh1 = render_opts(&r);
+        let st1_hover = region(&fbh1, 113, 219, 34, 34);
+        assert_ne!(st1_up, st1_hover, "st1 hover must swap tiled arrow to full-strength arrow + frame");
+    }
+    #[test]
+    fn field_alignment_matches_swf_records() {
+        // cont678 gate: FFDec XML align enum is LEFT=0/RIGHT=1/CENTER=2 (verified
+        // vs raw constants + Ruffle swf crate). Shop numbers (1493/1495/1471/1490,
+        // xml1) are RIGHT-aligned; Page (1470/1203, xml2) and locked-required
+        // texts (1466/1196, xml2) are CENTER. Pre-fix ours inverted both.
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let dark = |fb: &Framebuffer, x0: i32, x1: i32, y0: i32, y1: i32| -> (i32, i32) {
+            let (mut mn, mut mx) = (i32::MAX, i32::MIN);
+            for y in y0..y1 { for x in x0..x1 {
+                let i = ((y as u32 * fb.w + x as u32) * 4) as usize;
+                if fb.pixels[i] < 128 && fb.pixels[i + 1] < 128 && fb.pixels[i + 2] < 128 { mn = mn.min(x); mx = mx.max(x); }
+            }}
+            (mn, mx)
+        };
+        let mut save = hs_core::Save::default();
+        save.lastver = 122.0; save.totalgp = 5000.0; save.totalscore = 0.0; save.mesos = 7.0;
+        save.yourbow = 1.0;
+        let sim = hs_core::Sim::new(save);
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Shop, 0, &mut fb);
+        // GP field abs text area [4.25,176.75]: right-aligned "5000" ink right edge ~174 (minus sidebearing)
+        let (gx0, gx1) = dark(&fb, 0, 190, 40, 75);
+        assert!(gx1 >= 168, "GP number must be right-aligned in field (ink right {gx1}, left {gx0})");
+        assert!(gx0 > 100, "GP number must hug field right edge, not center (left {gx0})");
+        // mesos "7" right edge at field right 175.5
+        let (mx0, mx1) = dark(&fb, 0, 190, 247, 280);
+        assert!(mx1 >= 168 && mx0 > 150, "mesos number must be right-aligned (ink {mx0}..{mx1})");
+        // Page 1: field abs area [343.45,455.45], centered -> ink center ~399
+        let (px0, px1) = dark(&fb, 330, 470, 247, 280);
+        let pc = (px0 + px1) as f32 / 2.0;
+        assert!((pc - 399.0).abs() < 6.0, "shop Page text must be centered (ink {px0}..{px1} center {pc})");
+    }
+    #[test]
+    fn picking_digit_has_no_black_dim() {
+        // cont678 gate (#8): SWF has no dim overlay on the chosen digit while
+        // picking (1533 d1 is keyboard_mc itself); ours drew a 16% black rect.
+        let pack = AssetPack::load();
+        let mut r = Renderer::new(&pack);
+        let mut sim = hs_core::Sim::new(hs_core::Save::default());
+        sim.now_picking = true; sim.chosen_digit = 1;
+        sim.pick_icons = vec![hs_core::PickIcon { st: 1, x: 300.0, y: 200.0, putx: 300.0, puty: 200.0 }];
+        let cellpx = |fb: &Framebuffer| -> Vec<u8> {
+            let mut v = Vec::new();
+            for y in 135..145u32 { for x in 40..100u32 {
+                let i = ((y * fb.w + x) * 4) as usize;
+                v.extend_from_slice(&fb.pixels[i..i + 4]);
+            }}
+            v
+        };
+        let mut fb1 = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Options, 0, &mut fb1);
+        sim.now_picking = false;
+        let mut fb2 = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Options, 0, &mut fb2);
+        assert_eq!(cellpx(&fb1), cellpx(&fb2), "chosen digit cell must not darken while picking");
+    }
+    #[test]
+    fn ascend_cost_press_dragout_restores_full_price() {
+        // btn1565: press sets cost_txt=1; dragOut (releaseOutside) restores "99,999,999"
+        // even if the pointer re-enters while still held (no dragOver handler).
+        let pack = AssetPack::load();
+        let mut r = Renderer::new(&pack);
+        let mut save = hs_core::Save::default();
+        save.lastver = 122.0; // avoid Sim::new pre-75 migration wipe
+        save.sk[24] = 11.0;
+        save.mesos = 100_000_000.0;
+        let sim = hs_core::Sim::new(save);
+        let cost_region = |fb: &Framebuffer| -> Vec<u8> {
+            let mut v = Vec::new();
+            for y in 200..232u32 { for x in 450..590u32 {
+                let i = ((y * fb.w + x) * 4) as usize;
+                v.extend_from_slice(&fb.pixels[i..i + 4]);
+            }}
+            v
+        };
+        r.mouse = (607.0, 214.0); r.mouse_down = false;
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Curiosity, 0, &mut fb);
+        let idle = cost_region(&fb);
+        r.mouse_down = true; // press inside zone -> cost "1"
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Curiosity, 0, &mut fb);
+        let pressed = cost_region(&fb);
+        assert_ne!(idle, pressed, "press must switch cost text to 1");
+        r.mouse = (300.0, 214.0); // drag out (still down) -> restore full price
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Curiosity, 0, &mut fb);
+        let dragged = cost_region(&fb);
+        assert_eq!(dragged, idle, "dragOut must restore full price");
+        r.mouse = (607.0, 214.0); // drag back in, still held: SWF has no dragOver -> stays full price
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Curiosity, 0, &mut fb);
+        let back_in = cost_region(&fb);
+        assert_eq!(back_in, idle, "drag back in while held must NOT re-show 1 (no dragOver handler)");
+    }
+    #[test]
+    fn flipped_next_zones_hit_visible_art() {
+        // cont303: scaleX-1 places (hub 1202, shop 1469, nag 1634) put hit rects
+        // LEFT of the place point; old zones sat on empty space right of it.
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let sim = hs_core::Sim::new(hs_core::Save::default());
+        let zones_of = |panel: Panel| {
+            let mut fb = Framebuffer::new();
+            r.render(&sim, &pack, panel, 0, &mut fb)
+        };
+        // hub next center (495.9+17.5, 230.9+14.5)
+        assert_eq!(hit_test(&zones_of(Panel::Missions), 513.0, 245.0), Some(UiAction::Page(Panel::Missions, 1)));
+        // shop bownext center
+        assert_eq!(hit_test(&zones_of(Panel::Shop), 487.0, 262.0), Some(UiAction::Page(Panel::Shop, 1)));
+        // badges prev center (591.8+14.5, 11.85+17.5)
+        assert_eq!(hit_test(&zones_of(Panel::Badges), 606.0, 29.0), Some(UiAction::Page(Panel::Badges, -1)));
+        // badges next center (593.4+14.5, 211.5+17.5)
+        assert_eq!(hit_test(&zones_of(Panel::Badges), 608.0, 229.0), Some(UiAction::Page(Panel::Badges, 1)));
+        // nag next needs nag_page<4 sim state: default fresh sim nag_page=1, panel AscendNag renders next zone
+        assert_eq!(hit_test(&zones_of(Panel::AscendNag), 597.0, 264.0), Some(UiAction::AscendNagNext));
+    }
+}

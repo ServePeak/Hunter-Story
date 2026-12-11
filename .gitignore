@@ -1,0 +1,10 @@
+target/
+HunterStory.app/
+dist/
+*.apk
+*.apk.idsig
+hs-app.exe
+hunterstory-unsigned.apk
+hunterstory-aligned.apk
+hunterstory-signed.apk
+.DS_Store
