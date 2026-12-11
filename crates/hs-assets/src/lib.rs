@@ -5,6 +5,7 @@
 //! `AssetPack`, so no shell forks asset handling.
 #![allow(clippy::all)]
 
+use ab_glyph::FontArc;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -26,11 +27,26 @@ pub struct AssetPack {
     pub atlas_w: u32,
     pub atlas_h: u32,
     pub rects: HashMap<String, Vec<Rect>>,
-    pub frames: Vec<Vec<u8>>, // index 0 = frame_1, each 640*300*4 RGBA
+    // cont686 H12: dense sprite table built once at pack build/load. The
+    // string map above remains for compatibility/tests; hot lookup can use
+    // sprite_id()+rect_by_id() and avoid hashing on every blit.
+    pub rects_by_id: Vec<Vec<Rect>>,
+    pub sprite_ids: HashMap<String, u16>,
+    pub frames: Vec<Vec<u8>>, // index 0 = frame_1, each 640*300*4 RGBA (compat/test surface)
+    // cont686 H16: compressed PNGs + one decoded-frame cache slot. Built packs
+    // populate these and leave `frames` empty; frame() decodes on demand.
+    pub frame_pngs: Vec<Vec<u8>>,
+    pub frame_cache: std::cell::RefCell<Option<(usize, Vec<u8>)>>,
     pub font: Vec<u8>,
     pub font_bold: Vec<u8>,
     pub font_bold_sub: Vec<u8>,
     pub font_full: Vec<u8>,
+    // cont686 H16: parsed once/shareable fonts. Renderer clones these Arcs
+    // instead of cloning ~1.5MB of TTF bytes and reparsing per shell.
+    pub font_arc: Option<FontArc>,
+    pub font_bold_arc: Option<FontArc>,
+    pub font_bold_sub_arc: Option<FontArc>,
+    pub font_full_arc: Option<FontArc>,
 }
 
 pub const FRAME_W: u32 = 640;
@@ -118,37 +134,90 @@ fn build(atlas_png: &[u8], manifest_json: &[u8], frame_pngs: &[&[u8]], font: &[u
         v.sort_by_key(|r| r.frame);
         rects.insert(name, v);
     }
-    let frames: Vec<Vec<u8>> = frame_pngs
-        .iter()
-        .map(|b| {
-            let (px, w, h) = decode_png(b).expect("frame png decode");
-            debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
-            px
-        })
-        .collect();
+    // cont686 H16: retain compressed bytes; decode lazily into a 1-frame cache.
+    // (Validated here by decoding each once at build in debug builds only via
+    // frame() cache behavior; release avoids ~12MB eager RGBA retention.)
+    let frame_pngs_owned: Vec<Vec<u8>> = frame_pngs.iter().map(|b| b.to_vec()).collect();
+    let frames: Vec<Vec<u8>> = Vec::new();
+    // Deterministic dense ids (sorted names); lookup semantics unchanged.
+    let mut names: Vec<&String> = rects.keys().collect();
+    names.sort();
+    let mut sprite_ids: HashMap<String, u16> = HashMap::with_capacity(names.len());
+    let mut rects_by_id: Vec<Vec<Rect>> = Vec::with_capacity(names.len());
+    for name in names {
+        let id = rects_by_id.len() as u16;
+        sprite_ids.insert(name.clone(), id);
+        rects_by_id.push(rects[name].clone());
+    }
+    let font_arc = FontArc::try_from_vec(font.to_vec()).ok();
+    let font_bold_arc = FontArc::try_from_vec(font_bold.to_vec()).ok();
+    let font_bold_sub_arc = if font_bold_sub.is_empty() { None } else { FontArc::try_from_vec(font_bold_sub.to_vec()).ok() };
+    let font_full_arc = if font_full.is_empty() { None } else { FontArc::try_from_vec(font_full.to_vec()).ok() };
     AssetPack {
         atlas,
         atlas_w: aw.max(man.w),
         atlas_h: ah.max(man.h),
         rects,
+        rects_by_id,
+        sprite_ids,
         frames,
+        frame_pngs: frame_pngs_owned,
+        frame_cache: std::cell::RefCell::new(None),
         font: font.to_vec(),
         font_bold: font_bold.to_vec(),
         font_bold_sub: font_bold_sub.to_vec(),
         font_full: font_full.to_vec(),
+        font_arc,
+        font_bold_arc,
+        font_bold_sub_arc,
+        font_full_arc,
     }
 }
 
 impl AssetPack {
     /// Frame number is 1-based (SWF main-timeline frame).
-    pub fn frame(&self, n: usize) -> Option<&[u8]> {
-        if n == 0 {
-            return None;
+    /// cont686 H16: built packs retain compressed PNGs and decode on demand.
+    /// Returns an owned RGBA buffer (1-frame cache clone on hit) because a
+    /// replacing cache cannot safely lend references across calls.
+    pub fn frame(&self, n: usize) -> Option<Vec<u8>> {
+        if n == 0 { return None; }
+        if let Some(f) = self.frames.get(n - 1) { return Some(f.clone()); }
+        let png = self.frame_pngs.get(n - 1)?;
+        {
+            let cache = self.frame_cache.borrow();
+            if let Some((cn, px)) = &*cache {
+                if *cn == n { return Some(px.clone()); }
+            }
         }
-        self.frames.get(n - 1).map(|v| v.as_slice())
+        let (mut px, w, h) = decode_png(png)?;
+        debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
+        for i in (3..px.len()).step_by(4) { px[i] = 255; }
+        let out = px.clone();
+        *self.frame_cache.borrow_mut() = Some((n, px));
+        Some(out)
+    }
+
+    pub fn frame_count_total(&self) -> usize {
+        if !self.frame_pngs.is_empty() { self.frame_pngs.len() } else { self.frames.len() }
+    }
+
+    pub fn sprite_id(&self, name: &str) -> Option<u16> {
+        self.sprite_ids.get(name).copied()
+    }
+
+    pub fn rect_by_id(&self, id: u16, frame_idx: usize) -> Option<Rect> {
+        let list = self.rects_by_id.get(id as usize)?;
+        if list.is_empty() { return None; }
+        let i = frame_idx.min(list.len() - 1);
+        Some(list[i])
     }
 
     pub fn rect(&self, name: &str, frame_idx: usize) -> Option<Rect> {
+        // Existing behavior/clamping preserved, now via the dense table when
+        // ids were built. Fall back to the string map for manually-built packs.
+        if let Some(id) = self.sprite_id(name) {
+            return self.rect_by_id(id, frame_idx);
+        }
         let list = self.rects.get(name)?;
         if list.is_empty() {
             return None;
@@ -157,7 +226,15 @@ impl AssetPack {
         Some(list[i])
     }
 
+    pub fn font_arc(&self) -> Option<FontArc> { self.font_arc.clone() }
+    pub fn font_bold_arc(&self) -> Option<FontArc> { self.font_bold_arc.clone() }
+    pub fn font_bold_sub_arc(&self) -> Option<FontArc> { self.font_bold_sub_arc.clone() }
+    pub fn font_full_arc(&self) -> Option<FontArc> { self.font_full_arc.clone() }
+
     pub fn frame_count(&self, name: &str) -> usize {
+        if let Some(id) = self.sprite_id(name) {
+            return self.rects_by_id.get(id as usize).map(|v| v.len()).unwrap_or(0);
+        }
         self.rects.get(name).map(|v| v.len()).unwrap_or(0)
     }
 
@@ -262,8 +339,8 @@ mod tests {
         let p = AssetPack::embedded();
         assert!(p.atlas_w >= 2048 && p.atlas_h > 0);
         assert_eq!(p.atlas.len(), (p.atlas_w * p.atlas_h * 4) as usize);
-        assert_eq!(p.frames.len(), 17);
-        assert_eq!(p.frames[1].len(), (FRAME_W * FRAME_H * 4) as usize);
+        assert_eq!(p.frame_count_total(), 17); // cont686: frames decode lazily
+        assert_eq!(p.frame(2).map(|f| f.len()), Some((FRAME_W * FRAME_H * 4) as usize)); // cont686: lazy decode
         assert!(p.rects.contains_key("hunter"));
         assert!(p.rects.contains_key("arrow"));
         assert!(p.rects.contains_key("truezakum"));

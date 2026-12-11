@@ -62,6 +62,38 @@ fn store_save(sim: &Sim) {
         }
     }
 }
+/// HS_PROFILE=1 timing accumulators (cont686 H1 harness): rolling 1s log of
+/// tick/render/upload/save ms + counts. Zero-cost when disabled (one branch).
+#[derive(Default)]
+struct Prof {
+    on: bool,
+    tick_ms: f64,
+    render_ms: f64,
+    upload_ms: f64,
+    save_ms: f64,
+    ticks: u64,
+    renders: u64,
+    uploads: u64,
+    saves: u64,
+    skipped: u64,
+    window_start: Option<Instant>,
+}
+impl Prof {
+    fn new() -> Self { Self { on: std::env::var_os("HS_PROFILE").is_some(), ..Default::default() } }
+    fn maybe_log(&mut self) {
+        if !self.on { return; }
+        let now = Instant::now();
+        let start = match self.window_start { Some(s) => s, None => { self.window_start = Some(now); return; } };
+        if (now - start).as_secs_f64() < 1.0 { return; }
+        eprintln!("[HS_PROFILE] tick {:.2}ms x{} | render {:.2}ms x{} | upload {:.2}ms x{} | save {:.2}ms x{} | skipped {}",
+            self.tick_ms / (self.ticks.max(1) as f64), self.ticks,
+            self.render_ms / (self.renders.max(1) as f64), self.renders,
+            self.upload_ms / (self.uploads.max(1) as f64), self.uploads,
+            self.save_ms / (self.saves.max(1) as f64), self.saves,
+            self.skipped);
+        *self = Self { on: true, window_start: Some(now), ..Default::default() };
+    }
+}
 
 struct App {
     sim: Sim,
@@ -75,6 +107,13 @@ struct App {
     win_size: (f64, f64),
     last: Instant,
     acc: f64,
+    // cont686 H1: render only when the scene can have changed (tick in an
+    // animated phase, input, panel/phase change); WaitUntil sleeps otherwise.
+    scene_dirty: bool,
+    prev_phase: Phase,
+    rendered_panel: Panel,
+    full_upload: bool,
+    prof: Prof,
     window: Option<Arc<Window>>,
     surface: Option<wgpu::Surface<'static>>,
     device: Option<wgpu::Device>,
@@ -103,6 +142,7 @@ impl App {
     }
 
     fn apply(&mut self, a: UiAction) {
+        self.scene_dirty = true; // cont686 H1
         match a {
             UiAction::OpenPanel(p) => { if p == Panel::Menu || p == Panel::Missions { self.sim.recompute_menu(); } if p == Panel::Skills { self.sim.enter_skills_view(); } if p == Panel::Options { self.sim.enter_options_view(); } if p == Panel::Curiosity { self.sim.clear_fortune_msg(); } if p == Panel::Menu || p == Panel::Missions || p == Panel::Shop || p == Panel::Skills { self.sim.reset_indecisive(); } self.panel = p; self.page = 0; if p == Panel::Badges { self.sim.view_badges(); self.dirty_save = true; } if p == Panel::Badges || p == Panel::SecretBadges { self.sim.badge_seen_snap = self.sim.badge_seen_snapshot(); } if p == Panel::AscendNag { self.sim.phase = Phase::Menu; self.sim.enter_ascend_nag(); if self.sim.nag_page == 4 && !self.sim.save.secondchance { /* frame13 already at nag frame4 */ } if !self.sim.save.nagme { self.panel = Panel::AscendAlloc; self.sim.enter_ascend_alloc(); } } }
             UiAction::StartMission(k) => { self.sim.start_mission(&k); }
@@ -375,12 +415,35 @@ impl App {
             let data: [f32; 8] = [config.width as f32, config.height as f32, W as f32, H as f32, 0.0, 0.0, 0.0, 0.0];
             queue.write_buffer(buf, 0, bytemuck::cast_slice(&data));
         }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: self.tex.as_ref().unwrap(), mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &self.fb.pixels,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(H) },
-            wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
-        );
+        // cont686 H1: upload only the dirty scanline band when possible.
+        // Row stride 640*4=2560 is a multiple of the 256B alignment, so the
+        // band keeps bytes_per_row aligned; full_upload on first/resize/panel
+        // transitions (fb.reset_dirty happens after a successful band upload).
+        let t0u = if self.prof.on { Some(Instant::now()) } else { None };
+        let band = if self.full_upload { None } else { self.fb.dirty_band() };
+        match band {
+            Some((y0, y1)) if y1 > y0 => {
+                let row_bytes = (W * 4) as usize;
+                let slice = &self.fb.pixels[(y0 as usize) * row_bytes..(y1 as usize) * row_bytes];
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: self.tex.as_ref().unwrap(), mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    slice,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(y1 - y0) },
+                    wgpu::Extent3d { width: W, height: y1 - y0, depth_or_array_layers: 1 },
+                );
+            }
+            _ => {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: self.tex.as_ref().unwrap(), mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    &self.fb.pixels,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(H) },
+                    wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+                );
+            }
+        }
+        self.full_upload = false;
+        self.fb.reset_dirty();
+        if let Some(t) = t0u { self.prof.upload_ms += t.elapsed().as_secs_f64() * 1000.0; self.prof.uploads += 1; }
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.device.as_ref().unwrap().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
@@ -443,10 +506,27 @@ impl ApplicationHandler for App {
         if let Some(w) = &self.window { w.request_redraw(); }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // cont686 H1: wake immediately for input-dirty scenes; otherwise sleep
+        // until the next 30 Hz tick deadline. acc only grows inside
+        // RedrawRequested, so pending time is estimated from `last` here -
+        // this also covers platforms that don't auto-redraw at WaitUntil expiry.
+        let pending = self.acc + (Instant::now() - self.last).as_secs_f64().min(0.25);
+        if self.scene_dirty || pending >= STEP {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+            if let Some(w) = &self.window { w.request_redraw(); }
+        } else {
+            let remain = (STEP - pending).max(0.001);
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_secs_f64(remain)));
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                self.scene_dirty = true; self.full_upload = true; // cont686: resize repaints (letterbox change)
                 self.win_size = (size.width as f64, size.height as f64);
                 if let (Some(s), Some(cfg), Some(dev)) = (&self.surface, &mut self.config, &self.device) {
                     cfg.width = size.width.max(1);
@@ -472,36 +552,70 @@ impl ApplicationHandler for App {
                 let dt = (now - self.last).as_secs_f64().min(0.25);
                 self.last = now;
                 self.acc += dt;
+                let t0 = if self.prof.on { Some(Instant::now()) } else { None };
                 let mut steps = 0;
                 while self.acc >= STEP && steps < 5 {
                     self.sim.tick();
                     self.acc -= STEP;
                     steps += 1;
                 }
+                if let Some(t) = t0 { self.prof.tick_ms += t.elapsed().as_secs_f64() * 1000.0; self.prof.ticks += steps as u64; }
                 // Drop catch-up debt like SWF frame skipping (no fast-forward after stalls)
                 if steps >= 5 && self.acc >= STEP { self.acc = 0.0; }
-                if self.sim.phase == Phase::Results || self.dirty_save {
+                // cont686 H5: edge-triggered Results save (was: every presented frame
+                // while resting on Results = 60-120 disk writes/s). The Combat->Results
+                // transition inside tick() doesn't set dirty_save, so latch it here once.
+                if self.sim.phase == Phase::Results && self.prev_phase != Phase::Results {
+                    self.dirty_save = true;
+                    self.scene_dirty = true;
+                }
+                self.prev_phase = self.sim.phase;
+                if self.dirty_save {
+                    let t0 = if self.prof.on { Some(Instant::now()) } else { None };
                     store_save(&self.sim);
+                    if let Some(t) = t0 { self.prof.save_ms += t.elapsed().as_secs_f64() * 1000.0; self.prof.saves += 1; }
                     self.dirty_save = false;
                 }
-                self.zones = self.renderer.render(&self.sim, &self.pack, self.panel, self.page, &mut self.fb);
-                self.sim.note_popup_hover(match hs_render::hit_test(&self.zones, self.mouse.0 as f32, self.mouse.1 as f32) { Some(UiAction::SpendSkill(n, _)) => Some(n), _ => None });
-                // Hover cursor: pointer over any clickable zone (cont641 #9).
-                let hov = hs_render::hit_test(&self.zones, self.mouse.0 as f32, self.mouse.1 as f32).is_some();
-                if hov != self.cursor_pointer {
-                    self.cursor_pointer = hov;
-                    if let Some(w) = &self.window {
-                        w.set_cursor(if hov { winit::window::CursorIcon::Pointer } else { winit::window::CursorIcon::Default });
+                // cont686 H1: render only when the scene can have changed. Menu/Results
+                // ticks advance sim.frame only (pick icons excepted) - pixels are static.
+                let animated = steps > 0 && (self.sim.phase == Phase::Combat || self.sim.now_picking);
+                if animated || self.scene_dirty {
+                    self.scene_dirty = false;
+                    if self.panel != self.rendered_panel { self.full_upload = true; self.rendered_panel = self.panel; } // cont686: bg switch -> full upload
+                    let t0 = if self.prof.on { Some(Instant::now()) } else { None };
+                    self.renderer.render_into(&self.sim, &self.pack, self.panel, self.page, &mut self.fb, &mut self.zones); // cont686 H13: reuse zone buffer
+                    let popup_flipped = self.sim.note_popup_hover(match hs_render::hit_test(&self.zones, self.mouse.0 as f32, self.mouse.1 as f32) { Some(UiAction::SpendSkill(n, _)) => Some(n), _ => None });
+                    if popup_flipped { self.scene_dirty = true; } // one settling render (latch flipped after render)
+                    if let Some(t) = t0 { self.prof.render_ms += t.elapsed().as_secs_f64() * 1000.0; self.prof.renders += 1; }
+                    // Hover cursor: pointer over any clickable zone (cont641 #9).
+                    let hov = hs_render::hit_test(&self.zones, self.mouse.0 as f32, self.mouse.1 as f32).is_some();
+                    if hov != self.cursor_pointer {
+                        self.cursor_pointer = hov;
+                        if let Some(w) = &self.window {
+                            w.set_cursor(if hov { winit::window::CursorIcon::Pointer } else { winit::window::CursorIcon::Default });
+                        }
                     }
+                    self.draw();
+                } else if self.prof.on { self.prof.skipped += 1; }
+                self.prof.maybe_log();
+                // cont686 H1: sleep until the next 30 Hz tick deadline instead of
+                // chaining request_redraw at display rate (about_to_wait re-arms).
+                event_loop.set_control_flow(if self.scene_dirty || self.acc >= STEP {
+                    winit::event_loop::ControlFlow::Poll
+                } else {
+                    let remain = (STEP - self.acc).max(0.001);
+                    winit::event_loop::ControlFlow::WaitUntil(Instant::now() + std::time::Duration::from_secs_f64(remain))
+                });
+                if self.scene_dirty || self.acc >= STEP {
+                    if let Some(w) = &self.window { w.request_redraw(); }
                 }
-                self.draw();
-                if let Some(w) = &self.window { w.request_redraw(); }
             }
             WindowEvent::Focused(false) => {
                 // Focus loss mid-press: Flash sends releaseOutside (not release).
                 self.blur_release();
             }
             WindowEvent::CursorMoved { position, .. } => {
+                self.scene_dirty = true; // cont686 H1: hover changes pixels
                 let (gx, gy) = self.to_game(position.x, position.y);
                 self.mouse = (gx, gy);
                 self.renderer.mouse = (gx as f32, gy as f32);
@@ -509,14 +623,17 @@ impl ApplicationHandler for App {
                 self.sim.cursor_y = gy;
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                self.scene_dirty = true; // cont686
                 // CursorMoved may not have fired yet (click without prior move on macOS):
                 // fall back to stored position only if it is non-origin; press_at updates mouse.
                 self.press_at(self.mouse.0, self.mouse.1);
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                self.scene_dirty = true; // cont686
                 self.release_at(self.mouse.0, self.mouse.1);
             }
             WindowEvent::Touch(winit::event::Touch { phase, location, id, .. }) => {
+                self.scene_dirty = true; // cont686
                 let (gx, gy) = self.to_game(location.x, location.y);
                 let pid = id;
                 match phase {
@@ -528,6 +645,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if !event.state.is_pressed() { return; }
+                self.scene_dirty = true; // cont686: keys can change the scene (hotkeys, space toggle)
                 match event.physical_key {
                     // AS2 keyPress "q"/"w"/... are character events: text must be the lowercase char (Shift+Q gives "Q", no fire)
                     PhysicalKey::Code(KeyCode::KeyQ) => { if event.text.as_ref().map(|s| s.as_str().contains('q')).unwrap_or(false) { self.sim.select_hotkey(1) } },
@@ -583,6 +701,11 @@ fn default_app() -> App {
         win_size: (960.0, 450.0),
         last: Instant::now(),
         acc: 0.0,
+        scene_dirty: true, // cont686: first frame always renders
+        prev_phase: Phase::Menu,
+        rendered_panel: Panel::Intro,
+        full_upload: true,
+        prof: Prof::new(),
         window: None,
         surface: None,
         device: None,

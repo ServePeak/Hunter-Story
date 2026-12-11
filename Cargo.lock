@@ -621,6 +621,7 @@ dependencies = [
 name = "hs-assets"
 version = "1.0.0"
 dependencies = [
+ "ab_glyph",
  "png",
  "serde",
  "serde_json",

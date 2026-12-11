@@ -29,8 +29,61 @@ struct State {
     last: f64,
     acc: f64,
     dirty: bool,
+    // cont686 H1/H17: skip render+blit when the scene cannot have changed;
+    // cache the canvas rect (layout query per pointer event was a thrash risk).
+    scene_dirty: bool,
+    prev_phase: Phase,
+    rendered_panel: Panel,
+    full_upload: bool,
+    rect_cache: Option<(f64, f64, f64, f64, f64, f64)>, // left, top, cw, ch, client_left, client_top
+    prof: Prof,
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
+}
+
+/// HS_PROFILE=1 timing (cont686): rolling 1s log; wasm Instant has ms grain.
+#[derive(Default)]
+struct Prof {
+    on: bool,
+    tick_ms: f64,
+    render_ms: f64,
+    upload_ms: f64,
+    save_ms: f64,
+    ticks: u64,
+    renders: u64,
+    uploads: u64,
+    saves: u64,
+    skipped: u64,
+    window_start: Option<std::time::Instant>,
+}
+impl Prof {
+    fn new() -> Self {
+        // ?HS_PROFILE=1 in the page URL enables it (no extra web-sys features).
+        let on = js_sys::Reflect::get(&js_sys::global(), &wasm_bindgen::JsValue::from_str("location"))
+            .ok()
+            .and_then(|loc| js_sys::Reflect::get(&loc, &wasm_bindgen::JsValue::from_str("search")).ok())
+            .and_then(|v| v.as_string())
+            .map(|q| q.contains("HS_PROFILE"))
+            .unwrap_or(false);
+        Self { on, ..Default::default() }
+    }
+    fn maybe_log(&mut self) {
+        if !self.on { return; }
+        let now = std::time::Instant::now();
+        let start = match self.window_start { Some(s) => s, None => { self.window_start = Some(now); return; } };
+        if (now - start).as_secs_f64() < 1.0 { return; }
+        let msg = format!("HS_PROFILE tick {:.2}ms x{} | render {:.2}ms x{} | upload {:.2}ms x{} | save {:.2}ms x{} | skipped {}",
+            self.tick_ms / (self.ticks.max(1) as f64), self.ticks,
+            self.render_ms / (self.renders.max(1) as f64), self.renders,
+            self.upload_ms / (self.uploads.max(1) as f64), self.uploads,
+            self.save_ms / (self.saves.max(1) as f64), self.saves,
+            self.skipped);
+        let _ = js_sys::Reflect::get(&js_sys::global(), &wasm_bindgen::JsValue::from_str("console"))
+            .and_then(|c| js_sys::Reflect::get(&c, &wasm_bindgen::JsValue::from_str("log")))
+            .and_then(|f| f.dyn_into::<js_sys::Function>().map_err(|e| e))
+            .map(|f| { let args = js_sys::Array::new(); args.push(&wasm_bindgen::JsValue::from_str(&msg)); let _ = f.apply(&js_sys::global(), &args); });
+        *self = Self { on: true, window_start: Some(now), ..Default::default() };
+    }
 }
 
 fn load_save() -> Save {
@@ -55,6 +108,7 @@ fn store_save(sim: &Sim) {
 
 impl State {
     fn apply(&mut self, a: UiAction) {
+        self.scene_dirty = true; // cont686 H1
         match a {
             UiAction::OpenPanel(p) => { if p == Panel::Menu || p == Panel::Missions { self.sim.recompute_menu(); } if p == Panel::Skills { self.sim.enter_skills_view(); } if p == Panel::Options { self.sim.enter_options_view(); } if p == Panel::Curiosity { self.sim.clear_fortune_msg(); } if p == Panel::Menu || p == Panel::Missions || p == Panel::Shop || p == Panel::Skills { self.sim.reset_indecisive(); } self.panel = p; self.page = 0; if p == Panel::Badges { self.sim.view_badges(); self.dirty = true; } if p == Panel::Badges || p == Panel::SecretBadges { self.sim.badge_seen_snap = self.sim.badge_seen_snapshot(); } if p == Panel::AscendNag { self.sim.phase = Phase::Menu; self.sim.enter_ascend_nag(); if self.sim.nag_page == 4 && !self.sim.save.secondchance { /* frame13 already at nag frame4 */ } if !self.sim.save.nagme { self.panel = Panel::AscendAlloc; self.sim.enter_ascend_alloc(); } } }
             UiAction::StartMission(k) => { self.sim.start_mission(&k); }
@@ -101,6 +155,7 @@ impl State {
     }
     fn press_at(&mut self, gx: f64, gy: f64) { self.press_at_id(gx, gy, -1); }
     fn press_at_id(&mut self, gx: f64, gy: f64, pid: i32) {
+        self.scene_dirty = true; // cont686 H1
         if self.active_pointer.is_some() { return; } // second contact: Flash has no such event (cont544)
         self.active_pointer = Some(pid);
         self.renderer.mouse_down = true;
@@ -121,6 +176,7 @@ impl State {
     }
     fn release_at(&mut self, gx: f64, gy: f64) { self.release_at_id(gx, gy, -1); }
     fn release_at_id(&mut self, gx: f64, gy: f64, pid: i32) {
+        self.scene_dirty = true; // cont686 H1
         if self.active_pointer.map(|a| a != pid).unwrap_or(false) { return; } // non-active pointer release: ignore (cont544)
         self.active_pointer = None;
         self.renderer.mouse_down = false;
@@ -163,13 +219,40 @@ impl State {
         store_save(&self.sim);
         self.dirty = false;
     }
-    fn blit(&self) {
+    fn blit(&mut self) {
+        // cont686 H1: dirty-band putImageData when only part of the frame changed.
+        // (The dirty-rect overload is web-sys-unstable-gated; invoke via Reflect
+        // with a plain putImageData fallback. ImageData construction still wraps
+        // the full buffer - browsers copy it - so the win is compositing rows.)
+        let t0 = if self.prof.on { Some(std::time::Instant::now()) } else { None };
         let data = ImageData::new_with_u8_clamped_array_and_sh(wasm_bindgen::Clamped(&self.fb.pixels[..]), W, H).unwrap();
-        let _ = self.ctx.put_image_data(&data, 0.0, 0.0);
+        let band = if self.full_upload { None } else { self.fb.dirty_band() };
+        let mut done = false;
+        if let Some((y0, y1)) = band {
+            if y1 > y0 {
+                let f = js_sys::Reflect::get(&wasm_bindgen::JsCast::unchecked_into::<js_sys::Object>(self.ctx.clone()), &wasm_bindgen::JsValue::from_str("putImageData")).ok();
+                if let Some(f) = f.and_then(|v| v.dyn_into::<js_sys::Function>().ok()) {
+                    let args = js_sys::Array::new();
+                    args.push(&data);
+                    args.push(&0.0f64.into());
+                    args.push(&0.0f64.into());
+                    args.push(&0.0f64.into());
+                    args.push(&(y0 as f64).into());
+                    args.push(&(W as f64).into());
+                    args.push(&((y1 - y0) as f64).into());
+                    let this: wasm_bindgen::JsValue = wasm_bindgen::JsCast::unchecked_into(self.ctx.clone());
+                    done = f.apply(&this, &args).is_ok();
+                }
+            }
+        }
+        if !done { let _ = self.ctx.put_image_data(&data, 0.0, 0.0); }
+        self.full_upload = false;
+        self.fb.reset_dirty();
+        if let Some(t) = t0 { self.prof.upload_ms += t.elapsed().as_secs_f64() * 1000.0; self.prof.uploads += 1; }
     }
 }
 
-fn to_game(canvas: &HtmlCanvasElement, cx: f64, cy: f64) -> (f64, f64) {
+fn fetch_rect(canvas: &HtmlCanvasElement) -> (f64, f64, f64, f64, f64, f64) {
     let el = web_sys::Element::from(canvas.clone());
     let rect = el.get_bounding_client_rect();
     // bounding rect includes CSS border (2px in index.html); content box starts client_left/top inside it
@@ -177,12 +260,33 @@ fn to_game(canvas: &HtmlCanvasElement, cx: f64, cy: f64) -> (f64, f64) {
     let bt = el.client_top() as f64;
     let cw = (rect.width() - bl * 2.0).max(1.0);
     let ch = (rect.height() - bt * 2.0).max(1.0);
+    (rect.left(), rect.top(), cw, ch, bl, bt)
+}
+fn to_game(canvas: &HtmlCanvasElement, cx: f64, cy: f64) -> (f64, f64) {
+    let (left, top, cw, ch, bl, bt) = fetch_rect(canvas);
     let scale = (cw / W as f64).min(ch / H as f64);
     let ox = (cw - W as f64 * scale) / 2.0;
     let oy = (ch - H as f64 * scale) / 2.0;
-    let gx = (cx - rect.left() - bl - ox) / scale; // unclamped like Flash _xmouse (cont530)
-    let gy = (cy - rect.top() - bt - oy) / scale;
+    let gx = (cx - left - bl - ox) / scale; // unclamped like Flash _xmouse (cont530)
+    let gy = (cy - top - bt - oy) / scale;
     (gx, gy)
+}
+impl State {
+    /// cont686 H17: cached rect (invalidated on resize/scroll); falls back to a
+    /// live fetch when the cache is cold. Identical math to to_game().
+    fn to_game_cached(&mut self, cx: f64, cy: f64) -> (f64, f64) {
+        if self.rect_cache.is_none() { self.rect_cache = Some(fetch_rect(&self.canvas)); }
+        let (left, top, cw, ch, bl, bt) = self.rect_cache.unwrap();
+        let scale = (cw / W as f64).min(ch / H as f64);
+        let ox = (cw - W as f64 * scale) / 2.0;
+        let oy = (ch - H as f64 * scale) / 2.0;
+        ((cx - left - bl - ox) / scale, (cy - top - bt - oy) / scale)
+    }
+    fn invalidate_rect(&mut self) {
+        self.rect_cache = None;
+        self.scene_dirty = true;
+        self.full_upload = true;
+    }
 }
 
 #[wasm_bindgen(start)]
@@ -212,6 +316,12 @@ pub fn start() {
         last: 0.0,
         acc: 0.0,
         dirty: false,
+        scene_dirty: true,
+        prev_phase: Phase::Menu,
+        rendered_panel: Panel::Intro,
+        full_upload: true,
+        rect_cache: None,
+        prof: Prof::new(),
         canvas: canvas.clone(),
         ctx,
     }));
@@ -221,7 +331,7 @@ pub fn start() {
         let st = state.clone();
         let f = Closure::wrap(Box::new(move |e: PointerEvent| {
             if e.button() != 0 { return; } // Flash buttons are primary-only; right/middle never press (cont545)
-            let (gx, gy) = to_game(&st.borrow().canvas, e.client_x() as f64, e.client_y() as f64);
+            let (gx, gy) = { let mut b = st.borrow_mut(); b.scene_dirty = true; b.to_game_cached(e.client_x() as f64, e.client_y() as f64) };
             // Capture so a release outside the canvas still reaches release_at
             // (genuine releaseOutside; unclamped coords). Without this the bow
             // charge sticks forever on drag-outside releases (cont543).
@@ -234,7 +344,7 @@ pub fn start() {
     {
         let st = state.clone();
         let f = Closure::wrap(Box::new(move |e: PointerEvent| {
-            let (gx, gy) = to_game(&st.borrow().canvas, e.client_x() as f64, e.client_y() as f64);
+            let (gx, gy) = { let mut b = st.borrow_mut(); b.scene_dirty = true; b.to_game_cached(e.client_x() as f64, e.client_y() as f64) };
             let mut s = st.borrow_mut();
             if s.active_pointer.map(|a| a != e.pointer_id()).unwrap_or(false) { return; }
             s.mouse = (gx, gy);
@@ -248,7 +358,7 @@ pub fn start() {
     {
         let st = state.clone();
         let f = Closure::wrap(Box::new(move |e: PointerEvent| {
-            let (gx, gy) = to_game(&st.borrow().canvas, e.client_x() as f64, e.client_y() as f64);
+            let (gx, gy) = { let mut b = st.borrow_mut(); b.scene_dirty = true; b.to_game_cached(e.client_x() as f64, e.client_y() as f64) };
             st.borrow_mut().release_at_id(gx, gy, e.pointer_id());
         }) as Box<dyn FnMut(PointerEvent)>);
         canvas.add_event_listener_with_callback("pointerup", f.as_ref().unchecked_ref()).unwrap();
@@ -271,7 +381,7 @@ pub fn start() {
         let f = Closure::wrap(Box::new(move |e: PointerEvent| {
             let mut s = st.borrow_mut();
             if s.charging || s.pending_action.is_some() {
-                let (gx, gy) = to_game(&s.canvas, e.client_x() as f64, e.client_y() as f64);
+                let (gx, gy) = s.to_game_cached(e.client_x() as f64, e.client_y() as f64); s.scene_dirty = true;
                 s.release_at(gx, gy);
             }
         }) as Box<dyn FnMut(PointerEvent)>);
@@ -310,6 +420,7 @@ pub fn start() {
                 _ => {}
             }
             let mut s = st.borrow_mut();
+            s.scene_dirty = true; s.rect_cache = None; // cont686: keys may scroll/zoom; refresh rect lazily
             match e.key().as_str() {
                 "q" => s.sim.select_hotkey(1),
                 "w" => s.sim.select_hotkey(2),
@@ -334,6 +445,16 @@ pub fn start() {
             }
         }) as Box<dyn FnMut(KeyboardEvent)>);
         win.add_event_listener_with_callback("keydown", f.as_ref().unchecked_ref()).unwrap();
+        f.forget();
+    }
+    // cont686 H17: canvas rect cache invalidation on resize/scroll
+    for evname in ["resize", "scroll"] {
+        let st = state.clone();
+        let f = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+            st.borrow_mut().invalidate_rect();
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        (if evname == "resize" { web_sys::window().unwrap() } else { web_sys::window().unwrap() })
+            .add_event_listener_with_callback(evname, f.as_ref().unchecked_ref()).unwrap();
         f.forget();
     }
     // visibilitychange: tab hidden -> releaseOutside semantics + save (rAF stops when hidden)
@@ -370,25 +491,43 @@ pub fn start() {
                 let dt = ((ts - s.last) / 1000.0).min(0.25);
                 s.last = ts;
                 s.acc += dt;
+                let t0 = if s.prof.on { Some(std::time::Instant::now()) } else { None };
                 let mut n = 0;
                 while s.acc >= STEP && n < 5 { s.sim.tick(); s.acc -= STEP; n += 1; }
+                if let Some(t) = t0 { s.prof.tick_ms += t.elapsed().as_secs_f64() * 1000.0; s.prof.ticks += n as u64; }
                 if n >= 5 && s.acc >= STEP { s.acc = 0.0; } // drop debt (SWF skips frames, no fast-forward)
-                let (panel, page) = (s.panel, s.page);
-                let zones = { let State { renderer, sim, pack, fb, .. } = &mut *s; renderer.render(sim, pack, panel, page, fb) };
-                s.zones = zones;
-                let hov = match hit_test(&s.zones, s.mouse.0 as f32, s.mouse.1 as f32) { Some(UiAction::SpendSkill(n, _)) => Some(n), _ => None };
-                s.sim.note_popup_hover(hov); // cont472 parity
-                // Hover cursor: pointer over any clickable zone (cont641 #9).
-                let over_zone = hit_test(&s.zones, s.mouse.0 as f32, s.mouse.1 as f32).is_some();
-                if over_zone != s.cursor_pointer {
-                    s.cursor_pointer = over_zone;
-                    let el: web_sys::Element = s.canvas.clone().into();
-                    if let Some(html) = el.dyn_into::<web_sys::HtmlElement>().ok() {
-                        let _ = html.style().set_property("cursor", if over_zone { "pointer" } else { "default" });
-                    }
+                // cont686 H5: edge-triggered Results save (was every rAF while on Results)
+                if s.sim.phase == Phase::Results && s.prev_phase != Phase::Results { s.dirty = true; s.scene_dirty = true; }
+                s.prev_phase = s.sim.phase;
+                if s.dirty {
+                    let t0 = if s.prof.on { Some(std::time::Instant::now()) } else { None };
+                    store_save(&s.sim);
+                    if let Some(t) = t0 { s.prof.save_ms += t.elapsed().as_secs_f64() * 1000.0; s.prof.saves += 1; }
+                    s.dirty = false;
                 }
-                s.blit();
-                if s.dirty || s.sim.phase == Phase::Results { store_save(&s.sim); s.dirty = false; }
+                // cont686 H1: skip render+blit when the scene cannot have changed
+                let animated = n > 0 && (s.sim.phase == Phase::Combat || s.sim.now_picking);
+                if animated || s.scene_dirty {
+                    s.scene_dirty = false;
+                    if s.panel != s.rendered_panel { s.full_upload = true; s.rendered_panel = s.panel; }
+                    let t0 = if s.prof.on { Some(std::time::Instant::now()) } else { None };
+                    let (panel, page) = (s.panel, s.page);
+                    { let State { renderer, sim, pack, fb, zones, .. } = &mut *s; renderer.render_into(sim, pack, panel, page, fb, zones); } // cont686 H13
+                    let hov = match hit_test(&s.zones, s.mouse.0 as f32, s.mouse.1 as f32) { Some(UiAction::SpendSkill(n, _)) => Some(n), _ => None };
+                    if s.sim.note_popup_hover(hov) { s.scene_dirty = true; } // cont472 parity + settling render
+                    if let Some(t) = t0 { s.prof.render_ms += t.elapsed().as_secs_f64() * 1000.0; s.prof.renders += 1; }
+                    // Hover cursor: pointer over any clickable zone (cont641 #9).
+                    let over_zone = hit_test(&s.zones, s.mouse.0 as f32, s.mouse.1 as f32).is_some();
+                    if over_zone != s.cursor_pointer {
+                        s.cursor_pointer = over_zone;
+                        let el: web_sys::Element = s.canvas.clone().into();
+                        if let Some(html) = el.dyn_into::<web_sys::HtmlElement>().ok() {
+                            let _ = html.style().set_property("cursor", if over_zone { "pointer" } else { "default" });
+                        }
+                    }
+                    s.blit();
+                } else if s.prof.on { s.prof.skipped += 1; }
+                s.prof.maybe_log();
             }));
             if r.is_err() {
                 if let Some(d) = web_sys::window().and_then(|w| w.document()) { let _ = d.set_title("HS PANIC in rAF"); }
@@ -403,8 +542,7 @@ pub fn start() {
         {
             let mut s = state.borrow_mut();
             let (panel, page) = (s.panel, s.page);
-            let zones = { let State { renderer, sim, pack, fb, .. } = &mut *s; renderer.render(sim, pack, panel, page, fb) };
-            s.zones = zones;
+            { let State { renderer, sim, pack, fb, zones, .. } = &mut *s; renderer.render_into(sim, pack, panel, page, fb, zones); } // cont686 H13
             s.blit();
         }
         let _ = web_sys::window().unwrap().request_animation_frame(handle.borrow().as_ref().unwrap().as_ref().unchecked_ref());

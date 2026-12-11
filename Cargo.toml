@@ -15,5 +15,16 @@ edition = "2021"
 license = "MIT"
 version = "1.0.0"
 
+# cont686 optimization roadmap Phase 0: opt-level 3 + ThinLTO unlocks
+# cross-crate inlining (AssetPack::rect, apply_commas, ab_glyph traits).
+# panic=abort left unset: mobile/web stacks prefer unwind for backtraces;
+# revisit per-target later. codegen-units=1 for whole-crate LLVM opt.
 [profile.release]
-opt-level = 2
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# Profiling builds for Android (simpleperf): optimized code with line symbols.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"

@@ -4355,3 +4355,48 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   CLEAN (verified): badge/results/nag erase rings (0 survivors), alloc hover
   (fill_button_face over baked), intro/hub baked buttons, results medal.
   Gates: pattern_audit_cont685_gates. Suites 60+33+1 green; artifacts rebuilt.
+- Continuation 686 (2026-12-11): OPTIMIZATION Phase 0+1 (external research roadmap).
+  Phase 0: hs-app shells merged (main.rs thin wrapper over lib; was near-duplicate
+  615/627 lines differing only in formatting/entry). [profile.release] opt-level 2
+  -> 3 + ThinLTO + codegen-units=1 (+[profile.profiling] line-tables-only).
+  android_main STILL exported after merge+LTO (nm -D: T android_main). Reference
+  .rgba checksums captured (25 files); zero-byte parity held after every step.
+  Phase 1 (H1/H5/H10/H17): native+web shells render only when scene can change
+  (30Hz tick in Combat/pick-icons, input, panel/phase change, popup latch flip via
+  note_popup_hover->bool); WaitUntil(next 30Hz deadline) replaces request_redraw
+  chain (about_to_wait re-arms; winit Fifo still vsyncs presents). Results save
+  edge-triggered on Combat->Results transition (was every presented frame =
+  60-120 JSON writes/s). Dirty scanline band tracking in Framebuffer (idx marks
+  superset + explicit marks at 4 direct-write sites + blit_frame_bg full):
+  native uploads band subrect (stride 2560 = 10x256 aligned), web putImageData
+  dirty-rect via Reflect w/ fallback; full upload on first/resize/panel change.
+  Bg alpha pre-forced at pack load (dropped per-frame 768KB loop). Web: cached
+  canvas rect (invalidated resize/scroll). HS_PROFILE=1 rolling 1s log (tick/
+  render/upload/save/skipped) both shells. Smoke: intro idle = 0 renders/s,
+  31 skipped/s. Gates: dirty_band_covers_every_changed_row. Suites 60+34+1.
+- Continuation 687 (2026-12-11): OPTIMIZATION Phases 2-4 (external research roadmap).
+  Phase 2 bit-exact pixels: sample_poly Vec clipping -> stack ping-pong arrays
+  (raw atlas coords confirmed; identical vertex order/f32 ops, zero-diff dumps).
+  blend(): opaque direct copy; continuous-alpha truncating round replacement;
+  blend_u8 exact11 integer ((t*257)>>16) used only at sprite alpha==1.0, with
+  exhaustive 16.7M-triple and boundary gates. fill_rrect squared-distance cull +
+  solid runs (guarded; zero-diff). fill_rect clipped row-slice copies;
+  fill_button_face in-place (no saved Vec). Phase 3 text/alloc: FontSlot enum +
+  hoisted scaled fonts; layout_line placement scratch; draw_field* measures with
+  legacy device-gid width arithmetic then layouts once at final aligned x
+  (drawing caret retains legacy outline-gid kern parity - discovered via dump
+  diffs and restored); split('\n') iteration without collects; glyph cache hits
+  replay in-place under borrow (no clone). Dense SpriteId table in AssetPack
+  (rects_by_id/sprite_ids; rect() now via table, clamping preserved); static
+  mission/badge keys replace per-frame to_string lookups in hub/badges; Zone
+  label Cow<'static,str>; render_into reuses shell zone buffers (render() kept
+  as wrapper). Phase 4 sim/memory: Monster caches dims+mask_idx at spawn (link
+  fallback for manual literals), mask_hit_indexed, lazy arrow trig after
+  distance reject, Sim hit/spent scratch + single-pass spent compaction (SWF
+  order unchanged); FontArc parsed once in AssetPack and cloned by Renderer
+  (no per-shell TTF clone/reparse); background frames retained compressed with
+  owned lazy decode + 1-frame cache (~12.3MB less resident RGBA). Owner-gated
+  items NOT shipped: separable sample_poly, Q15/Q16 continuous blending,
+  quantized glyph phases. Suites 60+36+1 green. All 25 reference .rgba hashes
+  byte-identical. Artifacts rebuilt (app codesigned/verified, PE, web, Android
+  .so + signed APK with android_main export verified, iOS cargo check OK).

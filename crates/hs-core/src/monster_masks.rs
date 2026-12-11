@@ -44,23 +44,29 @@ fn index() -> &'static [Entry] {
     })
 }
 
+pub fn mask_entry_index(link: &str) -> Option<usize> {
+    // cont686 H11: dense entry index cached on Monster at spawn; avoids the
+    // per-pixel linear name scan in mask_hit.
+    index().iter().position(|e| e.name == link)
+}
+
+pub fn mask_hit_indexed(entry: Option<usize>, frame: usize, lx: f64, ly: f64) -> bool {
+    let Some(entry) = entry else { return false };
+    let Some(e) = index().get(entry) else { return false };
+    if e.frames.is_empty() { return false; }
+    let (w, h, ox20, oy20, off, len) = e.frames[frame.min(e.frames.len() - 1)];
+    let xi = (((lx * 20.0) + 1e-9) as i32 + ox20).div_euclid(20); let yi = (((ly * 20.0) + 1e-9) as i32 + oy20).div_euclid(20);
+    if xi < 0 || yi < 0 || xi >= w || yi >= h { return false; }
+    let rowb = ((w + 7) / 8) as usize;
+    let idx = *DATA_OFF.get().unwrap_or(&0) + off + (yi as usize) * rowb + ((xi as usize) >> 3);
+    if idx >= BLOB.len() { return false; }
+    let _ = len;
+    BLOB[idx] & (0x80u8 >> ((xi as usize) & 7)) != 0
+}
+
 pub fn mask_hit(link: &str, frame: usize, lx: f64, ly: f64) -> bool {
     // lx,ly: sprite-local px rel to SWF registration origin (0,0), x right, y down, unscaled.
-    for e in index() {
-        if e.name == link {
-            let (w, h, ox20, oy20, off, len) = e.frames[frame.min(e.frames.len() - 1)];
-            // ox20/oy20 are twips (1/20 px): bitmap px = floor(local*20 + o*20)/20 -> floor(lx+ox) at 1/20px grid
-            // epsilon: locals on exact twips grid (e.g. 0.45) must not round down via float error
-            let xi = (((lx * 20.0) + 1e-9) as i32 + ox20).div_euclid(20); let yi = (((ly * 20.0) + 1e-9) as i32 + oy20).div_euclid(20);
-            if xi < 0 || yi < 0 || xi >= w || yi >= h { return false; }
-            let rowb = ((w + 7) / 8) as usize;
-            let idx = *DATA_OFF.get().unwrap_or(&0) + off + (yi as usize) * rowb + ((xi as usize) >> 3); // off is blob-relative; file = header + blob
-            if idx >= BLOB.len() { return false; }
-            let _ = len;
-            return BLOB[idx] & (0x80u8 >> ((xi as usize) & 7)) != 0;
-        }
-    }
-    false
+    mask_hit_indexed(mask_entry_index(link), frame, lx, ly)
 }
 #[cfg(test)]
 mod tests {

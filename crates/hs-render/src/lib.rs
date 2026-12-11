@@ -4,7 +4,7 @@
 //! all layout, text and game-specific drawing lives here, once.
 #![allow(clippy::all)]
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont};
 use hs_assets::{AssetPack, Rect, FRAME_H, FRAME_W};
 use hs_core::{apply_commas, Phase, Sim, BADGES, MISSIONS, WEAPONS};
 
@@ -92,7 +92,7 @@ pub struct Zone {
     pub w: f32,
     pub h: f32,
     pub action: UiAction,
-    pub label: String,
+    pub label: std::borrow::Cow<'static, str>,
 }
 
 impl Zone {
@@ -115,19 +115,37 @@ pub struct Framebuffer {
     pub w: u32,
     pub h: u32,
     pub pixels: Vec<u8>, // RGBA8
+    // Dirty scanline band [dirty_lo, dirty_hi) written since last reset (cont686 H1):
+    // shells upload only this band when the row stride is 256B-aligned (640*4=2560).
+    // idx() marks every accessed row (superset of written rows - safe).
+    dirty_lo: i32,
+    dirty_hi: i32,
 }
 
 impl Framebuffer {
     pub fn new() -> Self {
-        Self { w: W, h: H, pixels: vec![0u8; (W * H * 4) as usize] }
+        Self { w: W, h: H, pixels: vec![0u8; (W * H * 4) as usize], dirty_lo: 0, dirty_hi: 0 }
     }
     pub fn as_rgba(&self) -> &[u8] {
         &self.pixels
     }
-    fn idx(&self, x: i32, y: i32) -> Option<usize> {
+    /// Mark rows [y0,y1) dirty (direct-write paths that bypass idx()).
+    pub fn mark_dirty(&mut self, y0: i32, y1: i32) {
+        if y1 <= y0 { return; }
+        if self.dirty_hi <= self.dirty_lo { self.dirty_lo = y0; self.dirty_hi = y1; }
+        else { self.dirty_lo = self.dirty_lo.min(y0); self.dirty_hi = self.dirty_hi.max(y1); }
+    }
+    pub fn reset_dirty(&mut self) { self.dirty_lo = 0; self.dirty_hi = 0; }
+    /// Dirty band (y0, y1 exclusive) or None if nothing was written.
+    pub fn dirty_band(&self) -> Option<(u32, u32)> {
+        if self.dirty_hi <= self.dirty_lo { None } else { Some((self.dirty_lo.max(0) as u32, (self.dirty_hi.min(self.h as i32)) as u32)) }
+    }
+    fn idx(&mut self, x: i32, y: i32) -> Option<usize> {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
             return None;
         }
+        if self.dirty_hi <= self.dirty_lo { self.dirty_lo = y; self.dirty_hi = y + 1; }
+        else { if y < self.dirty_lo { self.dirty_lo = y; } if y + 1 > self.dirty_hi { self.dirty_hi = y + 1; } }
         Some(((y as u32 * self.w + x as u32) * 4) as usize)
     }
     pub fn blend(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
@@ -136,37 +154,74 @@ impl Framebuffer {
             if a <= 0.0 {
                 return;
             }
+            if a >= 1.0 {
+                // cont686 H9: opaque direct copy (bit-exact: (src*1+dst*0).round()==src, verified all pairs)
+                self.pixels[i] = r; self.pixels[i + 1] = g; self.pixels[i + 2] = b; self.pixels[i + 3] = 255;
+                return;
+            }
             let inv = 1.0 - a;
-            self.pixels[i] = (r as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
-            self.pixels[i + 1] = (g as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
-            self.pixels[i + 2] = (b as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
+            // cont686 H9: vectorizable round-away-from-zero for non-negative v
+            // (v - floor(v) is exact in f32 here; avoids libm roundf). Bit-exact
+            // vs f32::round for all v in [0,255]: halves go up, matching round().
+            #[inline]
+            fn rnd(v: f32) -> u8 { let f = v as i32; (f + ((v - f as f32) >= 0.5) as i32).min(255) as u8 }
+            self.pixels[i] = rnd(r as f32 * a + self.pixels[i] as f32 * inv);
+            self.pixels[i + 1] = rnd(g as f32 * a + self.pixels[i + 1] as f32 * inv);
+            self.pixels[i + 2] = rnd(b as f32 * a + self.pixels[i + 2] as f32 * inv);
+            self.pixels[i + 3] = 255;
+        }
+    }
+    /// Blend with alpha from an 8-bit texel byte (exact11 path): integer math
+    /// ((t*257)>>16) proven bit-identical to the f32 form for all 2^24 triples
+    /// (cont686 H9). `a8` is the texel alpha byte (already scaled by sprite alpha
+    /// only when sprite alpha == 1.0; callers keep the f32 path otherwise).
+    pub fn blend_u8(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a8: u8) {
+        if a8 == 0 { return; }
+        if let Some(i) = self.idx(x, y) {
+            if a8 == 255 {
+                self.pixels[i] = r; self.pixels[i + 1] = g; self.pixels[i + 2] = b; self.pixels[i + 3] = 255;
+                return;
+            }
+            let a = a8 as u32;
+            let inv = 255 - a;
+            #[inline]
+            fn ch(src: u8, dst: u8, a: u32, inv: u32) -> u8 { (((src as u32 * a + dst as u32 * inv + 128) * 257) >> 16) as u8 }
+            self.pixels[i] = ch(r, self.pixels[i], a, inv);
+            self.pixels[i + 1] = ch(g, self.pixels[i + 1], a, inv);
+            self.pixels[i + 2] = ch(b, self.pixels[i + 2], a, inv);
             self.pixels[i + 3] = 255;
         }
     }
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
-        for yy in y..y + h {
-            for xx in x..x + w {
-                if let Some(i) = self.idx(xx, yy) {
-                    self.pixels[i..i + 4].copy_from_slice(&c);
-                }
-            }
+        // cont686 H8: clip once, then contiguous row-slice copies (was per-pixel idx()).
+        let x0 = x.max(0); let y0 = y.max(0);
+        let x1 = (x + w).min(self.w as i32); let y1 = (y + h).min(self.h as i32);
+        if x1 <= x0 || y1 <= y0 { return; }
+        self.mark_dirty(y0, y1);
+        for yy in y0..y1 {
+            let row = (yy as u32 * self.w) as usize * 4;
+            let s = row + (x0 as usize) * 4;
+            let e = row + (x1 as usize) * 4;
+            for px in self.pixels[s..e].chunks_exact_mut(4) { px.copy_from_slice(&c); }
         }
     }
     /// Recolor a baked button-state face: fill interior with `c` but restore
     /// dark baked ink (outline + label glyphs) from the pre-fill framebuffer.
     pub fn fill_button_face(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
-        let mut saved: Vec<[u8; 4]> = Vec::with_capacity((w.max(0) * h.max(0)) as usize);
-        for yy in y..y + h { for xx in x..x + w {
-            match self.idx(xx, yy) { Some(i) => saved.push([self.pixels[i], self.pixels[i + 1], self.pixels[i + 2], self.pixels[i + 3]]), None => saved.push(c) }
-        }}
-        self.fill_rect(x, y, w, h, c);
-        let mut n = 0usize;
-        for yy in y..y + h { for xx in x..x + w {
-            let s = saved[n]; n += 1;
-            if (s[0] as u32 + s[1] as u32 + s[2] as u32) < 420 {
-                if let Some(i) = self.idx(xx, yy) { self.pixels[i..i + 4].copy_from_slice(&s); }
+        // cont686 H8: in-place - a pixel is restored iff its CURRENT (pre-fill)
+        // brightness sum < 420; check before overwriting, no saved Vec needed.
+        let x0 = x.max(0); let y0 = y.max(0);
+        let x1 = (x + w).min(self.w as i32); let y1 = (y + h).min(self.h as i32);
+        if x1 <= x0 || y1 <= y0 { return; }
+        self.mark_dirty(y0, y1);
+        for yy in y0..y1 {
+            let row = (yy as u32 * self.w) as usize * 4;
+            for xx in x0..x1 {
+                let i = row + (xx as usize) * 4;
+                let sum = (self.pixels[i] as u32 + self.pixels[i + 1] as u32 + self.pixels[i + 2] as u32) < 420;
+                if !sum { self.pixels[i..i + 4].copy_from_slice(&c); }
             }
-        }}
+        }
     }
     pub fn border_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
         self.fill_rect(x, y, w, 1, c);
@@ -179,24 +234,57 @@ impl Framebuffer {
     pub fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 4]) {
         let x0 = x.floor() as i32; let x1 = (x + w).ceil() as i32;
         let y0 = y.floor() as i32; let y1 = (y + h).ceil() as i32;
-        for py in y0..y1 { for px in x0..x1 {
-            let cx = px as f32 + 0.5; let cy = py as f32 + 0.5;
-            // signed distance to rounded rect (negative inside)
-            let ax = (cx - (x + w * 0.5)).abs() - (w * 0.5 - r);
-            let ay = (cy - (y + h * 0.5)).abs() - (h * 0.5 - r);
-            let dx = ax.max(0.0); let dy = ay.max(0.0);
-            let d = (dx * dx + dy * dy).sqrt() + ax.max(ay).min(0.0) - r;
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.003 {
-                let a = cov * (c[3] as f32 / 255.0);
-                let i = match self.idx(px, py) { Some(i) => i, None => continue };
-                let inv = 1.0 - a;
-                self.pixels[i] = (c[0] as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
-                self.pixels[i + 1] = (c[1] as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
-                self.pixels[i + 2] = (c[2] as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
-                self.pixels[i + 3] = 255;
+        // cont686 H9: squared-distance cull (verified on 0.5-grid vs the sqrt
+        // form): skip when cov<=0.003 guaranteed, solid-copy when cov==1.
+        // d = sqrt(dx*dx+dy*dy) + min(max(ax,ay),0) - r; cov = clamp(0.5-d).
+        //  - outside region (dx>0 or dy>0): d = sqrt(sq) - r (m = max(ax,ay) > 0
+        //    contributes 0) -> cov<=0.003 iff sqrt(sq) >= r+0.497 iff sq >= (r+0.497)^2.
+        //    But when one axis is inside (dx==0, dy>0): d = dy - r <= ... the
+        //    general guard: if sq >= (r+0.497)^2 then d >= sqrt(sq)-r >= 0.497
+        //    (since min(max(ax,ay),0) <= 0 only decreases d... careful: that term
+        //    is <=0, so d <= sqrt(sq)-r; cull needs d >= 0.497 guaranteed.
+        //    d >= 0.497 requires using the axis term too: d = sqrt(sq) + m - r
+        //    with m = min(max(ax,ay),0). When max(ax,ay) >= 0 (outside on an
+        //    axis), m=0 and sq alone decides. When both ax,ay<0 (interior),
+        //    m<0 and cov>0.5-r... interior pixels have sq=0 (dx=dy=0) so the
+        //    sq cull never fires there. Hence: cull iff max(ax,ay)>=0 && sq >= (r+0.497)^2.
+        //  - solid: cov==1 iff d <= -0.5. Interior (sq=0): d = m - r <= -0.5 iff
+        //    m <= r-0.5 iff max(ax,ay) <= r-0.5 (with ax,ay<0). Outside pixels
+        //    have d >= -r > -0.5 when r<0.5... guard r>=0.5 as researched.
+        let cull_sq = (r + 0.497) * (r + 0.497);
+        let solid_lim = r - 0.5;
+        for py in y0..y1 {
+            let mut solid_run: Option<i32> = None;
+            for px in x0..x1 {
+                let cx = px as f32 + 0.5; let cy = py as f32 + 0.5;
+                let ax = (cx - (x + w * 0.5)).abs() - (w * 0.5 - r);
+                let ay = (cy - (y + h * 0.5)).abs() - (h * 0.5 - r);
+                let dx = ax.max(0.0); let dy = ay.max(0.0);
+                let sq = dx * dx + dy * dy;
+                let outer = ax.max(ay);
+                if outer >= 0.0 && sq >= cull_sq { solid_run = None; continue; }
+                if r >= 0.5 && sq == 0.0 && outer <= solid_lim {
+                    // cov == 1.0: defer to a solid run-copy at row end
+                    if let Some(s0) = solid_run { if px == x1 - 1 { self.fill_rect(s0, py, px - s0 + 1, 1, c); solid_run = None; } continue; }
+                    solid_run = Some(px);
+                    if px == x1 - 1 { self.fill_rect(px, py, 1, 1, c); solid_run = None; }
+                    continue;
+                }
+                if let Some(s0) = solid_run.take() { self.fill_rect(s0, py, px - s0, 1, c); }
+                let d = sq.sqrt() + outer.min(0.0) - r;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.003 {
+                    let a = cov * (c[3] as f32 / 255.0);
+                    let i = match self.idx(px, py) { Some(i) => i, None => continue };
+                    let inv = 1.0 - a;
+                    self.pixels[i] = (c[0] as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
+                    self.pixels[i + 1] = (c[1] as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
+                    self.pixels[i + 2] = (c[2] as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
+                    self.pixels[i + 3] = 255;
+                }
             }
-        }}
+            if let Some(s0) = solid_run.take() { self.fill_rect(s0, py, x1 - s0, 1, c); }
+        }
     }
     /// Square-corner path rect with stroke (width `sw` px, centered on path
     /// edge) + fill, exact area coverage per pixel. SWF paint order
@@ -295,31 +383,38 @@ impl Framebuffer {
             }
             (a * 0.5).abs()
         }
-        // Clip `poly` to the half-plane p >= bound on one axis (axis 0=x, 1=y; keep_ge=true keeps p>=bound).
-        fn clip_half(poly: &[(f32, f32)], axis: usize, bound: f32, keep_ge: bool) -> Vec<(f32, f32)> {
-            if poly.is_empty() { return Vec::new(); }
-            let inside = |pt: (f32, f32)| if keep_ge { pt.axis(axis) >= bound } else { pt.axis(axis) <= bound };
-            let mut out = Vec::with_capacity(poly.len() + 1);
+        // Clip `poly[..n]` to the half-plane p >= bound on one axis (axis 0=x,
+        // 1=y; keep_ge=true keeps p>=bound) into `out[..]`; returns out length.
+        // cont686 H3: stack ping-pong buffers instead of Vec per clip_half call.
+        // A convex 4-gon clipped by 4 half-planes never exceeds 8 vertices, and
+        // the vertex order + f32 ops are identical to the Vec version (bit-exact).
+        fn clip_half(poly: &[(f32, f32)], out: &mut [(f32, f32); 9], axis: usize, bound: f32, keep_ge: bool) -> usize {
+            if poly.is_empty() { return 0; }
+            let inside = |pt: (f32, f32)| if keep_ge { pt_axis(pt, axis) >= bound } else { pt_axis(pt, axis) <= bound };
+            let mut m = 0usize;
             let mut prev = poly[poly.len() - 1];
             let mut prev_in = inside(prev);
             for &cur in poly {
                 let cur_in = inside(cur);
                 if cur_in != prev_in {
-                    let t = (bound - prev.axis(axis)) / (cur.axis(axis) - prev.axis(axis));
-                    out.push((prev.0 + (cur.0 - prev.0) * t, prev.1 + (cur.1 - prev.1) * t));
+                    let t = (bound - pt_axis(prev, axis)) / (pt_axis(cur, axis) - pt_axis(prev, axis));
+                    out[m] = (prev.0 + (cur.0 - prev.0) * t, prev.1 + (cur.1 - prev.1) * t); m += 1;
                 }
-                if cur_in { out.push(cur); }
+                if cur_in { out[m] = cur; m += 1; }
                 prev = cur; prev_in = cur_in;
             }
-            out
+            m
         }
-        trait Axis { fn axis(self, a: usize) -> f32; }
-        impl Axis for (f32, f32) { fn axis(self, a: usize) -> f32 { if a == 0 { self.0 } else { self.1 } } }
-        fn clip_rect(poly: &[(f32, f32)], x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<(f32, f32)> {
-            let p = clip_half(poly, 0, x0, true);
-            let p = clip_half(&p, 0, x1, false);
-            let p = clip_half(&p, 1, y0, true);
-            clip_half(&p, 1, y1, false)
+        fn pt_axis(pt: (f32, f32), a: usize) -> f32 { if a == 0 { pt.0 } else { pt.1 } }
+        // Clip the 4-gon to texel rect in place (ping-pong a/b); result in `a[..n]`.
+        fn clip_rect(corners: &[(f32, f32); 4], a: &mut [(f32, f32); 9], b: &mut [(f32, f32); 9], x0: f32, y0: f32, x1: f32, y1: f32) -> usize {
+            let n = clip_half(corners, a, 0, x0, true);
+            let n = clip_half(&a[..n], b, 0, x1, false);
+            let n2 = clip_half(&b[..n], a, 1, y0, true);
+            let n3 = clip_half(&a[..n2], b, 1, y1, false);
+            // result is in b[..n3]; copy back into a so callers read one buffer
+            a[..n3].copy_from_slice(&b[..n3]);
+            n3
         }
         let (mut mnx, mut mxx, mut mny, mut mxy) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
         for &(x, y) in &corners { mnx = mnx.min(x); mxx = mxx.max(x); mny = mny.min(y); mxy = mxy.max(y); }
@@ -329,9 +424,11 @@ impl Framebuffer {
         for sy in mny.floor() as i32..mxy.ceil() as i32 {
             for sx in mnx.floor() as i32..mxx.ceil() as i32 {
                 if sx < 0 || sy < 0 || sx >= r.w as i32 || sy >= r.h as i32 { continue; }
-                let clipped = clip_rect(&corners, sx as f32, sy as f32, sx as f32 + 1.0, sy as f32 + 1.0);
-                if clipped.len() < 3 { continue; }
-                let wgt = poly_area(&clipped);
+                let mut ba = [(0.0, 0.0); 9];
+                let mut bb = [(0.0, 0.0); 9];
+                let cn = clip_rect(&corners, &mut ba, &mut bb, sx as f32, sy as f32, sx as f32 + 1.0, sy as f32 + 1.0);
+                if cn < 3 { continue; }
+                let wgt = poly_area(&ba[..cn]);
                 if wgt <= 0.0 { continue; }
                 let gx = r.x + sx as u32; let gy = r.y + sy as u32;
                 if gx >= pack.atlas_w || gy >= pack.atlas_h { continue; }
@@ -375,8 +472,13 @@ impl Framebuffer {
                     if gx >= pack.atlas_w || gy >= pack.atlas_h { continue; }
                     let si = ((gy * pack.atlas_w + gx) * 4) as usize;
                     if si + 3 >= pack.atlas.len() { continue; }
-                    let a = pack.atlas[si + 3] as f32 / 255.0 * alpha;
-                    if a > 0.003 { self.blend(px, py, pack.atlas[si], pack.atlas[si + 1], pack.atlas[si + 2], a); }
+                    // cont686 H9: alpha==1.0 -> a is exactly texel/255, integer path is bit-exact
+                    if alpha == 1.0 {
+                        if pack.atlas[si + 3] > 0 { self.blend_u8(px, py, pack.atlas[si], pack.atlas[si + 1], pack.atlas[si + 2], pack.atlas[si + 3]); }
+                    } else {
+                        let a = pack.atlas[si + 3] as f32 / 255.0 * alpha;
+                        if a > 0.003 { self.blend(px, py, pack.atlas[si], pack.atlas[si + 1], pack.atlas[si + 2], a); }
+                    }
                     continue;
                 }
                 // Source-space footprint: dest pixel ∩ dest rect, mapped back.
@@ -538,11 +640,8 @@ impl Framebuffer {
         if let Some(f) = pack.frame(frame_no) {
             let n = (W * H * 4) as usize;
             if f.len() >= n {
-                self.pixels[..n].copy_from_slice(&f[..n]);
-                // force opaque
-                for i in (3..n).step_by(4) {
-                    self.pixels[i] = 255;
-                }
+                self.pixels[..n].copy_from_slice(&f[..n]); // alpha pre-forced at pack load (cont686 H10)
+                self.mark_dirty(0, self.h as i32);
             }
         } else {
             self.fill_rect(0, 0, W as i32, H as i32, [32, 32, 40, 255]);
@@ -551,10 +650,10 @@ impl Framebuffer {
 }
 
 pub struct Renderer {
-    font: FontVec,
-    font_bold: FontVec,
-    font_bold_sub: FontVec,
-    font_full: FontVec,
+    font: FontArc,
+    font_bold: FontArc,
+    font_bold_sub: FontArc,
+    font_full: FontArc,
     // ab_glyph scales by height_unscaled (ascent-descent), not units_per_em:
     // subset factor 962/1024, system fonts 2288/2048. Multiply requested em
     // size by height/upem so advances+outlines land at true fontHeight px
@@ -575,6 +674,15 @@ pub struct Renderer {
     asc_prev_down: std::cell::Cell<bool>,
     asc_prev_hover: std::cell::Cell<bool>,
     last_panel: std::cell::Cell<Panel>,
+    // cont686 H2: exact-phase glyph coverage cache. Key = (font slot, gid,
+    // size bits, caret_x bits, baseline_y bits): fractional positions are part
+    // of the key, so a hit replays bit-identical coverage (no binning).
+    // Value = (bounds.min.x, bounds.min.y, [(gx, gy, cov)]).
+    glyph_cache: std::cell::RefCell<std::collections::HashMap<(u8, u16, u32, u32, u32), (f32, f32, Vec<(i32, i32, f32)>)>>,
+    // cont686 Phase 3: reusable measurement/drawing scratch. The layout is
+    // detached before drawing so this borrow never overlaps framebuffer writes
+    // or glyph-cache borrows.
+    layout_scratch: std::cell::RefCell<Vec<PlacedGlyph>>,
 }
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -582,33 +690,300 @@ const BLACK: [u8; 3] = [0, 0, 0];
 const TXT: [u8; 3] = [240, 240, 235];
 const TXT_DIM: [u8; 3] = [170, 175, 185];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FontSlot {
+    Regular = 0,
+    Bold = 1,
+    BoldSub = 2,
+    Full = 3,
+}
+
+impl FontSlot {
+    fn index(self) -> usize { self as usize }
+}
+
+#[derive(Clone, Copy)]
+struct PlacedGlyph {
+    slot: FontSlot,
+    gid: ab_glyph::GlyphId,
+    caret_x: f32,
+    baseline_y: f32,
+}
+
+struct ScaledFonts<'a> {
+    regular: Option<ab_glyph::PxScaleFont<&'a FontArc>>,
+    bold: Option<ab_glyph::PxScaleFont<&'a FontArc>>,
+    bold_sub: Option<ab_glyph::PxScaleFont<&'a FontArc>>,
+    full: Option<ab_glyph::PxScaleFont<&'a FontArc>>,
+}
+
+
+// cont686 Phase 3: TextLayout scaffolding removed; layout_line returns
+// (placements, width) directly and ScaledFonts is constructed per call.
+
 impl Renderer {
     pub fn new(pack: &AssetPack) -> Self {
-        let font = FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse");
-        let font_bold = FontVec::try_from_vec(pack.font_bold.clone()).unwrap_or_else(|_| FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse"));
+        // cont686 H16: prefer pre-parsed FontArcs from AssetPack (Arc clone, no
+        // TTF byte clone/reparse); fall back to Vec parsing for manual packs.
+        let font: FontArc = pack.font_arc().unwrap_or_else(|| FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse").into());
+        let font_bold: FontArc = pack.font_bold_arc().unwrap_or_else(|| FontVec::try_from_vec(pack.font_bold.clone()).unwrap_or_else(|_| FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse")).into());
         // Full system Arial: per-glyph fallback for glyphs missing from the 1191
         // subset cmap (Flash substitutes device fonts likewise). Falls back to
         // the subset itself when unavailable.
-        let font_bold_sub = if pack.font_bold_sub.is_empty() { FontVec::try_from_vec(pack.font_bold.clone()).ok() } else { FontVec::try_from_vec(pack.font_bold_sub.clone()).ok() }.unwrap_or_else(|| FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse"));
-        let font_full = if pack.font_full.is_empty() { FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse") } else { FontVec::try_from_vec(pack.font_full.clone()).unwrap_or_else(|_| FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse")) };
-        fn scale_of(f: &FontVec) -> f32 {
+        let font_bold_sub: FontArc = pack.font_bold_sub_arc().unwrap_or_else(|| {
+            if pack.font_bold_sub.is_empty() { FontVec::try_from_vec(pack.font_bold.clone()).ok() } else { FontVec::try_from_vec(pack.font_bold_sub.clone()).ok() }
+                .unwrap_or_else(|| FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse")).into()
+        });
+        let font_full: FontArc = pack.font_full_arc().unwrap_or_else(|| {
+            if pack.font_full.is_empty() { FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse").into() }
+            else { FontVec::try_from_vec(pack.font_full.clone()).unwrap_or_else(|_| FontVec::try_from_vec(pack.font.clone()).expect("arial.ttf parse")).into() }
+        });
+        fn scale_of(f: &FontArc) -> f32 {
             use ab_glyph::Font as _;
             match f.units_per_em() { Some(u) if u > 0.0 => f.height_unscaled() / u, _ => 1.0 }
         }
         let (fscale, fscale_bold, fscale_bold_sub, fscale_full) = (scale_of(&font), scale_of(&font_bold), scale_of(&font_bold_sub), scale_of(&font_full));
-        Self { font, font_bold, font_bold_sub, font_full, fscale, fscale_bold, fscale_bold_sub, fscale_full, mouse: (-100.0, -100.0), mouse_down: false, digit_dy: [const { std::cell::Cell::new(0) }; 6], digit_press: std::cell::Cell::new(0), digit_prev_down: std::cell::Cell::new(false), digit_prev_hover: std::cell::Cell::new(0), asc_cost_one: std::cell::Cell::new(false), asc_prev_down: std::cell::Cell::new(false), asc_prev_hover: std::cell::Cell::new(false), last_panel: std::cell::Cell::new(Panel::Intro) }
+        Self { font, font_bold, font_bold_sub, font_full, fscale, fscale_bold, fscale_bold_sub, fscale_full, mouse: (-100.0, -100.0), mouse_down: false, digit_dy: [const { std::cell::Cell::new(0) }; 6], digit_press: std::cell::Cell::new(0), digit_prev_down: std::cell::Cell::new(false), digit_prev_hover: std::cell::Cell::new(0), asc_cost_one: std::cell::Cell::new(false), asc_prev_down: std::cell::Cell::new(false), asc_prev_hover: std::cell::Cell::new(false), last_panel: std::cell::Cell::new(Panel::Intro), glyph_cache: std::cell::RefCell::new(std::collections::HashMap::new()), layout_scratch: std::cell::RefCell::new(Vec::new()) }
     }
 
-    fn px_for(&self, font: &FontVec, size: f32) -> PxScale {
-        let f = if std::ptr::eq(font, &self.font) { self.fscale } else if std::ptr::eq(font, &self.font_bold) { self.fscale_bold } else if std::ptr::eq(font, &self.font_bold_sub) { self.fscale_bold_sub } else { self.fscale_full };
+    fn font_for_slot(&self, slot: FontSlot) -> &FontArc {
+        match slot {
+            FontSlot::Regular => &self.font,
+            FontSlot::Bold => &self.font_bold,
+            FontSlot::BoldSub => &self.font_bold_sub,
+            FontSlot::Full => &self.font_full,
+        }
+    }
+
+    fn slot_for_font(&self, font: &FontArc) -> FontSlot {
+        if std::ptr::eq(font, &self.font) {
+            FontSlot::Regular
+        } else if std::ptr::eq(font, &self.font_bold) {
+            FontSlot::Bold
+        } else if std::ptr::eq(font, &self.font_bold_sub) {
+            FontSlot::BoldSub
+        } else {
+            FontSlot::Full
+        }
+    }
+
+    fn px_for_slot(&self, slot: FontSlot, size: f32) -> PxScale {
+        let f = match slot {
+            FontSlot::Regular => self.fscale,
+            FontSlot::Bold => self.fscale_bold,
+            FontSlot::BoldSub => self.fscale_bold_sub,
+            FontSlot::Full => self.fscale_full,
+        };
         PxScale::from(size * f)
     }
+
+    fn px_for(&self, font: &FontArc, size: f32) -> PxScale {
+        self.px_for_slot(self.slot_for_font(font), size)
+    }
+
+    fn scaled_for<'a>(&'a self, fonts: &mut ScaledFonts<'a>, slot: FontSlot, size: f32) -> ab_glyph::PxScaleFont<&'a FontArc> {
+        // The caller owns a mutable cache; return its copy after inserting.
+        // FontVec's ScaledFont is Copy for the reference-backed ab_glyph type
+        // used here through the concrete accessor below.
+        match slot {
+            FontSlot::Regular => fonts.regular.unwrap_or_else(|| {
+                let scaled = self.font.as_scaled(self.px_for_slot(slot, size));
+                fonts.regular = Some(scaled);
+                scaled
+            }),
+            FontSlot::Bold => fonts.bold.unwrap_or_else(|| {
+                let scaled = self.font_bold.as_scaled(self.px_for_slot(slot, size));
+                fonts.bold = Some(scaled);
+                scaled
+            }),
+            FontSlot::BoldSub => fonts.bold_sub.unwrap_or_else(|| {
+                let scaled = self.font_bold_sub.as_scaled(self.px_for_slot(slot, size));
+                fonts.bold_sub = Some(scaled);
+                scaled
+            }),
+            FontSlot::Full => fonts.full.unwrap_or_else(|| {
+                let scaled = self.font_full.as_scaled(self.px_for_slot(slot, size));
+                fonts.full = Some(scaled);
+                scaled
+            }),
+        }
+    }
+
+    /// Measure and place one line in a reusable scratch buffer.
+    ///
+    /// This intentionally mirrors the former text_width + draw_text_font
+    /// arithmetic operation-for-operation: regular text may fall back to the
+    /// full font per glyph, while bold text advances with Bold but may use
+    /// BoldSub outlines. Returning the width and placements together removes
+    /// the second cmap/kern/advance pass from draw_field*.
+
+    fn layout_width_only(&self, slot: FontSlot, size: f32, s: &str) -> f32 {
+        // Cont686 parity note: alignment width historically came from
+        // text_width/text_width_bold, whose kern pairs use DEVICE gids (for
+        // bold: font_bold gid even when the 1205 subset supplies the outline).
+        // The drawing caret historically kerned against the outline gid. Keep
+        // width measurement on the device-gid arithmetic for bit parity;
+        // layout_line below retains the outline-gid caret arithmetic.
+        let mut fonts = ScaledFonts { regular: None, bold: None, bold_sub: None, full: None };
+        let mut width = 0.0f32;
+        let mut prev: Option<(ab_glyph::GlyphId, FontSlot)> = None;
+        for ch in s.chars() {
+            if ch == '\n' { prev = None; width = 0.0; continue; }
+            let mut active_slot = slot;
+            let mut gid = self.font_for_slot(slot).glyph_id(ch);
+            if slot == FontSlot::Regular && gid.0 == 0 && ch != ' ' {
+                let fgid = self.font_full.glyph_id(ch);
+                if fgid.0 != 0 { active_slot = FontSlot::Full; gid = fgid; }
+            }
+            let active_scaled = self.scaled_for(&mut fonts, active_slot, size);
+            if let Some((pgid, pslot)) = prev {
+                if pslot == active_slot { width += active_scaled.kern(pgid, gid); }
+            }
+            // Regular fallback advances with eff gid; bold width advances with
+            // the Bold device gid (never the subset outline gid).
+            let advance_gid = gid;
+            width += active_scaled.h_advance(advance_gid);
+            prev = Some((advance_gid, active_slot));
+        }
+        width
+    }
+
+    fn layout_line(&self, slot: FontSlot, size: f32, start_x: f32, mut baseline_y: f32, s: &str) -> (Vec<PlacedGlyph>, f32) {
+        let mut fonts = ScaledFonts { regular: None, bold: None, bold_sub: None, full: None };
+        let mut caret_x = start_x;
+        let mut width = 0.0f32;
+        let mut prev: Option<(ab_glyph::GlyphId, FontSlot, FontSlot)> = None;
+        // (advance gid, advance-font slot, outline slot/gid are resolved below)
+        let mut glyphs = std::mem::take(&mut *self.layout_scratch.borrow_mut());
+        glyphs.clear();
+
+        for ch in s.chars() {
+            if ch == '\n' {
+                // Direct draw_text callers may pass embedded newlines: match the
+                // former draw_text_font behavior exactly (reset caret, advance
+                // baseline by float line pitch, clear kern pair).
+                baseline_y += size * 1.25;
+                caret_x = start_x;
+                width = 0.0;
+                prev = None;
+                continue;
+            }
+
+            let mut active_slot = slot;
+            let mut gid = self.font_for_slot(slot).glyph_id(ch);
+            let mut outline_slot = slot;
+            let mut outline_gid = gid;
+
+            if slot == FontSlot::Bold && ch != ' ' {
+                let sgid = self.font_bold_sub.glyph_id(ch);
+                if sgid.0 != 0 {
+                    outline_slot = FontSlot::BoldSub;
+                    outline_gid = sgid;
+                }
+            }
+            if slot == FontSlot::Regular && gid.0 == 0 && ch != ' ' {
+                let fgid = self.font_full.glyph_id(ch);
+                if fgid.0 != 0 {
+                    active_slot = FontSlot::Full;
+                    gid = fgid;
+                    outline_slot = FontSlot::Full;
+                    outline_gid = fgid;
+                }
+            }
+
+            let active_scaled = self.scaled_for(&mut fonts, active_slot, size);
+            if let Some((pgid, pslot, _)) = prev {
+                if pslot == active_slot {
+                    // Legacy parity (cont686 Phase 3): the old draw path kerns
+                    // against the OUTLINE gid (1205 subset gid for bold-sub
+                    // glyphs), even though advances use the device gid. Width
+                    // measurement (text_width_bold) kerns device gids; keep both.
+                    let kern = active_scaled.kern(pgid, outline_gid);
+                    caret_x += kern;
+                    width += kern;
+                }
+            }
+
+            // BoldSub is outline-only; all advances remain with Bold. Regular
+            // fallback advances and outlines both use Full.
+            let advance_gid = if slot == FontSlot::Bold {
+                self.font_for_slot(FontSlot::Bold).glyph_id(ch)
+            } else {
+                gid
+            };
+            let advance = active_scaled.h_advance(advance_gid);
+            glyphs.push(PlacedGlyph {
+                slot: outline_slot,
+                gid: outline_gid,
+                caret_x,
+                baseline_y,
+            });
+            prev = Some((advance_gid, active_slot, outline_slot));
+            caret_x += advance;
+            width += advance;
+            let _ = fonts; // scaled views deliberately live only for this layout
+        }
+        (glyphs, width)
+    }
+
+    fn draw_placed_glyphs(&self, fb: &mut Framebuffer, size: f32, color: [u8; 3], alpha: f32, glyphs: &[PlacedGlyph]) {
+        let mut fonts = ScaledFonts { regular: None, bold: None, bold_sub: None, full: None };
+        for placed in glyphs {
+            let ogid = placed.gid;
+            let oscaled = self.scaled_for(&mut fonts, placed.slot, size);
+            let pscale = self.px_for_slot(placed.slot, size);
+            let key = (
+                placed.slot.index() as u8,
+                ogid.0,
+                pscale.x.to_bits(),
+                placed.caret_x.to_bits(),
+                placed.baseline_y.to_bits(),
+            );
+            // Replay in-place under the cache borrow: fb.blend never touches
+            // the glyph cache, so holding the shared borrow is safe and avoids
+            // cloning the coverage vector on every hit.
+            let hit = {
+                let cache = self.glyph_cache.borrow();
+                cache.get(&key).map(|(minx, miny, pix)| {
+                    let minx = *minx;
+                    let miny = *miny;
+                    for (gx, gy, cov) in pix.iter() {
+                        fb.blend((minx + *gx as f32).round() as i32, (miny + *gy as f32).round() as i32, color[0], color[1], color[2], *cov * alpha);
+                    }
+                })
+            };
+            if hit.is_some() { continue; }
+            let glyph = ogid.with_scale_and_position(pscale, ab_glyph::point(placed.caret_x, placed.baseline_y));
+            if let Some(outlined) = oscaled.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let mut pix: Vec<(i32, i32, f32)> = Vec::new();
+                outlined.draw(|gx, gy, cov| {
+                    fb.blend((bounds.min.x + gx as f32).round() as i32, (bounds.min.y + gy as f32).round() as i32, color[0], color[1], color[2], cov * alpha);
+                    pix.push((gx as i32, gy as i32, cov));
+                });
+                let mut cache = self.glyph_cache.borrow_mut();
+                if cache.len() > 20000 { cache.clear(); }
+                cache.insert(key, (bounds.min.x, bounds.min.y, pix));
+            }
+        }
+    }
+
+    fn draw_layout_line(&self, fb: &mut Framebuffer, slot: FontSlot, x: f32, y: f32, size: f32, color: [u8; 3], s: &str, alpha: f32) {
+        let scaled = self.font_for_slot(slot).as_scaled(self.px_for_slot(slot, size));
+        let baseline_y = y + scaled.ascent();
+        let (mut glyphs, _width) = self.layout_line(slot, size, x, baseline_y, s);
+        self.draw_placed_glyphs(fb, size, color, alpha, &glyphs);
+        glyphs.clear();
+        *self.layout_scratch.borrow_mut() = glyphs;
+    }
+
     fn text_width(&self, size: f32, s: &str) -> f32 {
-        let scaled = self.font.as_scaled(self.px_for(&self.font, size));
-        let scaled_full = self.font_full.as_scaled(self.px_for(&self.font_full, size));
-        // Pairwise kerning mirrors draw_text_font (cont580).
+        // Keep the established public-internal measurement behavior for
+        // wrapped text/tests, but reuse the same slot-based layout arithmetic.
+        let scaled = self.font.as_scaled(self.px_for_slot(FontSlot::Regular, size));
+        let scaled_full = self.font_full.as_scaled(self.px_for_slot(FontSlot::Full, size));
         let mut total = 0.0f32;
-        let mut prev: Option<(ab_glyph::GlyphId, bool)> = None; // (gid, isFallback)
+        let mut prev: Option<(ab_glyph::GlyphId, bool)> = None;
         for c in s.chars() {
             if c == '\n' { prev = None; continue; }
             let gid = self.font.glyph_id(c);
@@ -634,64 +1009,21 @@ impl Renderer {
     }
 
     pub fn draw_text_ex(&self, fb: &mut Framebuffer, x: i32, y: i32, size: f32, color: [u8; 3], s: &str, alpha: f32) {
-        self.draw_text_font(fb, &self.font, x as f32, y as f32, size, color, s, alpha);
+        self.draw_layout_line(fb, FontSlot::Regular, x as f32, y as f32, size, color, s, alpha);
     }
     pub fn draw_text_bold(&self, fb: &mut Framebuffer, x: i32, y: i32, size: f32, color: [u8; 3], s: &str) {
-        self.draw_text_font(fb, &self.font_bold, x as f32, y as f32, size, color, s, 1.0);
+        self.draw_layout_line(fb, FontSlot::Bold, x as f32, y as f32, size, color, s, 1.0);
     }
-    fn draw_text_font(&self, fb: &mut Framebuffer, font: &FontVec, x: f32, y: f32, size: f32, color: [u8; 3], s: &str, alpha: f32) {
-        // Regular-subset fallback: glyphs missing from the 1191 subset cmap
-        // (gid 0, e.g. 'G','z','9',':') are drawn from the full system Arial,
-        // mirroring Flash's device-font substitution.
-        let use_fallback = std::ptr::eq(font, &self.font);
-        // Bold (1205) fields: Flash renders embedded 1205 outlines where the
-        // subset has the glyph (no layout table -> device Arial Bold advances,
-        // substitution for missing glyphs). Mirror: subset outline, Arial advance (cont678).
-        let use_bold_sub = std::ptr::eq(font, &self.font_bold);
-        let scaled = font.as_scaled(self.px_for(font, size));
-        let mut caret_x = x;
-        let mut baseline_y = y + scaled.ascent();
-        let mut prev_glyph: Option<(ab_glyph::GlyphId, &FontVec)> = None;
-        for ch in s.chars() {
-            if ch == '\n' { caret_x = x; baseline_y += size * 1.25; prev_glyph = None; continue; }
-            let mut gid = font.glyph_id(ch);
-            let mut active: &FontVec = font;
-            let mut outline_font: Option<&FontVec> = None;
-            if use_bold_sub && ch != ' ' {
-                let sgid = self.font_bold_sub.glyph_id(ch);
-                if sgid.0 != 0 { outline_font = Some(&self.font_bold_sub); gid = sgid; }
-            }
-            if use_fallback && gid.0 == 0 && ch != ' ' {
-                let fgid = self.font_full.glyph_id(ch);
-                if fgid.0 != 0 { active = &self.font_full; gid = fgid; }
-            }
-            let scaled = active.as_scaled(self.px_for(active, size));
-            // Flash text layout applies font kerning between pairs drawn from
-            // the same font instance (cont580); fallback-substituted glyphs
-            // break the pair (device-font substitution in the player too).
-            if let Some((pgid, pactive)) = prev_glyph {
-                if std::ptr::eq(pactive, active) { caret_x += scaled.kern(pgid, gid); }
-            }
-            // Advance glyph (for kern pairs + caret) stays the device font's;
-            // only the outline may come from the 1205 subset.
-            let adv_gid = if outline_font.is_some() { font.glyph_id(ch) } else { gid };
-            prev_glyph = Some((adv_gid, active));
-            let (ofont, ogid) = match outline_font { Some(f) => (f, gid), None => (active, gid) };
-            let oscaled = ofont.as_scaled(self.px_for(ofont, size));
-            // Rasterize at the glyph's own fractional origin (ab_glyph handles subpixel placement
-            // correctly in glyph-local coords); translate by the outline's pixel bounds origin.
-            let glyph = ogid.with_scale_and_position(self.px_for(ofont, size), ab_glyph::point(caret_x, baseline_y));
-            if let Some(outlined) = oscaled.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                outlined.draw(|gx, gy, cov| {
-                    fb.blend((bounds.min.x + gx as f32).round() as i32, (bounds.min.y + gy as f32).round() as i32, color[0], color[1], color[2], cov * alpha);
-                });
-            }
-            caret_x += scaled.h_advance(adv_gid);
-        }
+
+    /// Retained for existing internal callers/tests. New field paths use
+    /// `draw_layout_line`, which layouts each line only once.
+    fn draw_text_font(&self, fb: &mut Framebuffer, font: &FontArc, x: f32, y: f32, size: f32, color: [u8; 3], s: &str, alpha: f32) {
+        let slot = self.slot_for_font(font);
+        self.draw_layout_line(fb, slot, x, y, size, color, s, alpha);
     }
+
     fn text_width_bold(&self, size: f32, s: &str) -> f32 {
-        let scaled = self.font_bold.as_scaled(self.px_for(&self.font_bold, size));
+        let scaled = self.font_bold.as_scaled(self.px_for_slot(FontSlot::Bold, size));
         let mut total = 0.0f32;
         let mut prev: Option<ab_glyph::GlyphId> = None;
         for c in s.chars() {
@@ -703,43 +1035,51 @@ impl Renderer {
         }
         total
     }
-    /// Bold variant of draw_field (font 1205 fields).
-    fn draw_field_b(&self, fb: &mut Framebuffer, x: f32, y: f32, size: f32, color: [u8; 3], s: &str, align: u8, boxw: i32, erase: Option<[u8; 4]>) {
-        let lines: Vec<&str> = s.split('\n').collect();
-        let lh = size * 1.25; // float pitch, cumulative (cont351; was per-line rounded)
-        if let Some(c) = erase { fb.fill_rect(x.round() as i32, y.round() as i32, boxw.max(1), ((lh * lines.len() as f32).ceil() as i32).max(2), c); }
-        // Flash edit-field baseline = placeY + fontHeight (measured vs FFDec exports
-        // at fh 11/16/19/23/25, cont680); draw_text_font baselines at y+ascent, so
-        // shift by (size - ascent) to land on the true baseline.
-        let dy = size - self.font_bold.as_scaled(self.px_for(&self.font_bold, size)).ascent();
+
+    fn draw_field_slot(&self, fb: &mut Framebuffer, slot: FontSlot, x: f32, y: f32, size: f32, color: [u8; 3], s: &str, align: u8, boxw: i32, erase: Option<[u8; 4]>) {
+        // cont686 H14/H18: no split Vec. Lines are width-measured, aligned,
+        // then laid out ONCE at their final fractional x and drawn from the
+        // placement scratch (no second layout pass for center/right fields).
+        let lh = size * 1.25;
+        if let Some(c) = erase {
+            fb.fill_rect(
+                x.round() as i32,
+                y.round() as i32,
+                boxw.max(1),
+                ((lh * (s.bytes().filter(|&b| b == b'\n').count() + 1) as f32).ceil() as i32).max(2),
+                c,
+            );
+        }
+        let dy = size - self.font_for_slot(slot).as_scaled(self.px_for_slot(slot, size)).ascent();
         let mut cy = y + dy;
-        for line in &lines {
-            let w = self.text_width_bold(size, line);
-            // Flash lays out text at fractional x (center/right alignment is not snapped);
-            // keep the subpixel offset so ab_glyph AA matches the player rasterizer.
-            let sx = match align { 1 => x + (boxw as f32 - w) / 2.0, 2 => x + boxw as f32 - w, _ => x };
-            self.draw_text_font(fb, &self.font_bold, sx, cy, size, color, line, 1.0);
+        for line in s.split('\n') {
+            let w = self.layout_width_only(slot, size, line);
+            let sx = match align {
+                1 => x + (boxw as f32 - w) / 2.0,
+                2 => x + boxw as f32 - w,
+                _ => x,
+            };
+            let baseline_y = cy + self.font_for_slot(slot).as_scaled(self.px_for_slot(slot, size)).ascent();
+            let (mut glyphs, _w2) = self.layout_line(slot, size, sx, baseline_y, line);
+            self.draw_placed_glyphs(fb, size, color, 1.0, &glyphs);
+            glyphs.clear();
+            *self.layout_scratch.borrow_mut() = glyphs;
             cy += lh;
         }
     }
+
+    /// Bold variant of draw_field (font 1205 fields).
+    fn draw_field_b(&self, fb: &mut Framebuffer, x: f32, y: f32, size: f32, color: [u8; 3], s: &str, align: u8, boxw: i32, erase: Option<[u8; 4]>) {
+        self.draw_field_slot(fb, FontSlot::Bold, x, y, size, color, s, align, boxw, erase);
+    }
+
     /// AS2 edit-text field: align 0=left 1=center 2=right; box x..x+boxw.
     /// Erases the box with `erase` first when Some (field bg in the frame).
     fn draw_field(&self, fb: &mut Framebuffer, x: f32, y: f32, size: f32, color: [u8; 3], s: &str, align: u8, boxw: i32, erase: Option<[u8; 4]>) {
-        let lines: Vec<&str> = s.split('\n').collect();
-        let lh = size * 1.25; // float pitch, cumulative (cont351; was per-line rounded)
-        if let Some(c) = erase { fb.fill_rect(x.round() as i32, y.round() as i32, boxw.max(1), ((lh * lines.len() as f32).ceil() as i32).max(2), c); }
-        // Flash edit-field baseline = placeY + fontHeight (cont680); shift past draw_text_font's y+ascent.
-        let dy = size - self.font.as_scaled(self.px_for(&self.font, size)).ascent();
-        let mut cy = y + dy;
-        for line in &lines {
-            let w = self.text_width(size, line);
-            let sx = match align { 1 => x + (boxw as f32 - w) / 2.0, 2 => x + boxw as f32 - w, _ => x };
-            self.draw_text_font(fb, &self.font, sx, cy, size, color, line, 1.0);
-            cy += lh;
-        }
+        self.draw_field_slot(fb, FontSlot::Regular, x, y, size, color, s, align, boxw, erase);
     }
-    fn zone(zones: &mut Vec<Zone>, x: f32, y: f32, w: f32, h: f32, action: UiAction, label: &str) {
-        zones.push(Zone { x, y, w, h, action, label: label.to_string() });
+    fn zone(zones: &mut Vec<Zone>, x: f32, y: f32, w: f32, h: f32, action: UiAction, label: &'static str) {
+        zones.push(Zone { x, y, w, h, action, label: label.into() });
     }
     fn blit(&self, fb: &mut Framebuffer, pack: &AssetPack, name: &str, frame: usize, ox: f32, oy: f32, scale: f32, flip: bool, alpha: f32) {
         if let Some(r) = pack.rect(name, frame) { fb.blit_at(pack, r, ox, oy, scale, flip, alpha); }
@@ -747,8 +1087,9 @@ impl Renderer {
     fn blit_aniso(&self, fb: &mut Framebuffer, pack: &AssetPack, name: &str, frame: usize, ox: f32, oy: f32, sx: f32, sy: f32) {
         if let Some(r) = pack.rect(name, frame) { fb.blit_at_aniso(pack, r, ox, oy, sx, sy, false, 1.0); }
     }
-    /// Render one frame. Returns clickable zones for the current screen.
-    pub fn render(&self, sim: &Sim, pack: &AssetPack, panel: Panel, page: i32, fb: &mut Framebuffer) -> Vec<Zone> {
+    /// Render one frame into a caller-owned zone buffer (cont686 H13).
+    pub fn render_into(&self, sim: &Sim, pack: &AssetPack, panel: Panel, page: i32, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        zones.clear();
         // SWF sprites 1533 (Options) / 1496 (Curiosity) unload when their main
         // frame is left: keycap dy drift + ascend cost latch reset on re-entry (cont672).
         let prev_panel = self.last_panel.get();
@@ -762,12 +1103,17 @@ impl Renderer {
             }
             self.last_panel.set(panel);
         }
-        let mut zones = Vec::new();
         match sim.phase {
             Phase::Combat => self.render_combat(sim, pack, fb),
-            Phase::Results => self.render_results(sim, pack, fb, &mut zones),
-            Phase::Menu => self.render_menu(sim, pack, panel, page, fb, &mut zones),
+            Phase::Results => self.render_results(sim, pack, fb, zones),
+            Phase::Menu => self.render_menu(sim, pack, panel, page, fb, zones),
         }
+    }
+
+    /// Render one frame. Returns clickable zones for the current screen.
+    pub fn render(&self, sim: &Sim, pack: &AssetPack, panel: Panel, page: i32, fb: &mut Framebuffer) -> Vec<Zone> {
+        let mut zones = Vec::new();
+        self.render_into(sim, pack, panel, page, fb, &mut zones);
         zones
     }
 
@@ -808,22 +1154,24 @@ impl Renderer {
         for i in 1..=5i32 {
             let mid = off + i;
             if mid > howmany { break; }
-            let m = match MISSIONS.iter().find(|m| m.key == mid.to_string()) { Some(m) => m, None => continue };
+            // cont686 H7: MISSIONS is indexed by slot; its static key doubles
+            // as the HashMap<String,_> lookup key without allocating.
+            let m = match MISSIONS.get((mid - 1) as usize) { Some(m) if m.key == mid.to_string() => m, _ => match MISSIONS.iter().find(|m| m.key == mid.to_string()) { Some(m) => m, None => continue } };
             let row_y = 45 * i - 43; // SWF row origin abs y (see notes above)
             let locked = !sim.mission_unlocked(m);
             // grade medal 1190 rel row (-10.7,-0.35) = abs (444.9,row_y-0.35) scale .463.
             // 1197 frame2 (locked/placeholder rows) has NO grade_mc place (levelname replaces
             // it at depth1) - medal only on unlocked frame1 rows.
             if !locked {
-                let gframe = s.missiongrade.get(&mid.to_string()).map(|g| (*g as usize).saturating_sub(1)).unwrap_or(8);
+                let gframe = s.missiongrade.get(m.key).map(|g| (*g as usize).saturating_sub(1)).unwrap_or(8);
                 self.blit_aniso(fb, pack, "grade", gframe, 444.9, (row_y as f32) - 0.35, 0.4627838, 0.45455933); // 1190 place scale (cont391; was uniform .463)
                 // btn1194 battle disc (shape 1193, place rel1197 (-43,2.35) -> abs (412.6,row_y+2.35)); frame1 rows only (cont641 #6)
                 self.blit(fb, pack, "battlebtn", 0, 412.6, row_y as f32 + 2.35, 1.0, false, 1.0);
-                Self::zone(zones, 412.6, row_y as f32 + 2.35, 30.0, 28.0, UiAction::StartMission(mid.to_string()), m.name); // btn1194 in 1197 f1 only; f2 removes d4 (cont651)
+                Self::zone(zones, 412.6, row_y as f32 + 2.35, 30.0, 28.0, UiAction::StartMission(m.key.to_string()), m.name); // btn1194 in 1197 f1 only; f2 removes d4 (cont651)
             }
             // score 1192 rel row (36,4) => abs (491.6,row_y+4); SWF: g==undefined -> score_txt=""
-            let score = s.missionscore.get(&mid.to_string()).copied().unwrap_or(0.0);
-            let played = s.missiongrade.contains_key(&mid.to_string());
+            let score = s.missionscore.get(m.key).copied().unwrap_or(0.0);
+            let played = s.missiongrade.contains_key(m.key);
             let stext = if !played { String::new() } else { match s.scoredisptype as i32 {
                 2 => { let gs = m.gs.max(1.0); let gp = (10000.0 * score / gs).round() / 100.0; format!("{}%", fmt_as2f(gp)) } // 1197 load: gradepart% AS2 number string
                 3 => { let gp = (10000.0 * score / m.gs.max(1.0)).round() / 100.0; apply_commas((gp * mid as f64).round()) }
@@ -974,13 +1322,14 @@ impl Renderer {
                 let s = (y as usize * bw + x as usize) * 4;
                 if s + 4 <= bg.len() && s + 4 <= fb.pixels.len() { fb.pixels[s..s + 4].copy_from_slice(&bg[s..s + 4]); }
             };
+            fb.mark_dirty(39, 271); // cont686: direct writes bypass idx()
             for y in 39..271u32 { copy_px(fb, 25, y); copy_px(fb, 26, y); copy_px(fb, 212, y); copy_px(fb, 213, y); }
             for x in 25..214u32 { copy_px(fb, x, 39); copy_px(fb, x, 40); copy_px(fb, x, 269); copy_px(fb, x, 270); }
         }
         // spleft 1240 rel1331 (34,185) => abs (66,237)
         self.draw_field(fb, 66.0, 237.0, 14.0, BLACK, &format!("Skill points: {}", as_i(sim.save.skillpoints)), 0, 97, Some([153, 153, 153, 255])); // textw97 (cont641) // erase baked initialText "Skill Points: 90" in skillgrid export (cont480)
         for (n, cx, cy) in skill_cells_for_tab(tab).iter() {
-            Self::zone(zones, (32 + cx) as f32, (52 + cy) as f32, 32.0, 32.0, UiAction::SpendSkill(*n, false), &format!("skill {}", n));
+            Self::zone(zones, (32 + cx) as f32, (52 + cy) as f32, 32.0, 32.0, UiAction::SpendSkill(*n, false), "skill"); // cont686 H13: static label (was format! per cell/frame)
         }
         // tabs 1237 abs origin (26,13): btns 1226@(0,0) 1228@(47,0) 1230@(94,0) 1232@(139.95,0) 1234@(150,0) 1236@(155.8,0), each ~48x28.
         // Visible only up to tabs_unlocked (tabschecker frame). Click sets skillpage=tab n (truthy => skills panel).
@@ -1034,6 +1383,7 @@ impl Renderer {
         {
             let x0 = (ox - 4).max(0); let y0 = (oy - 4).max(0);
             let x1 = (ox - 4 + pw).min(fb.w as i32); let y1 = (oy - 4 + ph).min(fb.h as i32);
+            fb.mark_dirty(y0, y1); // cont686: direct writes bypass idx()
             for yy in y0..y1 {
                 for xx in x0..x1 {
                     let i = (((yy as u32) * fb.w + xx as u32) * 4) as usize;
@@ -1463,7 +1813,7 @@ impl Renderer {
         let s = &sim.save;
         let off = s.badgepageoffset.clamp(0.0, 20.0) as i32;
         let mut earned = 0i64;
-        for k in 1..=86 { if s.badge(&k.to_string()) { earned += 1; } } // howmanybadges=86 loop; text still says 83 (SWF verbatim)
+        for b in BADGES.iter() { if s.badge(b.key) { earned += 1; } } // howmanybadges=86 loop; text still says 83 (SWF verbatim)
         self.draw_field_b(fb, 19.4, 273.3, 20.0, [255, 204, 0], &format!("You've earned {} of 83 badges so far.", earned), 1, 451, Some(WHITE)); // 1606 (cont470; was "out of")
         // scrollsphere: script positions _y = 54 + offset*118/badgepages (1603 sprite, page_txt inside).
         fb.fill_rect(589, 39, 36, 49, WHITE); // cont685: baked ball ink starts y39 (was y40: top arc survived) // erase baked ball: full ink bbox (589..624, 40..87) on white bg
@@ -1481,7 +1831,7 @@ impl Renderer {
             fb.fill_rect(cx, cy, 262, 60, WHITE);
             if let Some(b) = b {
                 let has = s.badge(b.key);
-                let highbadge = (1..=86).rev().find(|&k| s.badge(&k.to_string())).unwrap_or(0);
+                let highbadge = BADGES.iter().rev().find(|b| s.badge(b.key)).and_then(|b| b.key.parse::<i32>().ok()).unwrap_or(0);
                 if bid > highbadge { continue; } // 1600 load: bid>highbadge -> gotoAndStop(4) blank card
                 // Card 1600 rel: icon (-5.7,-6.3) scale1.51; bname (39,-1.35) fh14; bdesc1 (39,18.25) fh11; bdesc2 (2.45,36.15) fh11. Earned texts white on black field bg.
                 if has {
@@ -1603,6 +1953,7 @@ impl Renderer {
         // pack frame_3 bg has hunter frame1 baked in: flipped ink spans x6..52,y194..260
         // (dest left -7 + sprite ink 57..103). Patch the full live dest rect (x0..109,
         // y168..270) from clean strip +140 before entities (cont651 #8 residual A).
+        fb.mark_dirty(168, 270); // cont686: strip copies bypass idx()
         for yy in 168..270i32 {
             for xx in 0..109i32 {
                 let si = (((yy as u32) * fb.w + (xx + 140) as u32) * 4) as usize;
@@ -1615,6 +1966,7 @@ impl Renderer {
         }
         // patch baked markers in frame_3 bg (mend@12, mnow@354, mstart@464) with grass strip copy.
         // bx=462 copies from -180: +180 would exceed fb.w and wrap rows (cont651 #8 residual B).
+        fb.mark_dirty(259, 282); // cont686: strip copies bypass idx()
         for (bx, bw, soff) in [(10i32, 22i32, 180i32), (352, 22, 180), (462, 22, -180)] {
             for yy in 259..282i32 {
                 for xx in bx..bx + bw {
@@ -1836,7 +2188,7 @@ mod tests {
         // 4x4 atlas, alpha 255 everywhere, pure red; rect covers all.
         let mut atlas = vec![0u8; 4 * 4 * 4];
         for i in 0..16 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
-        AssetPack { atlas, atlas_w: 4, atlas_h: 4, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() }
+        AssetPack { atlas, atlas_w: 4, atlas_h: 4, rects: Default::default(), rects_by_id: Vec::new(), sprite_ids: Default::default(), font_arc: None, font_bold_arc: None, font_bold_sub_arc: None, font_full_arc: None, frames: Vec::new(), frame_pngs: Vec::new(), frame_cache: std::cell::RefCell::new(None), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() }
     }
     #[test]
     fn rotated_blit_honors_subpixel_center() {
@@ -1868,7 +2220,7 @@ mod tests {
         // Old center-based box (ceil(hypot(16.5,4))=17) clipped diagonal extremes.
         let mut atlas = vec![0u8; 33 * 8 * 4];
         for i in 0..33 * 8 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
-        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), rects_by_id: Vec::new(), sprite_ids: Default::default(), font_arc: None, font_bold_arc: None, font_bold_sub_arc: None, font_full_arc: None, frames: Vec::new(), frame_pngs: Vec::new(), frame_cache: std::cell::RefCell::new(None), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
         let r = Rect { x: 0, y: 0, w: 33, h: 8, ox: 15.0, oy: 1.0, frame: 0 };
         let (cx, cy) = (320.0f32, 150.0f32);
         let mut fb = Framebuffer::new();
@@ -1892,7 +2244,7 @@ mod tests {
         // coverage at every diagonal edge (cont574).
         let mut atlas = vec![0u8; 33 * 8 * 4];
         for i in 0..33 * 8 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
-        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), rects_by_id: Vec::new(), sprite_ids: Default::default(), font_arc: None, font_bold_arc: None, font_bold_sub_arc: None, font_full_arc: None, frames: Vec::new(), frame_pngs: Vec::new(), frame_cache: std::cell::RefCell::new(None), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
         let r = Rect { x: 0, y: 0, w: 33, h: 8, ox: 15.0, oy: 1.0, frame: 0 };
         let mut fb = Framebuffer::new();
         fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
@@ -1910,7 +2262,7 @@ mod tests {
         // footprint is the inverse-mapped unit square (area |det inv| = 1/|det|).
         let mut atlas = vec![0u8; 20 * 20 * 4];
         for i in 0..20 * 20 { atlas[i * 4 + 2] = 255; atlas[i * 4 + 3] = 255; }
-        let pack = AssetPack { atlas, atlas_w: 20, atlas_h: 20, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let pack = AssetPack { atlas, atlas_w: 20, atlas_h: 20, rects: Default::default(), rects_by_id: Vec::new(), sprite_ids: Default::default(), font_arc: None, font_bold_arc: None, font_bold_sub_arc: None, font_full_arc: None, frames: Vec::new(), frame_pngs: Vec::new(), frame_cache: std::cell::RefCell::new(None), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
         let r = Rect { x: 0, y: 0, w: 20, h: 20, ox: 10.0, oy: 10.0, frame: 0 };
         let mut fb = Framebuffer::new();
         fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
@@ -1930,7 +2282,7 @@ mod tests {
         // (33x8 @45deg: corner-adjacent dest pixels) (cont574).
         let mut atlas = vec![0u8; 33 * 8 * 4];
         for i in 0..33 * 8 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
-        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), rects_by_id: Vec::new(), sprite_ids: Default::default(), font_arc: None, font_bold_arc: None, font_bold_sub_arc: None, font_full_arc: None, frames: Vec::new(), frame_pngs: Vec::new(), frame_cache: std::cell::RefCell::new(None), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
         let r = Rect { x: 0, y: 0, w: 33, h: 8, ox: 15.0, oy: 1.0, frame: 0 };
         let (cx, cy, deg) = (320.0f32, 150.0f32, 45.0f32);
         let mut fb = Framebuffer::new();
@@ -1967,7 +2319,7 @@ mod tests {
         // at 0.228 (58/255). Exact polygon integration must land on 27.
         let mut atlas = vec![0u8; 33 * 8 * 4];
         for i in 0..33 * 8 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
-        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), rects_by_id: Vec::new(), sprite_ids: Default::default(), font_arc: None, font_bold_arc: None, font_bold_sub_arc: None, font_full_arc: None, frames: Vec::new(), frame_pngs: Vec::new(), frame_cache: std::cell::RefCell::new(None), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
         let r = Rect { x: 0, y: 0, w: 33, h: 8, ox: 15.0, oy: 1.0, frame: 0 };
         let mut fb = Framebuffer::new();
         fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
@@ -1986,7 +2338,7 @@ mod tests {
         // at alpha ~1.0 or shifted the span by a pixel (cont575).
         let mut atlas = vec![0u8; 33 * 8 * 4];
         for i in 0..33 * 8 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
-        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let pack = AssetPack { atlas, atlas_w: 33, atlas_h: 8, rects: Default::default(), rects_by_id: Vec::new(), sprite_ids: Default::default(), font_arc: None, font_bold_arc: None, font_bold_sub_arc: None, font_full_arc: None, frames: Vec::new(), frame_pngs: Vec::new(), frame_cache: std::cell::RefCell::new(None), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
         let r = Rect { x: 0, y: 0, w: 33, h: 8, ox: 5.0, oy: 1.0, frame: 0 };
         let mut fb = Framebuffer::new();
         fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
@@ -2012,7 +2364,7 @@ mod tests {
             let i = ((y * 40 + x as usize) * 4);
             atlas[i] = x * 6; atlas[i + 1] = x * 6; atlas[i + 2] = x * 6; atlas[i + 3] = 255;
         }}
-        let pack = AssetPack { atlas, atlas_w: 40, atlas_h: 4, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let pack = AssetPack { atlas, atlas_w: 40, atlas_h: 4, rects: Default::default(), rects_by_id: Vec::new(), sprite_ids: Default::default(), font_arc: None, font_bold_arc: None, font_bold_sub_arc: None, font_full_arc: None, frames: Vec::new(), frame_pngs: Vec::new(), frame_cache: std::cell::RefCell::new(None), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
         let r = Rect { x: 0, y: 0, w: 40, h: 4, ox: 20.0, oy: 2.0, frame: 0 };
         let mut fb = Framebuffer::new();
         fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
@@ -2028,7 +2380,7 @@ mod tests {
         // Pre-cont575 integer snapping put the column at full alpha, shifted.
         let mut atlas = vec![0u8; 10 * 10 * 4];
         for i in 0..100 { atlas[i * 4] = 255; atlas[i * 4 + 3] = 255; }
-        let pack = AssetPack { atlas, atlas_w: 10, atlas_h: 10, rects: Default::default(), frames: Vec::new(), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
+        let pack = AssetPack { atlas, atlas_w: 10, atlas_h: 10, rects: Default::default(), rects_by_id: Vec::new(), sprite_ids: Default::default(), font_arc: None, font_bold_arc: None, font_bold_sub_arc: None, font_full_arc: None, frames: Vec::new(), frame_pngs: Vec::new(), frame_cache: std::cell::RefCell::new(None), font: Vec::new(), font_bold: Vec::new(), font_full: Vec::new(), font_bold_sub: Vec::new() };
         let r = Rect { x: 0, y: 0, w: 10, h: 10, ox: 0.0, oy: 0.0, frame: 0 };
         let mut fb = Framebuffer::new();
         fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [0, 0, 0, 255]);
@@ -2481,6 +2833,75 @@ mod tests {
         assert_eq!(&fb.pixels[((5u32 * fb.w + 5) * 4) as usize..][..3], &[200, 100, 50]);
         fb.blend(6, 5, 200, 100, 50, 0.5); // over [10,20,30]: (200*.5+10*.5=105, 60, 40)
         assert_eq!(&fb.pixels[((5u32 * fb.w + 6) * 4) as usize..][..3], &[105, 60, 40]);
+    }
+    #[test]
+    fn blend_integer_path_bit_exact_all_triples() {
+        // cont686 H9 gate: blend_u8 (((t*257)>>16)) == f32 (src*(a/255)+dst*(1-a/255)).round()
+        // for ALL 16.7M (src,dst,a8) triples. Runs in ~1-2s optimized; in debug
+        // it is the slowest test but proves the integer path unconditionally.
+        #[inline]
+        fn ch(src: u8, dst: u8, a8: u8) -> u8 {
+            let a = a8 as f32 / 255.0;
+            (src as f32 * a + dst as f32 * (1.0 - a)).round() as u8
+        }
+        #[inline]
+        fn chi(src: u8, dst: u8, a8: u32) -> u8 { (((src as u32 * a8 + dst as u32 * (255 - a8) + 128) * 257) >> 16) as u8 }
+        for a8 in 0..=255u32 {
+            for src in 0..=255u32 {
+                for dst in 0..=255u32 {
+                    assert_eq!(chi(src as u8, dst as u8, a8), ch(src as u8, dst as u8, a8 as u8), "src{src} dst{dst} a{a8}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn blend_round_replacement_bit_exact() {
+        // cont686 H9 gate: (f + ((v-f)>=0.5)) == v.round() for all v = src*a+dst*(1-a)
+        // over a dense alpha sweep (continuous paths: glyphs, rrect, sample_poly).
+        #[inline]
+        fn rnd(v: f32) -> u8 { let f = v as i32; (f + ((v - f as f32) >= 0.5) as i32).min(255) as u8 }
+        for ai in 0..=1024u32 {
+            let a = ai as f32 / 1024.0;
+            for src in (0..=255u32).step_by(7) {
+                for dst in (0..=255u32).step_by(11) {
+                    let v = src as f32 * a + dst as f32 * (1.0 - a);
+                    assert_eq!(rnd(v), v.round() as u8, "v{v} a{a}");
+                }
+            }
+        }
+        // dense near-half boundaries: v = k + 0.5 exactly representable cases
+        for k in 0..255u32 {
+            let v = k as f32 + 0.5;
+            assert_eq!(rnd(v), v.round() as u8, "half {v}");
+            let v2 = f32::from_bits((k as f32 + 0.5).to_bits() - 1);
+            assert_eq!(rnd(v2), v2.round() as u8, "below-half {v2}");
+            let v3 = f32::from_bits((k as f32 + 0.5).to_bits() + 1);
+            assert_eq!(rnd(v3), v3.round() as u8, "above-half {v3}");
+        }
+    }
+    #[test]
+    fn dirty_band_covers_every_changed_row() {
+        // cont686 H1 gate: after reset, writing rows [50,60) must produce a
+        // band covering exactly the changed rows (superset allowed, gaps not).
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let sim = hs_core::Sim::new(hs_core::Save::default());
+        let mut fb = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+        let before = fb.pixels.clone();
+        fb.reset_dirty();
+        assert_eq!(fb.dirty_band(), None);
+        fb.fill_rect(10, 50, 100, 10, [9, 9, 9, 255]);
+        let (y0, y1) = fb.dirty_band().expect("band after fill");
+        assert!(y0 <= 50 && y1 >= 60, "band {y0}..{y1} must cover rows 50..60");
+        // every changed row between before/after must lie inside the band
+        for row in 0..fb.h {
+            let s = (row as usize) * (fb.w as usize) * 4;
+            let e = s + (fb.w as usize) * 4;
+            if fb.pixels[s..e] != before[s..e] {
+                assert!(row >= y0 && row < y1, "changed row {row} outside band {y0}..{y1}");
+            }
+        }
     }
     #[test]
     fn digit_button_hover_and_press_states_render() {
