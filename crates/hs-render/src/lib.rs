@@ -198,6 +198,79 @@ impl Framebuffer {
             }
         }}
     }
+    /// Square-corner path rect with stroke (width `sw` px, centered on path
+    /// edge) + fill, exact area coverage per pixel. SWF paint order
+    /// (cont684): fill covers the full PATH, then the stroke band
+    /// (outer(path+-sw/2) - inner(path inset sw/2)) paints over it.
+    /// Path (x,y,w,h) in stage px. (cont683 composited fill over stroke -
+    /// borders rendered light; cont685 generalizes the 1px-only helper.)
+    pub fn stroke_fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, sw: f32, stroke: [u8; 4], fill: [u8; 4]) {
+        fn cov(px: i32, py: i32, x: f32, y: f32, w: f32, h: f32) -> f32 {
+            let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
+            let oy = ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).max(0.0);
+            ox * oy
+        }
+        let hw = sw * 0.5;
+        let x0 = (x - hw).floor() as i32; let x1 = (x + w + hw).ceil() as i32;
+        let y0 = (y - hw).floor() as i32; let y1 = (y + h + hw).ceil() as i32;
+        for py in y0..y1 { for px in x0..x1 {
+            let a_out = cov(px, py, x - hw, y - hw, w + sw, h + sw);
+            if a_out <= 0.003 { continue; }
+            let a_in = cov(px, py, x + hw, y + hw, w - sw, h - sw);
+            let a_path = cov(px, py, x, y, w, h);
+            let i = match self.idx(px, py) { Some(i) => i, None => continue };
+            let band = a_out - a_in;
+            let mut v = [self.pixels[i] as f32, self.pixels[i + 1] as f32, self.pixels[i + 2] as f32];
+            for c in 0..3 { v[c] = fill[c] as f32 * a_path + v[c] * (1.0 - a_path); } // fill path first
+            for c in 0..3 { v[c] = stroke[c] as f32 * band + v[c] * (1.0 - band); } // stroke band over
+            self.pixels[i] = v[0].round() as u8;
+            self.pixels[i + 1] = v[1].round() as u8;
+            self.pixels[i + 2] = v[2].round() as u8;
+            self.pixels[i + 3] = 255;
+        }}
+    }
+    /// Solid rect fill with exact per-pixel area coverage (no stroke) -
+    /// for SWF shape fills at fractional origins (cont685; hard fill_rect
+    /// edges differ from the player rasterizer on every fractional rect).
+    pub fn fill_rect_cov(&mut self, x: f32, y: f32, w: f32, h: f32, c: [u8; 4]) {
+        let x0 = x.floor() as i32; let x1 = (x + w).ceil() as i32;
+        let y0 = y.floor() as i32; let y1 = (y + h).ceil() as i32;
+        for py in y0..y1 { for px in x0..x1 {
+            let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
+            let oy = ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).max(0.0);
+            let a = ox * oy * (c[3] as f32 / 255.0);
+            if a <= 0.003 { continue; }
+            let i = match self.idx(px, py) { Some(i) => i, None => continue };
+            let inv = 1.0 - a;
+            self.pixels[i] = (c[0] as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
+            self.pixels[i + 1] = (c[1] as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
+            self.pixels[i + 2] = (c[2] as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
+            self.pixels[i + 3] = 255;
+        }}
+    }
+    /// Stroke band only (path rect, width sw) with exact area coverage -
+    /// for border shapes painted over fills (combat bars, cont685).
+    pub fn stroke_rect_cov(&mut self, x: f32, y: f32, w: f32, h: f32, sw: f32, c: [u8; 4]) {
+        fn cov(px: i32, py: i32, x: f32, y: f32, w: f32, h: f32) -> f32 {
+            let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
+            let oy = ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).max(0.0);
+            ox * oy
+        }
+        let hw = sw * 0.5;
+        let x0 = (x - hw).floor() as i32; let x1 = (x + w + hw).ceil() as i32;
+        let y0 = (y - hw).floor() as i32; let y1 = (y + h + hw).ceil() as i32;
+        for py in y0..y1 { for px in x0..x1 {
+            let band = cov(px, py, x - hw, y - hw, w + sw, h + sw) - cov(px, py, x + hw, y + hw, w - sw, h - sw);
+            let a = band * (c[3] as f32 / 255.0);
+            if a <= 0.003 { continue; }
+            let i = match self.idx(px, py) { Some(i) => i, None => continue };
+            let inv = 1.0 - a;
+            self.pixels[i] = (c[0] as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
+            self.pixels[i + 1] = (c[1] as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
+            self.pixels[i + 2] = (c[2] as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
+            self.pixels[i + 3] = 255;
+        }}
+    }
     /// Rounded-rect pill: 1px black stroke (SWF LINESTYLE width=1px centered on
     /// the path edge) + fill inset by the stroke's inner half. Path rect (x,y,w,h).
     pub fn pill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: [u8; 4]) {
@@ -789,19 +862,20 @@ impl Renderer {
             for (k, ty) in [(0i32, 1i32), (50, 2), (100, 3)] {
                 Self::zone(zones, 356.4 + k as f32, 266.0, 44.0, 33.0, UiAction::SetScoreDisp(ty), "scoredisp"); // shape1215 hit 44x33 @-1,-1
             }
-            // up-state art (cont396): 1215 light-red face + black outline + 1205 label (2,4).
+            // up-state art (cont396/cont685): shape1215 path (0,0)42x31, 2px stroke
+            // (lineW40), fill (255,153,153); 1223 abs (357.4,267). Analytic coverage
+            // (was hard fill_rect+1px border_rect at integer coords).
             // Not in pack bg: 1223 frame2 only shown when dynascoretype (load script).
             for (k, lab) in [(0i32, "Sc"), (50, "%"), (100, "%S")] {
-                let bx = 356.4 + k as f32;
-                fb.fill_rect(bx as i32, 266, 44, 33, [255, 153, 153, 255]);
-                fb.border_rect(bx as i32, 266, 44, 33, [0, 0, 0, 255]);
+                let bx = 357.4 + k as f32;
+                fb.stroke_fill_rect(bx, 267.0, 42.0, 31.0, 2.0, [0, 0, 0, 255], [255, 153, 153, 255]);
                 self.draw_text_bold(fb, (bx + 3.0) as i32, 271, 20.0, BLACK, lab);
             }
-            // button state art (cont396): hover/press = pure red (1217) over baked up (1215 light red)
+            // button state art (cont396): hover/press = pure red (1217) over up (1215)
             for k in [0i32, 50, 100] {
-                let bx = 356.4 + k as f32;
-                let hov = self.mouse.0 >= bx && self.mouse.0 < bx + 44.0 && self.mouse.1 >= 266.0 && self.mouse.1 < 299.0;
-                if hov { fb.fill_button_face(bx as i32, 266, 44, 33, [255, 0, 0, 255]); } // cont396: face recolor keeps baked outline/label
+                let bx = 357.4 + k as f32;
+                let hov = self.mouse.0 >= bx && self.mouse.0 < bx + 42.0 && self.mouse.1 >= 267.0 && self.mouse.1 < 298.0;
+                if hov { fb.fill_button_face((bx - 1.0) as i32, 266, 44, 33, [255, 0, 0, 255]); } // cont396: face recolor keeps outline/label
             }
         }
         if skills { self.render_skillstat(sim, pack, fb, zones); } else { self.render_stats(sim, fb); }
@@ -820,14 +894,17 @@ impl Renderer {
         // SWF 1363 frame2 REMOVES skillmain entirely; our pack bg bakes frame1
         // (skills) art statically. Erase its full extent first (cont641 #3):
         // panel slab abs (25.5,39.5)-(213.5,270.5) + tabs (26,13)-(215,41).
-        fb.fill_rect(26, 13, 189, 258, WHITE);
-        // Panel 1334/1352 (cont680): path (-0.5,-0.4) 186x171 (279 tall ascended) rel1363,
-        // 1px black stroke centered on edge. Ref gray ink bbox sprite x1..184 y1..169.
-        {
-            let ph = if asc { 279.0 } else { 171.0 };
-            fb.fill_rrect(25.0, 12.0, 188.0, ph + 2.0, 0.5, [0, 0, 0, 255]); // stroke outer (path +-0.5)
-            fb.fill_rect(27, 14, 184, if asc { 277 } else { 169 }, [232, 232, 232, 255]); // fill inside stroke
-        }
+        // cont682: erase starts x25 - the baked slab's AA left-border column
+        // (x25, y13..270 in pack frame_2) survived x26 and hung below the
+        // stats panel bottom stroke as a gray bleed line (FFDec frame2: white).
+        fb.fill_rect(25, 13, 190, 258, WHITE);
+        // Panel 1334/1352 (cont680 paths, cont683 raster): path rel1363
+        // (0,0.1) 185x170 (1352: 185x278) -> abs (26,13.1); 1px stroke.
+        // Drawn with analytic area coverage (stroke_fill_rect) - same raster
+        // model as the baked skills slab (1238), so both borders look alike.
+        // (Was: integer fill_rrect outer (25,12,188xh+2) + hard fill_rect -
+        // ~1px off on every edge and a hard 2px black edge at fractional path.)
+        fb.stroke_fill_rect(26.0, 13.1, 185.0, if asc { 278.0 } else { 170.0 }, 1.0, [0, 0, 0, 255], [232, 232, 232, 255]);
         // Label pills 1335 (cont680): 8 rounded rects r=3 rel1363 x8..48 (ATTACK 8..58),
         // y bands 7.05..25.05 +20k; pink fill, 1px black stroke. Gray gaps show between.
         for &(py, pw) in &[(7.05f32, 40.0f32), (27.0, 40.0), (47.0, 50.0), (67.0, 40.0), (87.0, 40.0), (107.0, 40.0), (127.0, 40.0), (147.0, 40.0)] {
@@ -886,6 +963,20 @@ impl Renderer {
         // Grid frame = save.skilltab (1..6), NOT unlocked count. Cells 32x32 per SWF buttons.
         let tab = sim.save.skilltab.clamp(1, 6);
         self.blit(fb, pack, "skillgrid", tab - 1, 32.5, 52.5, 1.0, false, 1.0); // integer dest (26,40): 1:1 texel path, no area blur (cont641 #4)
+        // cont684: skillgrid sprite (FFDec export) carries a hard 1px pure-black
+        // frame that overwrites the soft analytic slab border (1238, path abs
+        // (26,40) 187x230) baked in pack frame_2 - visible as a hard black core
+        // inside the AA edge. Restore the border ring from pack frame_2 pixels
+        // (ground truth) over the sprite's frame columns/rows.
+        if let Some(bg) = pack.frame(2) {
+            let bw = W as usize;
+            let copy_px = |fb: &mut Framebuffer, x: u32, y: u32| {
+                let s = (y as usize * bw + x as usize) * 4;
+                if s + 4 <= bg.len() && s + 4 <= fb.pixels.len() { fb.pixels[s..s + 4].copy_from_slice(&bg[s..s + 4]); }
+            };
+            for y in 39..271u32 { copy_px(fb, 25, y); copy_px(fb, 26, y); copy_px(fb, 212, y); copy_px(fb, 213, y); }
+            for x in 25..214u32 { copy_px(fb, x, 39); copy_px(fb, x, 40); copy_px(fb, x, 269); copy_px(fb, x, 270); }
+        }
         // spleft 1240 rel1331 (34,185) => abs (66,237)
         self.draw_field(fb, 66.0, 237.0, 14.0, BLACK, &format!("Skill points: {}", as_i(sim.save.skillpoints)), 0, 97, Some([153, 153, 153, 255])); // textw97 (cont641) // erase baked initialText "Skill Points: 90" in skillgrid export (cont480)
         for (n, cx, cy) in skill_cells_for_tab(tab).iter() {
@@ -1219,8 +1310,9 @@ impl Renderer {
         Self::zone(zones, 582.8, 139.95, 49.0, 32.6, UiAction::ToggleOops, "oops-toggle");
         // toggle sprite frames: 1532 dmggfx f1=on(true)/f2=off; 1527 oops f1=on(true)/f2=off; place scale .6487.
         // Pack bg bakes frame1-state toggles: white-out rects first (bg there is plain white).
-        fb.fill_rect(582, 60, 50, 34, WHITE);
-        fb.fill_rect(582, 139, 50, 34, WHITE);
+        // cont685: erase full baked ink bbox (was (582,60,50,34): AA ring at row59/col581 survived)
+        fb.fill_rect(581, 59, 52, 36, WHITE);
+        fb.fill_rect(581, 138, 52, 36, WHITE);
         self.blit(fb, pack, if s.dmggfx { "toggle_dmg_f1" } else { "toggle_dmg_f2" }, 0, 582.8, 60.55, 0.6487, false, 1.0);
         self.blit(fb, pack, if s.oops { "toggle_oops_f1" } else { "toggle_oops_f2" }, 0, 582.8, 139.95, 0.6487, false, 1.0);
         Self::zone(zones, 457.95, 237.25, 90.0, 33.0, UiAction::OpenPanel(Panel::Menu), "back"); // btn1482 hit 90x33 @-1,-1, place abs (458.95,238.25)
@@ -1253,8 +1345,11 @@ impl Renderer {
                 let yc = if hov(321.8, 156.45) { if dn { [0u8, 153, 0] } else { [102, 255, 102] } } else { [0, 255, 0] }; // 1631 states 1627/1629/1630
                 (nc, yc)
             };
-            fb.fill_rect(8, 157, 309, 42, [nc[0], nc[1], nc[2], 255]);
-            fb.fill_rect(324, 158, 309, 42, [yc[0], yc[1], yc[2], 255]);
+            // cont685: shapes 1621/1627 path 305x38, 4px stroke (lineW80), black
+            // outline; analytic coverage at true fractional places (was hard
+            // fill_rect with no border at all).
+            fb.stroke_fill_rect(7.85, 157.45, 305.0, 38.0, 4.0, [0, 0, 0, 255], [nc[0], nc[1], nc[2], 255]);
+            fb.stroke_fill_rect(323.8, 158.45, 305.0, 38.0, 4.0, [0, 0, 0, 255], [yc[0], yc[1], yc[2], 255]);
             self.draw_text_wrapped(fb, 27, 168, 13.0, BLACK, "I want to keep my four gajillion BP and 164,817% EXP and one million DEX", 271);
             self.draw_text_wrapped(fb, 350, 168, 13.0, BLACK, "Sure, I'll reset myself to 200 total BP", 271);
             Self::zone(zones, 5.85, 155.45, 309.0, 42.0, UiAction::AscendNagNo, "nag-no"); // shape1621 bounds (-2,-2,307,40) => 309x42; place abs (7.85,157.45)
@@ -1329,7 +1424,7 @@ impl Renderer {
         let earned = (0..4).filter(|&i| s.badgx[i]).count();
         self.draw_field_b(fb, 19.4, 273.3, 20.0, [255, 0, 0], &format!("You've earned {} secret badges so far.", earned), 1, 451, Some(WHITE)); // 1615 textw450.55
         // scrollsphere: script positions _y = 54 + offset*118/badgepages (1603). Patch baked ball (white bg there).
-        fb.fill_rect(589, 40, 36, 48, WHITE); // full baked ball ink bbox (589..624, 40..87) incl. top outline
+        fb.fill_rect(589, 39, 36, 49, WHITE); // cont685: baked ball ink starts y39 (was y40: top arc survived) // full baked ball ink bbox (589..624, 40..87) incl. top outline
         let pages = sim.sbadge_pages().max(1) as f32; // frame11: floor((highbadge-1)/7), ++ if 0; offset 0 whenever pages<=0 so divisor guard is inert
         let sy = 54.0 + off as f32 * 118.0 / pages;
         self.blit(fb, pack, "sphere", 0, 588.6, sy - 1.25, 1.15, false, 1.0); // pack crop is tight 30px ink of 34.5px shape 1601 @(-1.25,-1.25) rel1603@(591,sy): scale 34.5/30 to restore bounds
@@ -1349,7 +1444,7 @@ impl Renderer {
                     let seen = sim.badge_seen_snap.get(["x1", "x2", "x3", "x4"][idx]).copied().unwrap_or(false);
                     // 1600 f2/f3: full-card bg shape 1593 navy(0,0,101)/red(204,0,20) at alpha192 over white; no black field rects
                     let bgc = if seen { [64, 64, 140, 255] } else { [217, 64, 79, 255] };
-                    fb.fill_rect(cx, cy, 262, 60, bgc);
+                    fb.fill_rect_cov(cx as f32 - 5.7, cy as f32 - 6.3, 275.5, 64.0, bgc); // cont685: shape1256 scaled true geometry (was fitted hard 262x60)
                     self.blit(fb, pack, if seen { "badgeicon" } else { "badgeicon3" }, 0, cx as f32 - 0.7, cy as f32 - 1.3, 1.0, false, 1.0); // pack art already at display size (gold ink 23px @rect(5,6)); lands gold at rel (3.3,1.7) like SWF 1593@0.5
                     self.draw_field_b(fb, cx as f32 + 39.0, cy as f32 - 1.35, 14.0, [255, 255, 255], &format!("#{} - {}", ["x1", "x2", "x3", "x4"][idx], b.name), 0, 220, None); // 1597 place (39,-1.35) fh14 bold (cont681)
                     // 1595/1596 DefineText wordWrap=false: single line, overflow runs off-card (SWF verbatim)
@@ -1371,7 +1466,7 @@ impl Renderer {
         for k in 1..=86 { if s.badge(&k.to_string()) { earned += 1; } } // howmanybadges=86 loop; text still says 83 (SWF verbatim)
         self.draw_field_b(fb, 19.4, 273.3, 20.0, [255, 204, 0], &format!("You've earned {} of 83 badges so far.", earned), 1, 451, Some(WHITE)); // 1606 (cont470; was "out of")
         // scrollsphere: script positions _y = 54 + offset*118/badgepages (1603 sprite, page_txt inside).
-        fb.fill_rect(589, 40, 36, 48, WHITE); // erase baked ball: full ink bbox (589..624, 40..87) on white bg
+        fb.fill_rect(589, 39, 36, 49, WHITE); // cont685: baked ball ink starts y39 (was y40: top arc survived) // erase baked ball: full ink bbox (589..624, 40..87) on white bg
         let pages = sim.badge_pages().max(1) as f32;
         let sy = 54.0 + off as f32 * 118.0 / pages;
         self.blit(fb, pack, "sphere", 0, 588.6, sy - 1.25, 1.15, false, 1.0); // pack crop is tight 30px ink of 34.5px shape 1601 @(-1.25,-1.25) rel1603@(591,sy): scale 34.5/30 to restore bounds
@@ -1392,7 +1487,7 @@ impl Renderer {
                 if has {
                     let seen = sim.badge_seen_snap.get(b.key).copied().unwrap_or(false);
                     let bgc = if seen { [64, 64, 140, 255] } else { [217, 64, 79, 255] }; // 1593 alpha192 navy/red over white
-                    fb.fill_rect(cx, cy, 262, 60, bgc);
+                    fb.fill_rect_cov(cx as f32 - 5.7, cy as f32 - 6.3, 275.5, 64.0, bgc); // cont685: shape1256 scaled true geometry (was fitted hard 262x60)
                     self.blit(fb, pack, if seen { "badgeicon" } else { "badgeicon3" }, 0, cx as f32 - 0.7, cy as f32 - 1.3, 1.0, false, 1.0); // pack art at display size; gold ink lands rel (3.3,1.7) (SWF 1593@0.5 ink)
                     self.draw_field_b(fb, cx as f32 + 39.0, cy as f32 - 1.35, 14.0, [255, 255, 255], &format!("#{} - {}", bid, b.name), 0, 220, None); // 1594 place (39,-1.35) fh14 bold (cont681)
                     // 1595/1596 DefineText wordWrap=false: single line, overflow runs off-card (SWF verbatim)
@@ -1595,22 +1690,26 @@ impl Renderer {
             for d in &sim.dmgnums { draw_damage_hi(self, fb, pack, d.x as f32 + 1.0, d.y as f32 - 1.0, &format!("{}", as_i(d.value)), d.crit && s.sk(2) > 0.0); } // 1410 abs offset (cont660)
         }
         let atf = if sim.specmult <= 1.0 { 0usize } else if sim.specmult <= 1.25 { 1 } else if sim.specmult <= 1.5 { 2 } else if sim.specmult <= 1.75 { 3 } else { 4 };
-        self.blit(fb, pack, "arrowtype", atf, 153.0, 29.0, 1.0, false, 1.0); // 1414 abs (153.3,29.05)
+        self.blit(fb, pack, "arrowtype", atf, 153.3, 29.05, 1.0, false, 1.0); // 1414 abs (153.3,29.05) (cont685: was integer-snapped)
         if atf > 0 { self.draw_field_b(fb, 175.3, 47.0, 12.0, BLACK, &format!("{}", as_i(sim.specarrow)), 2, 26, None); } // 1413 xmin5.9: text-left=place+7.9, textw26
         let sta = if sim.wantshot > 0 { 0.5 } else { 1.0 };
         let show_st = if sim.wantshot > 0 { sim.wantshot } else { sim.shottype }; // 1443 keyPress: icon shows pending skill dimmed
-        self.blit(fb, pack, "shottype", (show_st.clamp(1, 14) - 1) as usize, 205.0, 28.0, 1.0, false, sta); // 1415 abs (205.35,28.05)
+        self.blit(fb, pack, "shottype", (show_st.clamp(1, 14) - 1) as usize, 205.35, 28.05, 1.0, false, sta); // 1415 abs (205.35,28.05) (cont685: was integer-snapped)
         self.draw_field(fb, 249.85, 35.1, 16.0, BLACK, &format!("{}", as_i(sim.killcount.max(0.0))), 0, 100, None); // 1416 edit field abs (249.85,35.1) fh16 (cont681; was draw_text ascent-baseline)
         self.blit(fb, pack, "marker_now", 0, sim.mnow as f32 + 1.0, 260.0, 1.0, false, 1.0); // abs (cont660)
         fb.blit_cxform(pack, pack.rect("marker_now", 0), sim.mend as f32 + 1.0, 260.0, [0, 0, 0], [255, 0, 0]); // mend abs (cont660)
         fb.blit_cxform(pack, pack.rect("marker_now", 0), sim.mstart as f32 + 1.0, 260.0, [0, 0, 0], [0, 0, 255]); // mstart abs (cont660)
-        fb.fill_rect(153, 64, 87, 16, [102, 153, 153, 255]); // mpbar scale .7466: 116x21 -> 87x16 at abs (153.3,64.15)
+        // cont685: mpbar analytic (sprite1424 scale .7466/.7469 at abs (153.3,64.15);
+        // bg 1419 fill-only, fill 1421 blue, border 1423 stroke 2px*.747=1.49).
+        // (Was hard fill_rects; baked frame3 fringe showed around them.)
+        fb.fill_rect_cov(153.3, 64.15, 86.6, 15.68, [102, 153, 153, 255]);
         let mpf = if s.mp > 0.0 { sim.mpout / s.mp } else { 0.0 };
         // SWF _xscale is unclamped: negative mpout mirrors the fill left of the
         // bar (no mask on 1424); >1 overshoots right. Match both (cont607).
-        let fw = (87.0 * mpf) as i32;
-        if fw >= 0 { fb.fill_rect(153, 64, fw.min(87), 16, [0, 0, 255, 255]); }
-        else { fb.fill_rect(153 + fw, 64, -fw, 16, [0, 0, 255, 255]); }
+        let fw = (86.6 * mpf) as f32;
+        if fw >= 0.0 { fb.fill_rect_cov(153.3, 64.15, fw.min(86.6), 15.68, [0, 0, 255, 255]); }
+        else { fb.fill_rect_cov(153.3 + fw, 64.15, -fw, 15.68, [0, 0, 255, 255]); }
+        fb.stroke_rect_cov(153.3, 64.15, 86.6, 15.68, 1.49, [0, 0, 0, 255]);
         // fill_mc plain blue (0,0,255), no CXFORM in 1424
         self.draw_field(fb, 159.3, 64.5, 12.0, [255, 255, 255], &format!("{}/{}", as_i(sim.mpout), as_i(s.mp)), 1, 75, None); // 1422 abs (159.3,64.5) (cont654)
         if sim.bossfight {
@@ -1618,11 +1717,12 @@ impl Renderer {
                 // hpbar_mc 1429 frame2 at (335.4,6.0) scale (.7466,.7448): bg 1425 400x24 RGB(158,97,97);
                 // fill 1420 red scaled (3.448,1.143)=400x24, script _xscale=40000*hp/(maxhp*116) (fraction of 400);
                 // border 1428 black stroke 2 (20 twips) around 400x24; hp_txt rel (62,1.9), bossname rel (122.5,26)
-                fb.fill_rect(335, 6, 299, 18, [158, 97, 97, 255]);
+                // cont685: analytic - abs (336.4,5.0) 298.6x17.9 (1429 scale
+                // .7466/.7448 of 400x24), stroke 2px*.747=1.49 (1425/1428).
+                fb.fill_rect_cov(336.4, 5.0, 298.6, 17.9, [158, 97, 97, 255]);
                 let f = if maxhp > 0.0 { (hp / maxhp).clamp(0.0, 1.0) } else { 0.0 };
-                fb.fill_rect(335, 6, (299.0 * f) as i32, 18, [255, 0, 0, 255]);
-                fb.fill_rect(335, 6, 299, 1, [0, 0, 0, 255]); fb.fill_rect(335, 23, 299, 1, [0, 0, 0, 255]);
-                fb.fill_rect(335, 6, 1, 18, [0, 0, 0, 255]); fb.fill_rect(633, 6, 1, 18, [0, 0, 0, 255]);
+                fb.fill_rect_cov(336.4, 5.0, (298.6 * f) as f32, 17.9, [255, 0, 0, 255]);
+                fb.stroke_rect_cov(336.4, 5.0, 298.6, 17.9, 1.49, [0, 0, 0, 255]);
                 let hp_txt = if sim.boss_present() { hs_core::save::fmt_as2(hp) } else { "undefined".to_string() };
                 self.draw_field_b(fb, 382.0, 7.0, 13.0, [255, 255, 255], &format!("{}/{}", hp_txt, hs_core::save::fmt_as2(maxhp)), 1, 206, None); // 1426 textw275.5*.7466=205.7
                 self.draw_field_b(fb, 427.0, 25.0, 13.0, BLACK, &sim.spawna.boss, 2, 206, Some(WHITE)); // 1427 textw275.5*.7466=205.7
@@ -1641,9 +1741,11 @@ impl Renderer {
             }
         }
         // expbar_mc 1436 @(5,5): bg 1433 300x21 (0,153,0); fill width = 300*fakexp/exptnl; exp_txt rel(19,2) w258 fh16 a2
-        fb.fill_rect(6, 4, 261, 18, [0, 153, 0, 255]);
-        let efillw = if s.exptnl > 0.0 { (261.0 * sim.fakexp / s.exptnl).clamp(0.0, 261.0) } else { 0.0 };
-        fb.fill_rect(6, 4, efillw as i32, 18, [0, 255, 0, 255]); // fill_mc CXFORM green-add -> (0,255,0) on (0,153,0) bg
+        // cont685: analytic - sprite1436 scale .8713 at abs (6,4): bg 1433
+        // 300x21 -> 261.4x18.3, stroke 2px*.8713=1.74 (bg shape's own).
+        fb.stroke_fill_rect(6.0, 4.0, 261.4, 18.3, 1.74, [0, 0, 0, 255], [0, 153, 0, 255]);
+        let efillw = if s.exptnl > 0.0 { (261.4 * sim.fakexp / s.exptnl).clamp(0.0, 261.4) as f32 } else { 0.0 };
+        fb.fill_rect_cov(6.0, 4.0, efillw, 18.3, [0, 255, 0, 255]); // fill sprite over bg (depth order); CXFORM green-add -> (0,255,0)
         self.draw_field(fb, 22.6, 5.7, 16.0, BLACK, &format!("{}/{}", as_i(s.exptotal), as_i(s.exptnl)), 1, 221, None); // 1434 abs box (cont654/660)
         self.draw_text_bold(fb, 8, 5, 18.0, BLACK, &format!("LV.{}", as_i(s.level))); // 1437 edit field abs place (7,4.4) fh18: baseline placeY+fh (cont681; was ascent-baseline 2px high)
         if !sim.combo_display.is_empty() {
@@ -2059,13 +2161,81 @@ mod tests {
         let i = ((100u32 * fb.w + 150) * 4) as usize;
         assert_eq!(&fb.pixels[i..i + 3], &[232, 232, 232], "stats panel interior");
         { let c = px(50, 29); assert!(c[0] > 180 && c[1] < 80 && c[2] > 80, "stats pill interior must be pink-ish, got {c:?}"); }
-        // cont680 gates: 1px black panel border + per-row pills with gray gaps.
-        assert_eq!(px(100, 13), [0, 0, 0], "panel top border must be black");
-        assert_eq!(px(26, 100), [0, 0, 0], "panel left border must be black");
+        // cont680/cont683/cont684 gates: 1px panel border, analytic coverage,
+        // SWF paint order (fill path, stroke band over) at fractional path
+        // (26,13.1): top y12=153 y13=94; left x25=128 x26=116. (cont683 painted
+        // fill over stroke: y13=154/x26=180 - too light, borders looked thin.)
+        assert_eq!(px(100, 12), [153, 153, 153], "panel top stroke AA row");
+        assert_eq!(px(100, 13), [94, 94, 94], "panel top stroke/fill transition row");
+        assert_eq!(px(25, 100), [128, 128, 128], "panel left stroke AA column");
+        assert_eq!(px(26, 100), [116, 116, 116], "panel left stroke/fill transition column");
+        // cont682 gate: baked slab AA left-border column x25 below the stats
+        // panel bottom stroke (y183) must be erased too - it hung as a gray
+        // bleed line (FFDec frame2 x25 is white there).
+        for y in 184..271u32 { assert_eq!(px(25, y), [255, 255, 255], "x25 bleed survivor at y{y}"); } // cont683: stroke outer ends y183.6
         assert_ne!(px(40, 13 + 26), [204, 0, 102], "gap row between pills must not be pink (rel y26)");
         assert_eq!(px(40, 13 + 16), [204, 0, 102], "pill 1 interior (rel y16)");
         // pill top stroke: rel y7 (path top 7.05) is black at pill x-center
         { let c = px(45, 13 + 7); assert!(c[0] < 150 && c[1] < 60, "pill top edge must be stroke-darkened AA boundary, got {c:?}"); }
+        // cont684 gate (skills side): slab border ring restored from pack
+        // after skillgrid blit - no hard black core from the sprite frame.
+        {
+            let mut save2 = hs_core::Save::default();
+            save2.lastver = 122.0; save2.skillpage = true;
+            let sim2 = hs_core::Sim::new(save2);
+            let mut fb2 = Framebuffer::new();
+            r.render(&sim2, &pack, Panel::Menu, 0, &mut fb2);
+            let px2 = |x: u32, y: u32| -> [u8; 3] { let i = ((y * fb2.w + x) * 4) as usize; [fb2.pixels[i], fb2.pixels[i + 1], fb2.pixels[i + 2]] };
+            assert_eq!(px2(25, 100), [127, 127, 127], "skills slab left AA column (pack value)");
+            assert_eq!(px2(26, 100), [38, 38, 38], "skills slab left stroke core (pack value, not sprite 0)");
+            assert_eq!(px2(212, 100), [76, 76, 76], "skills slab right stroke core");
+            assert_eq!(px2(100, 269), [72, 72, 72], "skills slab bottom stroke core");
+        }
+    }
+    #[test]
+    fn pattern_audit_cont685_gates() {
+        // cont685: hard-rect sites vs SWF analytic shapes - scoredisp 2px stroke,
+        // toggle erase bbox, nag 4px stroke, badge card true width.
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let px3 = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] { let i = ((y * fb.w + x) * 4) as usize; [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]] };
+        // scoredisp (dynascoretype): path (357.4,267) 42x31 sw2 -> corner AA soft, interior pink
+        {
+            let mut save = hs_core::Save::default();
+            save.lastver = 122.0; save.skillpage = false; save.dynascoretype = true; save.level = 50.0;
+            let sim = hs_core::Sim::new(save);
+            let mut fb = Framebuffer::new();
+            r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+            let c = px3(&fb, 370, 280);
+            assert!(c[0] > 200 && c[1] > 100 && c[1] < 200, "scoredisp interior light-red, got {c:?}");
+            let corner = px3(&fb, 356, 266);
+            assert!(corner[0] > 60, "scoredisp corner must be AA-soft (not hard black), got {corner:?}"); // measured 102: ~60% stroke cov at corner px
+            let edge = px3(&fb, 357, 280);
+            assert!(edge[0] < 200, "scoredisp left stroke must be darkened, got {edge:?}");
+        }
+        // toggle erase: col581 left of toggle art must be white (baked fringe erased)
+        {
+            let sim = hs_core::Sim::new(hs_core::Save::default());
+            let mut fb = Framebuffer::new();
+            r.render(&sim, &pack, Panel::Options, 0, &mut fb);
+            assert_eq!(px3(&fb, 581, 70), [255, 255, 255], "toggle left fringe erased");
+            assert_eq!(px3(&fb, 581, 150), [255, 255, 255], "toggle2 left fringe erased");
+        }
+        // nag page4 buttons: 4px stroke analytic - corner soft, interior red/green
+        {
+            let mut sim = hs_core::Sim::new(hs_core::Save::default());
+            sim.nag_page = 4;
+            let mut fb = Framebuffer::new();
+            r.render(&sim, &pack, Panel::AscendNag, 0, &mut fb);
+            // interior points clear of the wrapped labels (drawn at y168)
+            assert_eq!(px3(&fb, 60, 160), [255, 0, 0], "nag NO interior red");
+            assert_eq!(px3(&fb, 480, 192), [0, 255, 0], "nag YES interior green");
+            assert_eq!(px3(&fb, 300, 165), [255, 0, 0], "nag NO interior red (right)");
+            // outer edge AA (115 top / 217 left), solid core inside: analytic 4px stroke
+            assert_eq!(px3(&fb, 100, 155), [115, 115, 115], "nag top edge AA row");
+            assert_eq!(px3(&fb, 5, 175), [217, 217, 217], "nag left edge AA column");
+            assert_eq!(px3(&fb, 100, 157), [0, 0, 0], "nag stroke core");
+        }
     }
     #[test]
     fn edit_field_baseline_is_place_plus_fontheight() {

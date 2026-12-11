@@ -4289,3 +4289,69 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   DefineText labels (stats 1336-43/1354-58 with xOffsets applied cont680,
   scoredisp labels) whose yOffsets ~= ascent already, plus tests and the
   unused skill_row helper. Suites: 60 core + 32 render + 1 assets.
+- Continuation 681 (2026-12-11): quality casing + page-wide alignment audit.
+  Quality word now always uppercase (1533 load overwrites initialText "High"
+  with _root._quality before first paint). Audit rendered 19 states and
+  compared ink bands vs FFDec frames region-by-region: after cont680
+  baselines match within 0-1px on every panel; residual bottom deltas are
+  content (comma/word descenders in FFDec initialTexts). 18 edit-text sites
+  still on draw_text ascent baseline (combat LV/combo/killcount/Points,
+  popup, badge cards, damagelo) converted to draw_field at true SWF places.
+  Quality word-vs-label 2px offset is SWF-intrinsic (yOff 18 vs fh 20).
+  Also: docs/HANDOFF_OPTIMIZATION.md written (external optimization handoff,
+  18 hotspots w/ file:line). Repo had NO git history: initialized, build
+  output ignored, committed 7fd8883. Suites 60+32+1 green; artifacts rebuilt.
+- Continuation 682 (2026-12-11): USER DEFECT - skills border bleed into stats.
+  Stats erase started at x26; baked skills slab AA left-border column x25
+  (pack frame_2, y13..270) survived and hung below the stats panel bottom
+  stroke (y183) as a gray line. FFDec frame2 x25 is white below y74.
+  Erase now x25 w190. Gate extended in hub_stats_replaces_skills_art
+  (x25 white y185..271; y184 is the panel bottom stroke row itself).
+  Also: dump_panels hub_skills shot rendered stats duplicate (skillpage=
+  false for all shots) - harness now flips skillpage=true after hub_missions
+  so skills sub-view is actually dumped (skills grid verified visually).
+  Suites 60+32+1 green; artifacts rebuilt.
+- Continuation 683 (2026-12-11): USER DEFECT - stats/skills borders look different.
+  Yes: skills slab (shape 1238) comes from pack SVG bake = true analytic area
+  coverage; stats panel was code-drawn (integer fill_rrect outer (25,12,188x173)
+  via center-sampled SDF + hard fill_rect(27,14,184,169)) = hard 2px black edge
+  ~1px off on every side. SWF 1334 path records: start (185,170.1), edges
+  -185/-170/+185/+170 => path rel1363 (0,0.1) 185x170, abs (26,13.1) 185x170;
+  1352: 185x278. Added Framebuffer::stroke_fill_rect (exact area coverage:
+  stroke band = outer(path+-0.5) - inner(path inset .5), fill = inner; same
+  raster model as SVG bake). Stats now drawn at true path. Verified pixels:
+  left x25=128 x26=180; top y12=153 y13=154; right x210=180 x211=128; bottom
+  y182=200 y183=102; corners soft. Gates updated (cont680 hard-0 asserts ->
+  analytic values; cont682 bleed window y184..271). Suites 60+32+1 green.
+- Continuation 684 (2026-12-11): USER DEFECT - border lines still different size.
+  Two causes, both measured against analytic model + pack ground truth:
+  (#1 stats too light) cont683 stroke_fill_rect composited fill OVER stroke;
+  SWF order is fill-path then stroke-band-over. Fixed: fill cov = full path,
+  then band. Stats edges now: left 128/116, top 153/94, right 116/128,
+  bottom 139/101 (exact model match). (#2 skills hard core) skillgrid sprite
+  (FFDec export, 242x231) has a pure-black 1px frame; blitted 1:1 at (26,40)
+  it overwrote the soft analytic slab border baked in frame_2 (x26 was 0 vs
+  pack 38). Fix: after grid blit, restore border ring (x25/26/212/213,
+  y39..271; y39/40/269/270, x25..214) from pack.frame(2) pixels.
+  Place chains verified: stats 1375@(18,-46)+1363@(8,59)+1334@(0,0) =>
+  abs (26,13); skills 1363->1333@(59,117) scaleY .9998474, 1333->1331@(-53,-78),
+  1331->1238@(0,0), path (-6,-12)+187x230 => abs (26,40). Gates updated both
+  sides. Suites 60+32+1 green; artifacts rebuilt.
+- Continuation 685 (2026-12-11): USER REQUEST - audit whole UI for cont682-684
+  pattern (code-drawn hard edges vs SWF analytic shapes; erase survivors).
+  CONFIRMED + FIXED: (#1 scoredisp) hard fill_rect+1px border -> analytic 2px
+  stroke (shape1215 lineW40) at true path (357.4,267) 42x31. (#2 nag buttons)
+  borderless hard fill_rect -> analytic 4px stroke (1621/1627 lineW80) at
+  (7.85,157.45)/(323.8,158.45) 305x38. (#3 combat bars) mp/exp/hp hard rects ->
+  analytic bg/fill/border at scaled true geometry (mp (153.3,64.15) 86.6x15.7
+  sw1.49 via 1423; exp (6,4) 261.4x18.3 sw1.74 via 1433; hp (336.4,5.0)
+  298.6x17.9 sw1.49 via 1428). (#4 badge card bg) fitted hard 262x60 ->
+  analytic cov at true geometry shape1256 scaled (1.514,0.696) 275.5x64 rel
+  (-5.7,-6.3) (both badge panels). (#5 toggle erase) ring survived row59/
+  col581 -> erase ink bbox (581,59,52,36)/(581,138,52,36). (#6 sphere erase)
+  ink y39 vs erase y40 -> y39 h49 (both badge panels). (#7 shottype/arrowtype
+  blit dest integer-snapped -> true fractional (205.35,28.05)/(153.3,29.05)).
+  Helpers: stroke_fill_rect sw param; fill_rect_cov; stroke_rect_cov.
+  CLEAN (verified): badge/results/nag erase rings (0 survivors), alloc hover
+  (fill_button_face over baked), intro/hub baked buttons, results medal.
+  Gates: pattern_audit_cont685_gates. Suites 60+33+1 green; artifacts rebuilt.

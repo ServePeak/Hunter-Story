@@ -28,6 +28,7 @@ fn main() {
         let _ = r.render(&sim, &pack, panel, 0, &mut fb);
         write_png(&fb.pixels, &format!("/tmp/panels/{name}.rgba"));
         eprintln!("wrote {name}");
+        if name == "hub_missions" { sim.save.skillpage = true; } // cont682: hub_skills must render skills sub-view (was stats duplicate)
     }
     // interactive states: skill hover cell, options picking, shop buy hover, badges scrolled
     {
