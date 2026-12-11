@@ -4400,3 +4400,22 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   quantized glyph phases. Suites 60+36+1 green. All 25 reference .rgba hashes
   byte-identical. Artifacts rebuilt (app codesigned/verified, PE, web, Android
   .so + signed APK with android_main export verified, iOS cargo check OK).
+- Continuation 688 (2026-12-11): PROFILER + MEASURED before/after (opt cont686-687).
+  Added crates/hs-render/examples/profile_bench.rs (stable APIs only, n=30
+  medians, --release, same file run on b4e9121 worktree vs HEAD) and upgraded
+  HS_PROFILE: value = output path appends 1 JSON line/sec; HS_PROFILE_OVERLAY=1
+  draws last window top-left (drawn after timing). Live idle check: before
+  binary has no HS_PROFILE (pre-dates harness) so idle counts use headless
+  scenario model: before rendered+uploaded every presented frame (768,000 B
+  copy ~38us CPU-side memcpy proxy at 60/120Hz = 46.1/92.2 MB/s); after live:
+  0 renders/s, 0 uploads/s, ~31 skipped/s on intro idle.
+  BENCH (i7-8750H, macOS 15.8.1, release opt3+ThinLTO vs before opt2):
+  pack_load 145.6ms -> 86.4ms (1.69x); renderer_new 287.9us -> 0.3us (FontArc);
+  render_static(Menu) 38.43ms -> 10.32ms (3.72x); render_combat 19.69ms ->
+  5.11ms (3.86x); tick_combat ~0.2us both; save_serialize 8.2us -> 5.7us;
+  upload memcpy proxy 38.4us -> 44.9us (noise, not a GPU upload).
+  RSS after pack only: 110,641,152 -> 81,760,256 B (-28,880,896 B,
+  -27.5 MiB; includes eager 17-frame decode removal + font dedup; allocator
+  retention makes end-of-bench RSS noisy, not used).
+  hs-app binary: 9.7M before -> 8.9M after unstripped; stripped 8.2M -> 8.0M
+  (-0.2M). upload_full/scenarios are CPU memcpy proxies, not wgpu queue time.

@@ -77,21 +77,48 @@ struct Prof {
     saves: u64,
     skipped: u64,
     window_start: Option<Instant>,
+    // cont688: HS_PROFILE=<path> appends one JSON line/sec for tooling;
+    // HS_PROFILE_OVERLAY=1 draws the last window as on-screen text.
+    log_path: Option<String>,
+    overlay: bool,
+    last_line: String,
 }
 impl Prof {
-    fn new() -> Self { Self { on: std::env::var_os("HS_PROFILE").is_some(), ..Default::default() } }
+    fn new() -> Self {
+        let v = std::env::var("HS_PROFILE").ok();
+        let on = v.is_some();
+        // valueless/1/true -> stderr only; any other value is a file path
+        let log_path = v.filter(|x| !x.is_empty() && x != "1" && x != "true");
+        let overlay = std::env::var_os("HS_PROFILE_OVERLAY").is_some();
+        Self { on, log_path, overlay, ..Default::default() }
+    }
     fn maybe_log(&mut self) {
         if !self.on { return; }
         let now = Instant::now();
         let start = match self.window_start { Some(s) => s, None => { self.window_start = Some(now); return; } };
         if (now - start).as_secs_f64() < 1.0 { return; }
-        eprintln!("[HS_PROFILE] tick {:.2}ms x{} | render {:.2}ms x{} | upload {:.2}ms x{} | save {:.2}ms x{} | skipped {}",
+        let line = format!("[HS_PROFILE] tick {:.2}ms x{} | render {:.2}ms x{} | upload {:.2}ms x{} | save {:.2}ms x{} | skipped {}",
             self.tick_ms / (self.ticks.max(1) as f64), self.ticks,
             self.render_ms / (self.renders.max(1) as f64), self.renders,
             self.upload_ms / (self.uploads.max(1) as f64), self.uploads,
             self.save_ms / (self.saves.max(1) as f64), self.saves,
             self.skipped);
-        *self = Self { on: true, window_start: Some(now), ..Default::default() };
+        eprintln!("{line}");
+        self.last_line = line;
+        if let Some(path) = self.log_path.clone() {
+            let j = format!("{{\"tick_us\":{:.1},\"ticks\":{},\"render_us\":{:.1},\"renders\":{},\"upload_us\":{:.1},\"uploads\":{},\"save_us\":{:.1},\"saves\":{},\"skipped\":{}}}",
+                self.tick_ms * 1000.0 / (self.ticks.max(1) as f64), self.ticks,
+                self.render_ms * 1000.0 / (self.renders.max(1) as f64), self.renders,
+                self.upload_ms * 1000.0 / (self.uploads.max(1) as f64), self.uploads,
+                self.save_ms * 1000.0 / (self.saves.max(1) as f64), self.saves,
+                self.skipped);
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(f, "{j}");
+            }
+        }
+        let keep = (self.log_path.clone(), self.overlay, self.last_line.clone());
+        *self = Self { on: true, log_path: keep.0, overlay: keep.1, last_line: keep.2, window_start: Some(now), ..Default::default() };
     }
 }
 
@@ -587,6 +614,13 @@ impl ApplicationHandler for App {
                     let popup_flipped = self.sim.note_popup_hover(match hs_render::hit_test(&self.zones, self.mouse.0 as f32, self.mouse.1 as f32) { Some(UiAction::SpendSkill(n, _)) => Some(n), _ => None });
                     if popup_flipped { self.scene_dirty = true; } // one settling render (latch flipped after render)
                     if let Some(t) = t0 { self.prof.render_ms += t.elapsed().as_secs_f64() * 1000.0; self.prof.renders += 1; }
+                    // cont688: optional on-screen profiler overlay (top-left, debug red).
+                    // Drawn AFTER timing so overlay cost is not in render_ms; it only
+                    // marks the fb (real upload below carries it). Off by default.
+                    if self.prof.overlay && !self.prof.last_line.is_empty() {
+                        let txt = self.prof.last_line.clone();
+                        self.renderer.draw_text(&mut self.fb, 4, 4, 10.0, [255, 80, 80], &txt);
+                    }
                     // Hover cursor: pointer over any clickable zone (cont641 #9).
                     let hov = hs_render::hit_test(&self.zones, self.mouse.0 as f32, self.mouse.1 as f32).is_some();
                     if hov != self.cursor_pointer {
