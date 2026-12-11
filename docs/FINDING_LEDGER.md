@@ -5208,3 +5208,180 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   consumable; per-frame TextureView alloc is driver-side noise),
   seamless: glyph-cache segmented eviction (LOOP8 note; cache is pure,
   clear-all hitch unmeasured on device).
+- Continuation 791 (2026-12-11): R1/R7 IMPLEMENTATION + R2-R6 research
+  (HANDOFF_DEEP_RESEARCH.md §8). BEFORE (HEAD 71cfbcb): tests 99 green
+  (61+37+1), 25 .rgba hashes captured (/tmp/r1_before_hashes.txt), bench
+  med-of-medians n=30 x3 runs: pack_load 70.2ms, render_intro 64.4ms,
+  render_options 20.0ms, render_static 6.92ms, render_combat 4.28ms,
+  render_badges 7.18ms, RSS-after-pack ~76.5MB.
+  COST PROBES (throwaway examples, deleted after): rect(name) 70ns vs
+  rect_by_id 10ns -> R5 hash share ~2.6us/render (<0.05%) REJECTED by
+  measurement. exact11 intro blit 1.22ms vs fracX 35.2ms / fracY 36.5ms /
+  both-frac 74.0ms (in-probe means). digitkey blit_affine 421us vs int
+  blit 6us (70x). decode_png atlas ~ all of pack_load (inflate-bound).
+  R1 RESULT: naive separable candidate (wx*wy weights) NOT bit-exact:
+  3,193/5,630/4,023 differing final pixels on intro1/2/3 (first: coverage
+  0.6752968 vs 0.67528915, shoelace cancellation in clip_rect). SHIPPED
+  instead: sample_axis_aligned template sampler in blit_at_aniso
+  fallthrough (sx,sy within 1e-6 of 1.0): overlap-rect corners in
+  clip_rect emission order (oy0>fy0 -> [(ox0,oy1),(ox0,oy0),(ox1,oy0),
+  (ox1,oy1)] else [(ox0,oy0),(ox1,oy0),(ox1,oy1),(ox0,oy1)]), same
+  poly_area4 shoelace + sy-major accumulation + poly_area(corners) total.
+  Gates: weights exhaustive grid 54,766 cases 0 bad (probe); end-to-end
+  real-pack intro1/2/3 + fuzz 0 differing frames (probe); permanent test
+  axis_aligned_template_weights_exact (intro1/2/3 x 4 offsets). Digitkey
+  affine (blit_affine, genuinely rotated) NOT covered - still sample_poly.
+  R7 SHIPPED: png 0.17 -> 0.18 + zlib-rs feature (offline cache had
+  png-0.18.1 + zlib-rs-0.6.9). Atlas decode byte-identical (SHA256
+  9a3c1e826ce06ac5bb... both; workspace checksum gate 0x39c80e8e8413d9 in
+  embedded_pack_loads). Isolated decode 65ms -> 52ms; pack_load median
+  70.2 -> 64.4ms (-8%, noise bands overlap - treat as ~neutral-positive).
+  nc inflate-only: miniz 47-62ms vs zlib-rs 34ms; scalar PNG unfilter
+  (throwaway) was SLOWER than png crate (184ms) - do not hand-roll.
+  R4/R6 measured second-order: Menu warm 5.21ms vs cold-renderer 6.20ms
+  (glyph cache + layout ~1ms of Menu); exact-phase quantization (R4) and
+  ScaledFonts cross-call hoist (R6) NOT shipped - revisit only with
+  on-device traces (R9). R5 rejected (above). R8 unchanged reject.
+  R2 (separable sample_poly): error quantified by the failed R1 candidate
+  - 1.7-3.1% of sampled pixels differ in final bytes, |delta| small but
+  nonzero; owner-gated, NOT shipped.
+  R3 (Q15 continuous blend): exhaustive over all (src,dst) x aq in
+  0..=32768 (round and trunc alpha quantization): worst 0 LSB vs f32
+  blend() - bit-exact ON QUANTIZED-ALPHA SPACE. Arbitrary f32 alphas
+  quantize with <=|src-dst|*2^-16 <= 0.0039 error; boundary-crossing
+  proof for arbitrary alphas still owed. Owner-gated, NOT shipped
+  (blend() win unmeasured; call sites are glyph/rrect/sampling tails).
+  AFTER: tests 100 green (61+38+1), 25/25 hashes identical. Bench
+  med-of-medians x3: pack_load 64.4ms, render_intro 14.9ms (-77%),
+  render_options 7.97ms (-60%), render_combat 1.52ms (-64%),
+  render_badges 3.73ms (-48%), render_curiosity 0.67ms (-42%),
+  render_skills 5.19ms (-21%), render_static 5.70ms (-18%),
+  render_shop/totalstats/tick/save unchanged (noise). RSS ~73.3MB.
+  render_intro residual 14.9ms is now template sampling + fill + hash -
+  exact11 control was 1.22ms for the blit alone; remaining gap is
+  per-pixel sample_axis_aligned accumulation (unavoidable for exactness)
+  plus white fill. Next lever if wanted (owner-gated): R2 bounds above.
+- Continuation 792 (2026-12-11): INFINITE-LOOP Cycle 1. Baseline at
+  c132266 re-verified (100 tests, 25 hashes match cont791, bench x3).
+  FINDINGS: (a) blit_cxform_scaled still clipped per-pixel via
+  sample_poly on unit-scale fractional fallthrough - badgeicon frac
+  blit 801us vs template blit_at 250us (probe means); 2 such blits per
+  badge (locked/silhouette alpha87) + marker blits at scale1 coords
+  (mend/mstart integer-ish origins mostly exact11, badgeicons frac).
+  (b) Frame-cache thrash REJECTED by measurement: alternating
+  Menu/Shop renders 4.9ms < Menu-alone 5.7ms (probe); frame_into
+  alternating decode 1.79ms is user-rate panel switching only.
+  (c) Glyph-cache hasher: warm-vs-cold Menu delta ~1ms total (cont791),
+  SipHash share unisolated and small; swapping hasher = risk without
+  measured win - deferred to on-device traces (R9).
+  SHIPPED: template dispatch in blit_cxform_scaled fallthrough
+  (!flip && scale~1 within 1e-6; flip excluded - mirrored sx range
+  changes emission order, no production flip+cxform callers found).
+  Gate test cxform_template_dispatch_exact (Badges panel bytes +
+  direct frac blit determinism). Probe: cxform frac 801 -> 370us
+  (parity with blit_at template 330us).
+  VERIFY: tests 101 green (61+39+1), 25/25 hashes identical.
+  Bench med-of-medians: badges 3.74 -> 3.98ms (+6.6%, within noise;
+  probe-isolated blit win did not move panel median - machine variance
+  dominates at this scale; honest null at panel level). All other
+  scenarios within noise (+/-20% run spread this session; machine
+  thermally loaded from back-to-back benches). RSS unchanged class.
+  Artifacts not rebuilt this cycle (panel-level null; rebuild with
+  cycle-2 changes if any ship).
+- Continuation 793 (2026-12-11): INFINITE-LOOP Cycle 2 (find-only +
+  measured rejects; no code change). Baseline cont792 verified by
+  hashes (25/25 vs cont791 set after cycle-1 commit).
+  FINDINGS:
+  (a) Rotated/affine clip templates REJECTED: enumerating clip_rect
+  emission over rotated footprints (6 angles x 4 centers) gives 17
+  distinct (inside-corner-mask, vertex-count) combos in 106 texels,
+  incl. cn=3..6 for the same mask - emission order depends on edge-
+  crossing sequence, not just corner masks. An exact template set
+  would need as many cases as the clip itself. sample_poly stays
+  for blit_rotated_cx/blit_affine. Measured costs (probe means):
+  arrow rotated 144-208us/blit (rot 0..45deg), digitkey affine
+  shear 490us (x6 keys ~3ms of Options ~9ms). Accepted exactness
+  price; revisit only with a proof-carrying order derivation.
+  (b) Parallel pack_load REJECTED: atlas decode 62ms of 74ms load
+  (84%, single-stream zlib inflate is serial); fonts 0.6ms, manifest
+  negligible. Only lever is format change (raw embed +39MB binary);
+  not justified. Revisit if pack ever regenerates as multi-stream.
+  (c) Shell upload copies: NONE FOUND - native write_texture takes
+  the dirty-band slice directly (hs-app:473-486), web
+  ImageData::new_with_u8_clamped_array_and_sh borrows fb.pixels
+  (hs-web:230). Already zero-copy.
+  (d) Hoisting rotated-corner offsets (ex*c+ey*s) in
+  blit_rotated_cx/blit_affine REJECTED without proof: (dx+ex)*c vs
+  dx*c+ex*c differ in f32 rounding in general; not bit-exact.
+  VERIFY: no code changed; tests/hashes still at cont792 state
+  (101 green, 25/25). cont792 artifacts (mac/win) predate cycle-1
+  cxform change - REBUILD PENDING with next shipping cycle.
+  LOOP CONTINUES: next angles queued - shell event-loop/present
+  costs (HS_PROFILE on hardware), save_serialize at scale, sim tick
+  under max entities, glyph-miss outline cost share, web ImageData
+  dirty-rect fallback frequency, Android frame-decode hitch on
+  device (R9).
+- Continuation 794 (2026-12-11): INFINITE-LOOP Cycle 3 (find-only;
+  no code change). Baseline f180b21: 101 tests green (verified
+  cont792; tree clean at cycle start).
+  STRESS MEASUREMENTS (probe, throwaway): tick_combat ~0.1-0.2us
+  (bench) - sim is not a cost center at any reachable scale;
+  save_serialize stress save 7.7us; Skills cold first render
+  1221us vs warm 953us (glyph outline cache fill ~270us once);
+  Badges cold 1461us. Real shell HS_PROFILE=1 (8s, intro idle):
+  0 renders/s, 0 uploads/s, ~30 skipped/s; first render 17.27ms
+  (intro template path), upload 1.41ms once. Gating confirmed live.
+  REJECTS: (a) hoist bbox products in arrow_shape_hit_trig -
+  exact but tick total is 0.2us; unmeasurable, churn not justified.
+  (b) sim allocation sites (missionid/keyconfig to_string,
+  format! in shot activation) are event-rate (fire/spawn/mission),
+  not per-tick - tick loop itself is allocation-free via scratch
+  (cont789). (c) glyph-miss outline cost is one-time cache fill.
+  VERIFY: no code changed this cycle. mac/win REBUILT (pending
+  since cont792): see artifact notes below.
+  LOOP CONTINUES.
+- Continuation 795 (2026-12-11): INFINITE-LOOP Cycle 4. Baseline
+  cb69958 (cont794), tests 101 green at cycle start (cont792 run).
+  FIND: draw_field_slot recomputed as_scaled(slot,size).ascent()
+  twice per field (dy + per-line baseline_y) - pure function of
+  slot+size. SHIPPED: single hoisted `ascent` local (exact).
+  OTHER ANGLES measured/rejected: web blit() ImageData construction
+  wraps full buffer by design (browser copies; dirty-rect win is
+  compositing-side already taken, cont686/789) - no zero-copy web
+  upload exists in the platform API surface used. App event loop:
+  about_to_wait WaitUntil + scene_dirty gating verified in source
+  and live HS_PROFILE (cont794) - no redundant redraws found.
+  Results-path render 1.03ms (probe) - unremarkable vs combat.
+  VERIFY: tests 101 green, 25/25 hashes identical. Bench: first
+  after-run INVALID (machine saturated: load avg 26, OrbStack+qemu;
+  all scenarios +130-530% incl. untouched tick/upload proxies).
+  Quiet rerun (still load ~20): medians within +/-13% noise band;
+  ascent hoist effect below noise floor as expected (as_scaled is
+  ~ns). Accepted as exact micro-win with null panel delta.
+  mac/win rebuilt with this cycle's code.
+  LOOP CONTINUES: next angles - on-device traces (R9, needs
+  hardware), glyph-cache eviction stalls under HS_PROFILE,
+  sample_poly alpha==0 texel early-out share in rotated blits,
+  sim dmg_stack HashMap with i64 keys (small maps, event-rate).
+- Continuation 796 (2026-12-11): INFINITE-LOOP Cycle 5. Baseline
+  9730e9a (cont795), 101 tests.
+  MEASURED: glyph eviction - alternating-save Menu stress 6.52ms vs
+  steady 6.16ms (+6%, noise): 20k-entry clear-all never stalls in
+  practice; segmented eviction REJECTED. Alpha==0 texel share:
+  arrow 72.7%, digitkey 71.2%, greensnail 49.8%, hunter 82.6%.
+  SHIPPED: alpha==0 early-out in sample_poly (bounds+alpha read
+  before clip; contributes exact 0.0 to all accumulators - terms
+  non-negative so no signed-zero divergence) and in
+  sample_axis_aligned (post-shoelace skip of accumulation).
+  Isolated blits (probe means, same machine): rotated arrow 17deg
+  171->91us, 45deg 208->99us; digitkey affine 490->211us (~2x).
+  VERIFY: tests 101 green, 25/25 hashes identical.
+  BENCH CAVEAT: profile_bench panel deltas this session are
+  CONTAMINATED by machine load swings (load avg 20-31 from
+  unrelated OrbStack/qemu tenants; pack_load -24% and static -73%
+  with no load-path change prove it). Trust isolated-blit ratios;
+  panel numbers to be re-baselined on a quiet machine.
+  REJECTS: dmg_stack HashMap<i64> (tiny, event-rate); hub
+  mid.to_string() x10/render (<1us); font clone fallbacks in
+  Renderer::new are cold paths only (arcs hit in built packs).
+  LOOP CONTINUES.

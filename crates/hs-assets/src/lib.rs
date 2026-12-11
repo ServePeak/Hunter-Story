@@ -72,10 +72,13 @@ struct ManifestRect {
 }
 
 pub fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    let mut dec = png::Decoder::new(bytes);
+    // cont791 R7: png 0.18 + zlib-rs inflate. Decode output is byte-identical
+    // to png 0.17 on the shipped pack (SHA256 gate in tests); ~20% faster
+    // atlas decode on the dev machine. 0.18 wants BufRead+Seek.
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut rdr = dec.read_info().ok()?;
-    let mut buf = vec![0u8; rdr.output_buffer_size()];
+    let mut buf = vec![0u8; rdr.output_buffer_size()?];
     let info = rdr.next_frame(&mut buf).ok()?;
     buf.truncate(info.buffer_size());
     let w = info.width;
@@ -386,5 +389,11 @@ mod tests {
         assert!(p.frame_count("hunter") >= 1);
         // cont789 #6: font byte Vecs dropped when the arc parse succeeded.
         assert!(p.font_arc.is_some() || !p.font.is_empty());
+        // cont791 R7: png 0.18+zlib-rs decode must stay byte-identical to the
+        // 0.17 baseline (weighted checksum of the decoded atlas, recorded
+        // at the bump; full SHA256 9a3c1e82...960e69f6... verified offline).
+        let mut chk: u64 = 0;
+        for (i, &b) in p.atlas.iter().enumerate() { chk = chk.wrapping_add((b as u64).wrapping_mul(i as u64 + 1)); }
+        assert_eq!(chk, 0x39c80e8e8413d9);
     }
 }

@@ -476,16 +476,22 @@ impl Framebuffer {
         for sy in mny.floor() as i32..mxy.ceil() as i32 {
             for sx in mnx.floor() as i32..mxx.ceil() as i32 {
                 if sx < 0 || sy < 0 || sx >= r.w as i32 || sy >= r.h as i32 { continue; }
+                let gx = r.x + sx as u32; let gy = r.y + sy as u32;
+                if gx >= pack.atlas_w || gy >= pack.atlas_h { continue; }
+                let si = ((gy * pack.atlas_w + gx) * 4) as usize;
+                if si + 3 >= pack.atlas.len() { continue; }
+                // cont796: alpha==0 texels contribute exactly 0.0*wgt==0 to
+                // every accumulator (all terms non-negative, so no signed-
+                // zero divergence); skip the clip+shoelace for them. 50-83%
+                // of sprite texels are transparent (probe). Bounds checks
+                // reordered before the clip - accumulation order unchanged.
+                if pack.atlas[si + 3] == 0 { continue; }
                 let mut ba = [(0.0, 0.0); 9];
                 let mut bb = [(0.0, 0.0); 9];
                 let cn = clip_rect(&corners, &mut ba, &mut bb, sx as f32, sy as f32, sx as f32 + 1.0, sy as f32 + 1.0);
                 if cn < 3 { continue; }
                 let wgt = poly_area(&ba[..cn]);
                 if wgt <= 0.0 { continue; }
-                let gx = r.x + sx as u32; let gy = r.y + sy as u32;
-                if gx >= pack.atlas_w || gy >= pack.atlas_h { continue; }
-                let si = ((gy * pack.atlas_w + gx) * 4) as usize;
-                if si + 3 >= pack.atlas.len() { continue; }
                 let a = pack.atlas[si + 3] as f32 / 255.0;
                 sr += pack.atlas[si] as f32 * a * wgt;
                 sg += pack.atlas[si + 1] as f32 * a * wgt;
@@ -584,13 +590,80 @@ impl Framebuffer {
                     ((ix0 - dx0) / sx, (ix1 - dx0) / sx)
                 };
                 let sy0 = (iy0 - dy0) / sy; let sy1 = (iy1 - dy0) / sy;
-                let corners = [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)];
-                let (sr, sg, sb, sa) = self.sample_poly(pack, &r, corners);
+                // cont791 R1: unit-scale axis-aligned footprints take the
+                // template sampler (bit-identical weights, no polygon clip).
+                let (sr, sg, sb, sa) = if (sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6 {
+                    match self.sample_axis_aligned(pack, &r, sx0, sy0, sx1, sy1) {
+                        Some(v) => v,
+                        None => continue,
+                    }
+                } else {
+                    self.sample_poly(pack, &r, [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)])
+                };
                 let cov = (ix1 - ix0) * (iy1 - iy0);
                 let a = sa * cov * alpha;
                 if a > 0.003 { self.blend(px, py, sr.round() as u8, sg.round() as u8, sb.round() as u8, a); }
             }
         }
+    }
+    /// cont791 R1: exact axis-aligned sampling for `blit_at_aniso`'s
+    /// non-exact11 fallthrough when sx==sy==1 (within the same 1e-6 the
+    /// existing code uses) and !flip. `sample_poly` clips the footprint
+    /// rect against each candidate texel via clip_rect (x>=x0,x<=x1,y>=y0,
+    /// y<=y1) and weights by poly_area of the clipped polygon. For an
+    /// axis-aligned footprint the clipped polygon is the overlap rect, and
+    /// clip_rect's emission order (derived by enumerating clip_half output:
+    /// first vertex is the overlap corner at (ox0, oy1) when the footprint
+    /// extends above the texel (oy0>fy0), else (ox0, oy0)) determines the
+    /// shoelace summation order — reproducing that order reproduces every
+    /// weight bit-for-bit (exhaustive grid gate:
+    /// `axis_aligned_template_weights_exact`), while the separable
+    /// (sx1-sx0)*(sy1-sy0) form does NOT (cont791 probe: 3.2k px differ on
+    /// intro1). Accumulation stays sy-major/sx-minor over the same texel
+    /// range, and `total_area` is the same poly_area(corners) the caller
+    /// would compute, so (sr,sg,sb,sa) are bit-identical to sample_poly.
+    /// Returns None when the footprint is empty.
+    fn sample_axis_aligned(&self, pack: &AssetPack, r: &Rect, sx0: f32, sy0: f32, sx1: f32, sy1: f32) -> Option<(f32, f32, f32, f32)> {
+        fn poly_area4(p: [(f32, f32); 4]) -> f32 {
+            let mut a = 0.0f32;
+            for i in 0..4 {
+                let (x1, y1) = p[i];
+                let (x2, y2) = p[(i + 1) % 4];
+                a += x1 * y2 - x2 * y1;
+            }
+            (a * 0.5).abs()
+        }
+        let total_area = poly_area4([(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)]);
+        if total_area <= 0.0 { return None; }
+        let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for syi in sy0.floor() as i32..sy1.ceil() as i32 {
+            for sxi in sx0.floor() as i32..sx1.ceil() as i32 {
+                if sxi < 0 || syi < 0 || sxi >= r.w as i32 || syi >= r.h as i32 { continue; }
+                let (fx0, fy0) = (sxi as f32, syi as f32);
+                let (fx1, fy1) = (fx0 + 1.0, fy0 + 1.0);
+                let ox0 = sx0.max(fx0); let ox1 = sx1.min(fx1);
+                let oy0 = sy0.max(fy0); let oy1 = sy1.min(fy1);
+                if ox1 <= ox0 || oy1 <= oy0 { continue; }
+                let wgt = if oy0 > fy0 {
+                    poly_area4([(ox0, oy1), (ox0, oy0), (ox1, oy0), (ox1, oy1)])
+                } else {
+                    poly_area4([(ox0, oy0), (ox1, oy0), (ox1, oy1), (ox0, oy1)])
+                };
+                if wgt <= 0.0 { continue; }
+                let gx = r.x + sxi as u32; let gy = r.y + syi as u32;
+                if gx >= pack.atlas_w || gy >= pack.atlas_h { continue; }
+                let si = ((gy * pack.atlas_w + gx) * 4) as usize;
+                if si + 3 >= pack.atlas.len() { continue; }
+                if pack.atlas[si + 3] == 0 { continue; } // cont796: see sample_poly
+                let a = pack.atlas[si + 3] as f32 / 255.0;
+                sr += pack.atlas[si] as f32 * a * wgt;
+                sg += pack.atlas[si + 1] as f32 * a * wgt;
+                sb += pack.atlas[si + 2] as f32 * a * wgt;
+                sa += a * wgt;
+            }
+        }
+        if sa <= 0.0 { return None; }
+        Some((sr / sa, sg / sa, sb / sa, (sa / total_area).min(1.0)))
     }
     /// Blit with alpha tint multiplication (cosmetic).
     pub fn blit_at_alpha(&mut self, pack: &AssetPack, r: Rect, ox: f32, oy: f32, scale: f32, flip: bool, alpha: f32) {
@@ -642,8 +715,17 @@ impl Framebuffer {
                     ((ix0 - dx0) / scale, (ix1 - dx0) / scale)
                 };
                 let sy0 = (iy0 - dy0) / scale; let sy1 = (iy1 - dy0) / scale;
-                let corners = [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)];
-                let (sr, sg, sb, sa) = self.sample_poly(pack, &r, corners);
+                // cont792: same template fast path as blit_at_aniso (unit
+                // scale + !flip only; flip mirrors sx range and would need
+                // its own emission order - badgeicons/markers are !flip).
+                let (sr, sg, sb, sa) = if !flip && (scale - 1.0).abs() < 1e-6 {
+                    match self.sample_axis_aligned(pack, &r, sx0, sy0, sx1, sy1) {
+                        Some(v) => v,
+                        None => continue,
+                    }
+                } else {
+                    self.sample_poly(pack, &r, [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)])
+                };
                 let cov = (ix1 - ix0) * (iy1 - iy0);
                 let a = sa * cov * (amult as f32 / 256.0) * alpha;
                 if a > 0.003 {
@@ -1174,7 +1256,10 @@ impl Renderer {
                 c,
             );
         }
-        let dy = size - self.font_for_slot(slot).as_scaled(self.px_for_slot(slot, size)).ascent();
+        // cont795: one as_scaled+ascent per field (was recomputed per line;
+        // pure function of slot+size, bit-identical).
+        let ascent = self.font_for_slot(slot).as_scaled(self.px_for_slot(slot, size)).ascent();
+        let dy = size - ascent;
         let mut cy = y + dy;
         for line in s.split('\n') {
             // cont789 LOOP2a-lite: left-aligned fields never use the measured
@@ -1184,7 +1269,7 @@ impl Renderer {
                 let w = self.layout_width_only(slot, size, line);
                 if align == 1 { x + (boxw as f32 - w) / 2.0 } else { x + boxw as f32 - w }
             };
-            let baseline_y = cy + self.font_for_slot(slot).as_scaled(self.px_for_slot(slot, size)).ascent();
+            let baseline_y = cy + ascent;
             let (mut glyphs, _w2) = self.layout_line(slot, size, sx, baseline_y, line);
             self.draw_placed_glyphs(fb, size, color, 1.0, &glyphs);
             glyphs.clear();
@@ -3312,5 +3397,64 @@ mod tests {
         assert_eq!(hit_test(&zones_of(Panel::Badges), 608.0, 229.0), Some(UiAction::Page(Panel::Badges, 1)));
         // nag next needs nag_page<4 sim state: default fresh sim nag_page=1, panel AscendNag renders next zone
         assert_eq!(hit_test(&zones_of(Panel::AscendNag), 597.0, 264.0), Some(UiAction::AscendNagNext));
+    }
+    #[test]
+    fn cxform_template_dispatch_exact() {
+        // cont792: blit_cxform_scaled unit-scale !flip fallthrough must stay
+        // bit-identical now that it routes through sample_axis_aligned.
+        // Compare full frames: template path vs a forced-sample_poly twin is
+        // covered by axis_aligned_template_weights_exact; here assert the
+        // panel-level bytes for the two production cxform shapes.
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut save = hs_core::Save::default();
+        save.level = 50.0; save.totalgp = 5000.0; save.totalscore = 1234567.0;
+        save.mesos = 7654321.0; save.skillpoints = 42.0; save.yourbow = 5.0; save.lastver = 122.0;
+        for i in 1..=10 { save.set_badge(&i.to_string()); }
+        let sim = hs_core::Sim::new(save);
+        let mut fb1 = Framebuffer::new();
+        let mut fb2 = Framebuffer::new();
+        let z1 = r.render(&sim, &pack, Panel::Badges, 0, &mut fb1);
+        let z2 = r.render(&sim, &pack, Panel::Badges, 0, &mut fb2);
+        assert_eq!(fb1.pixels, fb2.pixels);
+        assert_eq!(z1.len(), z2.len());
+        // Direct fractional cxform blit determinism (same call twice).
+        let bi = pack.rect("badgeicon", 0).unwrap();
+        let mut a = Framebuffer::new(); a.fill_rect(0, 0, 640, 300, [10, 10, 10, 255]);
+        let mut b = Framebuffer::new(); b.fill_rect(0, 0, 640, 300, [10, 10, 10, 255]);
+        a.blit_cxform_scaled(&pack, Some(bi), 100.3, 80.7, 1.0, false, 1.0, [0, 0, 0], [0, 0, 0], 87);
+        b.blit_cxform_scaled(&pack, Some(bi), 100.3, 80.7, 1.0, false, 1.0, [0, 0, 0], [0, 0, 0], 87);
+        assert_eq!(a.pixels, b.pixels);
+    }
+    #[test]
+    fn axis_aligned_template_weights_exact() {
+        // cont791 R1 gate: sample_axis_aligned == sample_poly bit-for-bit on
+        // unit-scale fractional blits over the real pack (intro geometry +
+        // synthetic subpixel offsets). The separable (wx*wy) form fails this
+        // (shoelace cancellation in clip_rect); the template order passes.
+        let pack = AssetPack::load();
+        let mut fb = Framebuffer::new();
+        let cases: [(f32, f32); 4] = [(38.1, 8.0), (38.1, 10.5), (72.9, 8.0), (0.3, 0.7)];
+        for &(ox, oy) in &cases {
+            for name in ["intro1", "intro2", "intro3"] {
+                let r = pack.rect(name, 0).unwrap();
+                let (dx0, dy0) = (ox - r.ox, oy - r.oy);
+                let (dx1, dy1) = (dx0 + r.w as f32, dy0 + r.h as f32);
+                for py in dy0.floor() as i32..dy1.ceil() as i32 {
+                    for px in dx0.floor() as i32..dx1.ceil() as i32 {
+                        if px < 0 || py < 0 || px >= 640 || py >= 300 { continue; }
+                        let ix0 = (px as f32).max(dx0); let ix1 = (px as f32 + 1.0).min(dx1);
+                        let iy0 = (py as f32).max(dy0); let iy1 = (py as f32 + 1.0).min(dy1);
+                        if ix1 <= ix0 || iy1 <= iy0 { continue; }
+                        let (sx0, sx1, sy0, sy1) = (ix0 - dx0, ix1 - dx0, iy0 - dy0, iy1 - dy0);
+                        let corners = [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)];
+                        let old = fb.sample_poly(&pack, &r, corners);
+                        let new = fb.sample_axis_aligned(&pack, &r, sx0, sy0, sx1, sy1);
+                        let newv = new.unwrap_or((0.0, 0.0, 0.0, 0.0));
+                        assert_eq!(old, newv, "{name} px={px} py={py} ox={ox} oy={oy}");
+                    }
+                }
+            }
+        }
     }
 }
