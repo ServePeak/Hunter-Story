@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy (native + wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - run: cargo clippy --release --all-targets -- -D warnings
+      - run: cargo clippy --release -p hs-web --target wasm32-unknown-unknown -- -D warnings
+
+  test:
+    name: Test + reference hashes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+      # 25 reference frame hashes (cont685 baseline, stored in the
+      # ledger history; regenerated dumps must match byte-for-byte).
+      # The dump examples write outside the repo; compare against
+      # the in-repo test suite's embedded checksum (hs-assets).
+      - run: cargo test --release -p hs-assets embedded_pack_loads

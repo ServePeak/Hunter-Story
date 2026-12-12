@@ -119,6 +119,33 @@ impl Zone {
 }
 
 /// Action of the topmost zone containing (x,y), if any.
+/// Letterbox fit of the 640x300 stage into a (cw, ch) viewport:
+/// returns (scale, offset_x, offset_y) centering the stage.
+/// Shared by both shells (cont922): native caches the result per
+/// resize, web recomputes per pointer event from its rect cache.
+pub fn letterbox_fit(cw: f64, ch: f64) -> (f64, f64, f64) {
+    let scale = (cw / W as f64).min(ch / H as f64);
+    (
+        (scale),
+        (cw - W as f64 * scale) / 2.0,
+        (ch - H as f64 * scale) / 2.0,
+    )
+}
+/// Map viewport point (px, py) to stage coordinates given a
+/// letterbox fit and an extra top-left offset (CSS borders on web;
+/// zero on native windows).
+pub fn letterbox_to_game(
+    px: f64,
+    py: f64,
+    scale: f64,
+    ox: f64,
+    oy: f64,
+    extra_x: f64,
+    extra_y: f64,
+) -> (f64, f64) {
+    ((px - extra_x - ox) / scale, (py - extra_y - oy) / scale)
+}
+
 pub fn hit_test(zones: &[Zone], x: f32, y: f32) -> Option<UiAction> {
     for z in zones.iter().rev() {
         if z.hit(x, y) {

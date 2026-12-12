@@ -1216,4 +1216,22 @@ mod partial_load_tests {
         assert_eq!(s.skilltab, 1); // field fn default
         assert!(s.badges.is_empty());
     }
+
+    #[test]
+    fn pure_helpers_match_swf_literals() {
+        // cont924 cycle6: pin the small pure helpers (defaults, r0, outside_text).
+        assert_eq!(default_skilltab(), 1);
+        assert_eq!(default_quality(), 2);
+        assert_eq!(r0(2.4), "2");
+        assert_eq!(r0(2.5), "3"); // f64::round: half away from zero
+        assert_eq!(r0(-2.5), "-3");
+        assert_eq!(r0(0.0), "0");
+        assert_eq!(outside_text(1), "14% chance of making new friends");
+        assert_eq!(outside_text(9), "+1 Life");
+        assert_eq!(outside_text(10), "</hunterstory>");
+        assert_eq!(outside_text(11), "<hunterstory>");
+        assert_eq!(outside_text(0), "");
+        assert_eq!(outside_text(12), "");
+        assert_eq!(outside_text(-7), "");
+    }
 }

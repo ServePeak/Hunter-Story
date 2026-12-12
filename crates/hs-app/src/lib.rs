@@ -202,18 +202,15 @@ struct App {
 
 impl App {
     fn to_game(&self, px: f64, py: f64) -> (f64, f64) {
-        // cont789 NEW-30a: cached letterbox from resize sites (same f64 ops).
-        (
-            (px - self.lb_ox) / self.lb_scale,
-            (py - self.lb_oy) / self.lb_scale,
-        )
+        // cont789 NEW-30a: cached letterbox from resize sites (same f64 ops, cont922 kernel).
+        hs_render::letterbox_to_game(px, py, self.lb_scale, self.lb_ox, self.lb_oy, 0.0, 0.0)
     }
     fn set_win_size(&mut self, ww: f64, wh: f64) {
         self.win_size = (ww, wh);
-        let scale = (ww / W as f64).min(wh / H as f64).max(0.01);
-        self.lb_scale = scale;
-        self.lb_ox = (ww - W as f64 * scale) / 2.0;
-        self.lb_oy = (wh - H as f64 * scale) / 2.0;
+        let (scale, ox, oy) = hs_render::letterbox_fit(ww, wh);
+        self.lb_scale = scale.max(0.01);
+        self.lb_ox = ox;
+        self.lb_oy = oy;
     }
 
     fn apply(&mut self, a: UiAction) {

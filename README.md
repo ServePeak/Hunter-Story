@@ -7,9 +7,9 @@ winit/wgpu + wasm + Android shells over the shared core.
 
 ## Status
 
-- **101 tests green**, 25 reference frame hashes byte-identical
+- **104 tests green**, 25 reference frame hashes byte-identical
   through every optimization round (see `docs/FINDING_LEDGER.md`,
-  cont1–911 — the canonical decision record).
+  cont1–924 — the canonical decision record).
 - Ships for macOS (Intel), Windows, Android, and Web. iOS compiles
   (`aarch64-apple-ios` check) but full link requires Xcode.
 - Performance: menu/combat renders ~1–2 ms on a 2018 laptop CPU,
@@ -53,8 +53,9 @@ cargo check -p hs-app --target aarch64-apple-ios                 # iOS (check on
 
 ## Regenerating assets
 
-Asset generation is deterministic (verified byte-identical regen,
-cont814/815):
+Asset generation is deterministic (verified byte-identical regen
+for the data/mask generators, cont814/815; FFDec dump regen
+verified cont917):
 
 ```bash
 tools/fetch_ffdec.sh        # optional: FFDec toolchain + dumps (gitignored; regenerates analysis/ffdec_*/scripts)

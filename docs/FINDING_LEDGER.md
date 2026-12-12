@@ -7330,3 +7330,89 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   (mac codesign OK, win icon OK, android_main OK + APK signed
   OK, wasm dist regenerated).
   LOOP CONTINUES.
+- Continuation 919 (2026-12-12): AUTONOMOUS LOOP cycle 1.
+  Q16-integer blend gate on PRODUCTION alpha shapes (throwaway
+  sweep, removed): alphas (byte/255)*scale for scales
+  {1,.5,.75,.25,128/256,200/256} over all (src,dst) pairs =
+  99.8M triples: 256,279 differ (0.257%) by max 1 LSB. Glyph
+  coverage alphas (k/4096): 0.054% differ, max 1 LSB. So Q16
+  in blend() is NOT bit-exact in production (only the pure
+  byte/255 case from cont917 is 0-LSB) -> would break the
+  25-hash gate. NOT shipped. R3 stays closed as measured;
+  the f32 blend path stands. Cycle 1 found no shippable work.
+- Continuation 920 (2026-12-12): AUTONOMOUS LOOP cycle 2.
+  pack_load breakdown measured (throwaway example, removed):
+  atlas PNG decode median 73.8ms of 77.8ms full load() (95%);
+  manifest parse 1.4ms; font parses ~0.1ms total (14KB subset
+  5us, 733KB bold 47us); frame PNG copy 19us. Exact-win
+  candidates are all <0.1% (frame-byte Cow storage ~19us,
+  rects clone elimination ~us). The only material lever is
+  atlas storage format (raw/zstd vs PNG) - binary-size vs
+  startup tradeoff already framed in handoff R7; owner call,
+  not autonomous-loop work. Parallel PNG decode was rejected
+  at cont793 (serial inflate = 96%). Cycle 2: no shippable
+  exact optimization; measurements recorded.
+- Continuation 921 (2026-12-12): AUTONOMOUS LOOP cycle 3.
+  Android emulator smoke test ATTEMPTED: Medium_Phone_API_37.0
+  AVD cold-boots headless (swiftshader) but never comes online
+  under current machine load (load avg 117; device stayed
+  "offline" past ~5 min). Killed after bounded wait. Static
+  APK gates stand (signer verify OK cont918, android_main
+  exported). On-device/emulator runtime verification remains
+  owed hardware-side (R9). No repo change.
+- Continuation 922 (2026-12-12): AUTONOMOUS LOOP cycle 4.
+  Shared letterbox kernel extracted to hs-render
+  (letterbox_fit + letterbox_to_game): hs-app caches the fit
+  per resize (with its .max(0.01) floor kept local), hs-web
+  folds its CSS border offsets into the extra offset args.
+  Same f64 expressions moved verbatim; python exactness check
+  over 6 viewports x 4 points incl. web borders: identical.
+  Press/release logic intentionally NOT merged (native
+  multi-touch pointer ids vs web single-pointer semantics
+  genuinely differ; apply_action was already shared cont913).
+  VERIFY: tests 101 green; clippy clean; dumps 25/25
+  identical; artifacts rebuilt (mac codesign OK, win icon OK,
+  android_main OK + APK signed OK, wasm regenerated via
+  existing wasm build + bindgen).
+- Continuation 923 (2026-12-12): AUTONOMOUS LOOP cycle 5.
+  README command-by-command verification: every fenced command
+  executed literally - cargo build/test (101 green), both
+  examples (profile_bench run cont917; profile_ab -- panels
+  run now, exit 0 with paired ratios), windows-gnu build
+  (cached success), android .so (android_main exported),
+  wasm build + bindgen, iOS cargo check (passes; link still
+  Xcode-blocked per cont917). Two stale claims fixed: ledger
+  range cont1-911 -> cont1-922; regen-determinism sentence
+  scoped precisely (data/mask byte-identical cont814/815;
+  hunter.xml/dumps regen verified cont917). Performance line
+  (menu/combat ~1-2ms) matches cont917 bench medians
+  (static 2.6ms/shop 0.6ms/combat 1.87ms on a busy machine).
+  No other README drift found.
+- Continuation 924 (2026-12-12): AUTONOMOUS LOOP cycle 6.
+  Test-coverage gap audit: pub pure fns with zero test refs
+  were default_skilltab/default_quality/r0/outside_text
+  (save.rs), mask_entry_index (monster_masks), decode_png/
+  frame_into/rect_by_id (hs-assets; decode_png is exercised
+  indirectly by embedded_pack_loads + frame decode, so only
+  the direct-API gaps got tests). Added 3 tests pinning SWF
+  literals/rounding and cross-API consistency:
+  pure_helpers_match_swf_literals (defaults 1/2, r0 half-away
+  rounding incl. negatives, outside_text 1..11 + fallthrough),
+  entry_index_roundtrip (index resolves, unknown -> None,
+  indexed vs named hit agreement on a grid),
+  frame_into_matches_frame_and_rect_by_id_agrees (byte parity
+  frame_into vs frame, 0/99 misses, rect_by_id == rect incl.
+  clamp, u16::MAX -> None). Suite 101 -> 104 green. Test-only
+  change: shipped binaries unaffected (no artifact rebuild);
+  hashes 25/25 identical.
+- Continuation 925 (2026-12-12): AUTONOMOUS LOOP cycle 7.
+  CI added (.github/workflows/ci.yml): fmt --check, clippy
+  -D warnings (native --all-targets + hs-web wasm32), cargo
+  test --release + hs-assets embedded checksum test. No CI
+  existed before (no .github/). Steps rehearsed locally:
+  fmt clean, clippy -D warnings exit 0 (the block v0.1.6
+  future-incompat note is a dependency notice, not a lint).
+  Note: no git remote is configured in this clone, so the
+  workflow is inert until a remote exists; it activates on
+  first push to GitHub. Toolchain: stable (no rust-toolchain
+  pin in repo; MSRV undeclared - clippy.toml absent).

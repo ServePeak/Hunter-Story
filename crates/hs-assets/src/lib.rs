@@ -511,4 +511,23 @@ mod tests {
         }
         assert_eq!(chk, 0x2e0645e8dfca78);
     }
+
+    #[test]
+    fn frame_into_matches_frame_and_rect_by_id_agrees() {
+        // cont924 cycle6: frame_into must return frame()'s exact bytes;
+        // rect_by_id must agree with rect(name) for packed sprites.
+        let p = AssetPack::embedded();
+        let mut out = Vec::new();
+        assert!(p.frame_into(2, &mut out));
+        assert_eq!(p.frame(2).as_deref(), Some(out.as_slice()));
+        assert!(!p.frame_into(0, &mut out));
+        assert!(!p.frame_into(99, &mut out));
+        let id = p.sprite_id("hunter").expect("hunter packed");
+        let same = |a: Option<Rect>, b: Option<Rect>| {
+            a.map(|r| (r.x, r.y, r.w, r.h, r.frame)) == b.map(|r| (r.x, r.y, r.w, r.h, r.frame))
+        };
+        assert!(same(p.rect_by_id(id, 0), p.rect("hunter", 0)));
+        assert!(same(p.rect_by_id(id, 999), p.rect("hunter", 999))); // clamp parity
+        assert!(p.rect_by_id(u16::MAX, 0).is_none());
+    }
 }

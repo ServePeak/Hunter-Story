@@ -300,10 +300,8 @@ impl State {
             self.rect_cache = Some(fetch_rect(&self.canvas));
         }
         let (left, top, cw, ch, bl, bt) = self.rect_cache.unwrap();
-        let scale = (cw / W as f64).min(ch / H as f64);
-        let ox = (cw - W as f64 * scale) / 2.0;
-        let oy = (ch - H as f64 * scale) / 2.0;
-        ((cx - left - bl - ox) / scale, (cy - top - bt - oy) / scale)
+        let (scale, ox, oy) = hs_render::letterbox_fit(cw, ch);
+        hs_render::letterbox_to_game(cx, cy, scale, ox, oy, left + bl, top + bt)
     }
     fn invalidate_rect(&mut self) {
         self.rect_cache = None;

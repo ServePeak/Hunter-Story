@@ -146,4 +146,22 @@ mod tests {
         assert!(!mask_hit("greensnail", 0, 500.0, 500.0));
         assert!(!mask_hit("nonexistent", 0, 0.0, 0.0));
     }
+
+    #[test]
+    fn entry_index_roundtrip() {
+        // cont924 cycle6: mask_entry_index must resolve the same dense
+        // entry mask_hit uses (index consistency between APIs).
+        let idx = mask_entry_index("greensnail").expect("greensnail in mask index");
+        let frames = mask_frames(Some(idx)).expect("frames for entry");
+        assert!(!frames.is_empty());
+        assert_eq!(mask_entry_index("no_such_monster_xyz"), None);
+        // indexed hit agrees with named hit on a coarse grid.
+        for xi in (0..43).step_by(7) {
+            for yi in (0..33).step_by(7) {
+                let named = mask_hit("greensnail", 0, xi as f64, yi as f64 - 7.0);
+                let indexed = mask_hit_indexed(Some(idx), 0, xi as f64, yi as f64 - 7.0);
+                assert_eq!(named, indexed, "index mismatch at ({xi},{yi})");
+            }
+        }
+    }
 }
