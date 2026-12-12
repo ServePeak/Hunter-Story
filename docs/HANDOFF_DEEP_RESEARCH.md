@@ -16,7 +16,7 @@ data yet** — treat rankings as hypotheses to re-measure, not facts.
 > - “No benchmark harness exists” (§10) — **false now.** `profile_bench.rs`
 >   (cont688) + cont789 per-panel scenarios + `HS_PROFILE` in both shells.
 > - `hs-app` near-duplicate `main.rs`/`lib.rs` (§3.7) — **merged in cont686.**
->   `crates/hs-app/src/main.rs` is now a 5-line wrapper over `lib.rs` (826 lines).
+>   `crates/hs-app/src/main.rs` is a 5-line wrapper over `lib.rs` (1,158 lines post-fmt, cont916).
 > - Test count 93 (§ corrected brief) — **now 99** (hs-core 61 = lib 4 + sim 51
 >   + save 5 + monster_masks 1; hs-render 37; hs-assets 1; *measured* by grep).
 > - Line counts (§2 table) — **stale.** Current `wc -l`: hs-core `sim.rs` 3087,
@@ -70,11 +70,11 @@ Six workspace crates (`Cargo.toml`, resolver 2, edition 2021;
 
 | Crate | Role | Key file:line |
 |---|---|---|
-| `hs-core` | Deterministic 30 Hz `Sim`, `Save`, data tables, monster masks | `Sim` `crates/hs-core/src/sim.rs:105`, `tick()` `sim.rs:764`, `Save` `crates/hs-core/src/save.rs:19` |
-| `hs-assets` | `AssetPack`: atlas/manifest/frames/fonts; dense `SpriteId` table | `rects_by_id`/`sprite_ids` `crates/hs-assets/src/lib.rs:33-34`, `sprite_id()` `:240`, embedded `include_bytes!` `:306-323` |
-| `hs-render` | CPU renderer `Sim` → 640×300 RGBA + click `Zone`s; `ab_glyph` text | `Framebuffer` `:114`, `Renderer` `:762`, `render_into()` `:1216`, `render()` wrapper `:1239` |
-| `hs-app` | winit+wgpu shell (desktop/macOS/Windows/Linux/iOS/Android) | `lib.rs` 826 lines (merged shells, cont686); `main.rs` 5-line wrapper |
-| `hs-web` | wasm-bindgen + canvas2d shell | dirty-band `putImageData` `crates/hs-web/src/lib.rs:225-237`, cached fn `:30` |
+| `hs-core` | Deterministic 30 Hz `Sim`, `Save`, data tables, monster masks | `Sim` `crates/hs-core/src/sim.rs:24`, `tick()` `sim.rs:951`, `Save` `crates/hs-core/src/save.rs:23` |
+| `hs-assets` | `AssetPack`: atlas/manifest/frames/fonts; dense `SpriteId` table | `rects_by_id` `crates/hs-assets/src/lib.rs:34`, `sprite_id()` `:312`, embedded `include_bytes!` `:402-405` |
+| `hs-render` | CPU renderer `Sim` → 640×300 RGBA + click `Zone`s; `ab_glyph` text | `Framebuffer` `framebuffer.rs:9`, `Renderer` `lib.rs:126`, `render_into()` `:893`, `render()` wrapper `:930` |
+| `hs-app` | winit+wgpu shell (desktop/macOS/Windows/Linux/iOS/Android) | `lib.rs` 1,158 lines (merged shells cont686, fmt cont916); `main.rs` 5-line wrapper |
+| `hs-web` | wasm-bindgen + canvas2d shell | dirty-band `putImageData` `crates/hs-web/src/lib.rs:221-246`, cached `put_fn` `:33` |
 | `hs-mobile` | 3-line cdylib shim `pub use hs_app::*` (exports `android_main`) | `crates/hs-mobile/src/lib.rs` |
 
 Dependencies are minimal: `serde`/`serde_json`, `png`, `ab_glyph`, plus

@@ -7164,3 +7164,132 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   rebuilt current (mac codesign OK, win icon OK, android_main
   OK + APK signed OK, wasm dist regenerated).
   LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 916 (2026-12-12): CLEANUP PASS 5 - history rewrite
+  + fmt (owner-authorized: "break anything, we're not in prod;
+  we have commit history, benchmark before/after").
+  SWF DOUBLE-CHECK of the cont915 pack drop (owner challenge):
+  placements from hunter.xml: whitepang(122) placed 0x anywhere;
+  realzakumarm(257) placed only inside truezakumarm(258) at
+  (-217,-255.4)px; truezakumarm placed only inside truezakum(261)
+  f1 at (87.35,-2.95)px scale ~1. No AS2 attachMovie/allocation
+  references to any of the 8 link names (duplicateMovieClip uses
+  dynamic clones of placed templates only). Ink containment:
+  arm ink matches inside the shipped truezakum f1 export at
+  ~91% (FFT correlation best offsets (0..2,35..38)px; residual =
+  body artwork overdraw + 0.9998 scale). So arms are drawn as
+  part of the parent exports in SWF and in our pack (truezakum
+  585x473 composite shipped). minfo/event/damagelo/expbar/
+  badgeunit confirmed as manually-drawn containers (placed in
+  SWF at known spots; render draws their contents analytically;
+  badgeicon crops read sprite 1600 PNGs directly at pack time).
+  Verdict: drop stands, now with SWF-level evidence.
+  HISTORY: pre-filter-repo .git backed up to
+  /tmp/hunterstory-git-backup-pre-filter-repo (712MB);
+  git-filter-repo removed tools/ffdec* (vendored zip 23.5MB +
+  jars ~20MB packed), hunter.xml, ffdec_all/ffdec_sprites/script
+  dumps, decompressed.bin from ALL history. .git 712MB -> 66MB
+  (size-pack 666MB -> 64MB). Working tree byte-identical (79
+  tracked files); all commit hashes changed (expected).
+  FMT: cargo fmt --all committed separately (cont916) - pure
+  reflow, 17 files. post-fmt: tests 101 green, clippy clean,
+  dumps 25/25 identical, artifacts rebuilt (mac codesign OK,
+  win icon OK, android_main OK + APK signed OK, wasm OK).
+  NOTE: other clones of this repo must re-clone or reset to the
+  rewritten history. iOS still needs Xcode to link (unchanged).
+  LOOP CONTINUES.
+- Continuation 917 (2026-12-12): "most of these you can do
+  yourself" audit - every allegedly-blocked item probed
+  empirically; several fixed/measured, the rest narrowed to
+  their true blocker.
+  DONE:
+  - tools/fetch_ffdec.sh FIXED + verified end-to-end-ish:
+    (a) zip has loose files (no top dir) - old script's
+    `unzip -d .` left tools/ffdec as the launcher SCRIPT file,
+    so `./ffdec/ffdec.sh` was "Not a directory" (found by
+    running it); now extracts into ffdec/. (b) hunter.xml regen
+    command was bogus (-dumpSWF is a tag listing, 746KB text);
+    correct is -swf2xml -> verified BYTE-IDENTICAL to the
+    tracked hunter.xml (2002 tags, comment-stripped identical,
+    zero diff lines). (c) script export verified (250 scripts,
+    ~6s); sprite/image/font export verified (diff -rq vs
+    existing dumps: 0 diffs, 18MB). fidelity_audit.py runs
+    clean on the regenerated xml. The regen path claimed in
+    cont911/914/915 is now real, not aspirational.
+  - profile_bench after-numbers captured (cont916 state):
+    pack_load median 242ms (n=5, noisy machine - superseded by
+    load_measure below), render_intro 34.3ms, render_options
+    15.1ms, render_badges 7.1ms, render_static 2.6ms,
+    render_combat 1.87ms, tick_combat 0.2us, upload_full
+    49us. Maxima are burst-contaminated (other cargo jobs were
+    running); medians reported only.
+  - R7 pack_load isolated measurement (throwaway example,
+    removed after): AssetPack::load() n=20 median 129-135ms,
+    min 78-92ms on this busy machine (vs ledger cont830/832
+    43-54ms quiet-machine) - load cost is real but the
+    machine-noise band is ~2x; a quiet-machine re-measure is
+    owed before any PNG-storage redesign. NOT pursued further.
+  - R6 ScaledFonts: PxScaleFont is a 2-field POD
+    (font ref + PxScale) - construction per layout call is
+    nanoseconds; the hoist question is moot at that cost.
+    Cross-call caching only matters if with_scale does font
+    table walks - it doesn't (scale.rs:248-251 plain struct).
+    R6 closed as measured-no-action.
+  - R3 EXHAUSTIVE BOUND MEASURED (throwaway sweep, 4.295e9
+    triples, removed after): Q16 integer blend vs shipped f32
+    blend: byte alphas (production case) 0 LSB over all
+    16,777,216 triples; arbitrary f32 alphas max 1 LSB,
+    0.0317% differ. Q15: byte alphas max 1 LSB 0.0101%;
+    arbitrary max 1 LSB 0.0649%. The handoff's "arbitrary-f32
+    boundary proof still owed" is now discharged for blending;
+    shipping Q16 continuous blending remains OWNER-GATED
+    (it changes the exactness class, not the error bound).
+  - Backup moved durable: /tmp/hunterstory-git-backup-... ->
+    ~/hunterstory-backups/hunterstory-git-pre-filter-repo-cont916
+    (712MB, verified present).
+  - Handoff docs refreshed: line counts everywhere (hs-app
+    lib.rs 826->1,158 post-fmt; sim.rs, save.rs, render,
+    framebuffer.rs added), key fn lines updated (Sim:24,
+    tick:951, Save:23, Framebuffer framebuffer.rs:9,
+    Renderer:126, render_into:893, sprite_id:312,
+    include_bytes:402), stale claims fixed (two-shell
+    duplication historical/cont686-merged; atlas 314 rects/
+    107 sprites; test count 101; "no glyph cache" -> exists
+    since cont686). Deep-research §8/§9 status lines for
+    R3/R6/R7 updated to cont917 measurements.
+  PROBED, STILL BLOCKED (with evidence):
+  - iOS link: no iPhoneOS.sdk anywhere on disk (only macOS
+    SDKs 14/15.x under CommandLineTools); xcrun iphoneos
+    errors. aarch64-apple-ios target installed; cargo check
+    passes. Needs Xcode.app - cannot be conjured.
+  - winit first-click: winit 0.30.13 IS latest stable
+    (0.31.0-beta.5 newest); MouseInput{device_id,state,button}
+    carries no position in 0.30.13 source (event.rs:278), no
+    cursor_position getter with position payload. Blocker
+    stands until winit 0.31 stabilizes or platform code lands.
+  - Font AGG reference: Ruffle 0.8.0 macOS-universal DOES run
+    here (Metal, loads SWF v6 640x300@30, device Arial loaded)
+    - but desktop app has no screenshot/headless mode and a
+    first-run CFUserNotificationDisplayAlert blocks the main
+    thread before first presentation (screenshot shows
+    desktop, menu bar "Ruffle", no window). Ruffle's own web
+    demo / headless harness would be needed for pixel-exact
+    AGG comparison; the desktop binary is not it. Also Ruffle
+    rasterizes with its own AA (not Flash AGG), so even a
+    capture would be a second opinion, not ground truth.
+    cont910's Ruffle perf baseline stands as the usage.
+  - ascends .sol: no .sol files on this machine (only an
+    unrelated EVM fixture); SWF binary survey (cont120/121)
+    already proved 'ascends' appears once in the string pool
+    and is never written. Fresh-save NaN parity stands;
+    legacy-carried values handled. Unobservable, unchanged.
+  - Android on-device (R9): no device attached (adb devices
+    empty); emulator AVDs exist (Medium_Phone_API_37,
+    ms_offline) but emulator GPU/CPU timing does not answer
+    the on-device question. Not run.
+  VERIFY: no shipped-code change this pass (docs + fetch
+  script + ledger only; throwaway experiments removed);
+  tests/hashes unaffected by construction - spot re-verify
+  via cargo test -p hs-assets embedded checksum still green
+  in CI-style run below. Artifacts unchanged (still current
+  from cont916 builds; code identical).
+  LOOP CONTINUES.

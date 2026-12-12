@@ -15,13 +15,11 @@ Workspace root: `/Users/jia/MapleFlash/hunterstory`. All paths below are
 relative to it.
 
 > **Corrections to the original brief** (verified against code, *measured*):
-> atlas is **2048×5027** with **330 rects under 115 sprite names**
+> atlas is **2048×5027** with **314 rects under 107 sprite names** (8 dead sprites dropped cont915)
 > (`assets/pack/manifest.json` keys `w`/`h`/`sprites`), not 2048×4997/~329.
-> `hs-app` contains **two near-duplicate shell files**, `src/lib.rs` (627 lines)
-> and `src/main.rs` (615 lines), differing only in formatting plus the entry
-> function (`pub fn run()` vs `fn main()`, plus `main_entry` in lib) — see §3.7.
-> Test count is **93 `#[test]` functions** (grep, *measured*), not ~93 split
-> 60/32/1 (actually hs-core 60 incl. `monster_masks`, hs-render 32, hs-assets 1).
+> `hs-app` shells were merged in cont686: `src/main.rs` is a 5-line wrapper
+> over `src/lib.rs` (1,158 lines post-fmt). §3.7 below is historical.
+> Test count is **101 tests** (cargo test: hs-core 61, hs-render 39, hs-assets 1).
 
 ---
 
@@ -72,11 +70,11 @@ Six workspace crates (`Cargo.toml:2-16`, resolver 2, edition 2021,
 
 | Crate | Role | Size (*measured*, `wc -l`) |
 |---|---|---|
-| `hs-core` | game logic: `Sim`, `Save`, data tables, monster masks | `sim.rs` 2,966; `save.rs` 654; `data_generated.rs` 242; `monster_masks.rs` 80; `data.rs` 61; `lib.rs` 67 |
-| `hs-assets` | `AssetPack`: atlas + manifest + frame backgrounds + fonts | `lib.rs` 273 |
-| `hs-render` | CPU renderer: `Sim` → 640×300 RGBA framebuffer + clickable zones; text via `ab_glyph` | `lib.rs` 2,522 (one file) + 2 examples × 64 |
-| `hs-app` | winit+wgpu shell (desktop/macOS/Windows/Linux/iOS/Android) | `lib.rs` 627 **and** `main.rs` 615 (near-duplicate, §3.7) |
-| `hs-web` | wasm-bindgen + canvas2d shell | `lib.rs` 412 |
+| `hs-core` | game logic: `Sim`, `Save`, data tables, monster masks | `sim.rs` 4,556; `save.rs` 1,198; `data_generated.rs` 4,734 (generated); `monster_masks.rs` 144; `data.rs` 193; `entities.rs` 305; `lib.rs` 127 (post-fmt cont916) |
+| `hs-assets` | `AssetPack`: atlas + manifest + frame backgrounds + fonts | `lib.rs` 498 |
+| `hs-render` | CPU renderer: `Sim` → 640×300 RGBA framebuffer + clickable zones; text via `ab_glyph` | `lib.rs` 6,345 + `framebuffer.rs` 1,168; examples: dump_frames 101, dump_panels 87, profile_ab 119, profile_bench 214 |
+| `hs-app` | winit+wgpu shell (desktop/macOS/Windows/Linux/iOS/Android) | `lib.rs` 1,158; `main.rs` 5-line wrapper (shells merged cont686) |
+| `hs-web` | wasm-bindgen + canvas2d shell | `lib.rs` 743 |
 | `hs-mobile` | Android/iOS cdylib shim re-exporting `hs-app` | `lib.rs` 3 |
 
 Total Rust ≈ 8,659 lines (*measured*). The whole renderer is one file and the
@@ -374,7 +372,7 @@ Per character it: resolves up to three `glyph_id` lookups
 (`lib.rs:595,607`), applies same-font kerning (`lib.rs:599-601`), rasterizes
 via `oscaled.outline_glyph(glyph)` (`lib.rs:610-611`) at the glyph's
 fractional caret position, and `fb.blend`s every covered pixel
-(`lib.rs:613-615`). **There is no glyph cache anywhere** — `outline_glyph`
+(`lib.rs:613-615`). **A glyph cache now exists** (cont686, `glyph_cache:155`) — `outline_glyph`
 re-rasterizes the same (font,size,char,subpixel-offset) glyph on every frame.
 Newlines reset caret and advance `size*1.25` (`lib.rs:583`).
 
