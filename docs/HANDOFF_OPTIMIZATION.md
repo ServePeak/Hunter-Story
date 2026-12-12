@@ -488,6 +488,18 @@ process lifetime (*measured* arithmetic), which matters on mobile.
 
 ## 9. KNOWN / SUSPECTED HOTSPOTS (hypotheses for the reader to verify)
 
+> **Status update (2026-12-12, cont844):** every hypothesis in this section
+> has since been measured and mostly resolved — see
+> `docs/HANDOFF_DEEP_RESEARCH.md` §8 annotations and ledger cont686-843.
+> H1 resolved (cont686 render gating + dirty-band uploads); H2 resolved
+> (exact-phase glyph cache, cont686 + ASCII gid tables cont789);
+> H3 resolved (stack polygons cont686, template sampler cont791,
+> alpha0 skip cont796); H4 resolved (single-pass layout cont686,
+> incremental wrapped fold cont789); H5 resolved (edge-triggered save
+> cont686); H6 mostly resolved (stats scratch cont789, dmgnum/glyph
+> scratch cont808; remaining sites measured <2us/render, cont809).
+> Treat the ranked list below as historical. Line numbers are stale.
+
 Ranked by suspected impact. Frequency abbreviations: F=per presented frame,
 G=per glyph, P=per pixel, T=per 30 Hz tick. Counts marked *measured* are grep
 counts in `crates/hs-render/src/lib.rs` unless stated.
@@ -761,6 +773,11 @@ must come from CPU work or upload reduction. Single-threaded assumption:
 event-loop threads; parallelizing render would be a redesign.
 
 ## 12. Open questions for the reader
+
+> **Status update (2026-12-12, cont844):** most questions below were answered
+> by the cont686-843 measurement program (see deep-research handoff §8
+> annotations). Still open: on-device traces (R9), owner-gated R2/R3,
+> pack-format change. Everything else here is historical.
 
 1. What is the actual frame-time breakdown (tick vs render vs upload) on the
    slowest target (Android phone? low-end laptop? wasm)? No instrumentation

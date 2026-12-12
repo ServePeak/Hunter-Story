@@ -241,6 +241,7 @@ Items R2–R4 are **owner-gated non-bit-exact** territory: do not ship without
 explicit owner approval and a quantified error bound.
 
 - **R1 — Intro/Options `sample_poly` tax (largest measured cost).**
+  *Status (cont843): RESOLVED by cont791 template sampler (6.55× paired, bit-exact gate test) + cont796 α=0 early-out (2.02×). Intro now ~8–11ms; remaining residual is exact template accumulation. Do not re-propose.*
   Evidence: `render_intro` 53–64 ms, `render_options` 16–19 ms (§6).
   Intro blits a sprite at fractional origin (38.1, 8.0) scale 1.0, so
   `exact11` (`lib.rs:517`) misses and `sample_poly` runs per pixel over
@@ -252,34 +253,40 @@ explicit owner approval and a quantified error bound.
   dump-diff on intro/options panels only. First experiment: instrument
   `profile_bench` with a synthetic fractional blit and compare ns/px and
   bytes vs `sample_poly`.
-- **R2 — Separable `sample_poly` (ox·oy factorization).** Owner-gated since
+- **R2 — Separable `sample_poly` (ox·oy factorization).**
+  *Status (cont843): error quantified cont791 — naive separable form differs on 3,193/5,630/4,023 final pixels (intro1/2/3, 1.7–3.1%). Exhaustive bound over atlas parameter space still owed if owner wants it. Owner-gated since*
   cont686 (“listed not recommended”). Changes float summation order ⇒
   ±1 LSB class differences. Research task: bound the error exhaustively over
   the atlas texel/affine parameter space actually used, and state the
   acceptance test the owner would need.
-- **R3 — Q15/Q16 continuous blending.** Same gate as R2. The exact11 integer
+- **R3 — Q15/Q16 continuous blending.**
+  *Status (cont843): Q15 proven 0 LSB over full quantized-alpha space (cont791 exhaustive sweep, round+trunc). Arbitrary-f32-alpha boundary proof still owed. Owner-gated. Same gate as R2. The exact11 integer*
   path (`blend_u8`, `:174`) is proven; the continuous-alpha path (`blend`,
   `:151`) is not integerized. Research: exhaustive error table vs f32 path
   over all (src,dst,alpha) triples reachable from the pack.
-- **R4 — Quantized glyph-cache phases.** Cache key includes exact f32 phase
+- **R4 — Quantized glyph-cache phases.**
+  *Status (cont843): DROPPED by measurement — glyph cache warm/cold delta ~1ms total (cont791), eviction stress +6% = noise (cont796). Exact-phase hit rate is sufficient. Cache key includes exact f32 phase*
   (`lib.rs:791`); quantizing phases trades ≤1px-equivalent coverage changes
   for hit rate. Gate: visual-diff protocol (dump diff + ink-coverage ratio,
   cf. cont314’s 4×-supersampled analytic-area method) and a hit-rate
   measurement first — if exact-phase hit rate is already high, drop this.
 - **R5 — SpriteId constants at call sites (cont689 #1, deferred).**
+  *Status (cont843): REJECTED by measurement cont791 — rect(name) 70ns vs rect_by_id 10ns ≈ 2.6µs/render (<0.05%). Do not re-propose. `Renderer::blit` helpers*
   `Renderer::blit` helpers and 44 `pack.rect`/blit call sites still take
   `&str`; `AssetPack::rect()` hashes the name per call (`hs-assets:254`)
   despite the dense table (`:33`). Hypothesis: interning u16 ids as
   constants removes per-blit hashing. Gate: exact (same rects) — but first
   *measure* the hash share (perf/symbol profile on `render_static`) before
   touching 44 call sites in every panel fn.
-- **R6 — `ScaledFonts` cross-call hoist (LOOP2c) + glyph-cache eviction
+- **R6 — `ScaledFonts` cross-call hoist (LOOP2c) + glyph-cache eviction**
+  *Status (cont843): eviction measured no-stall (cont796, alternating-save stress +6% = noise); cross-call ScaledFonts hoist deferred pending on-device traces (R9). `ScaledFonts` is rebuilt per layout call*
   (LOOP8 note).** `ScaledFonts` is rebuilt per layout call (`:826,:953,:978`)
   though Option-cached within a call; a cross-call cache needs RefCell maps
   with lifetime care. Glyph cache evicts clear-all (`:791`); a clear-all
   hitch is plausible but **unmeasured on device** — measure eviction stalls
   under `HS_PROFILE` on Android before designing segmented eviction.
-- **R7 — `pack_load` remains 68–86 ms.** Atlas PNG decode dominates
+- **R7 — `pack_load` remains 68–86 ms** (now ~43–54ms at load 5–17, cont830/832)**.**
+  *Status (cont843): png 0.18+zlib-rs shipped cont791 (byte-identical decode, ~20% faster isolated). Parallel decode rejected cont793 (serial inflate = 96% of load). Atlas PNG decode dominates*
   (1.7 MB → 41 MB RGBA, `hs-assets` load path; fonts now dropped post-parse,
   cont789). Research: decode/storage alternatives (pre-decoded raw embedded,
   mmap, parallel PNG rows) with binary-size and startup-latency tradeoffs

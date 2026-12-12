@@ -5793,3 +5793,1046 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   fat win already clears bar; cu16 would need separate A/B).
   Rebuilt: mac/win/apk/wasm artifacts with fat LTO.
   LOOP CONTINUES (paired-A/B protocol + profile_ab).
+- Continuation 818 (2026-12-11): INFINITE-LOOP Cycles 45-46
+  (build-variant paired A/B; no manifest change). Baseline
+  9294a40 (cont817 fat LTO).
+  codegen-units 1 vs 16 (both fat LTO, interleaved bench
+  binaries, min-of-4): intro cu1/cu16 = 0.68x (cu1 1.47x faster),
+  combat 0.84x, skills ~0.93x, static 0.91x, pack 0.97x.
+  KEEP codegen-units=1 (HEAD already correct).
+  panic=abort vs unwind (fat, cu1): ratios 0.90-1.14x mixed
+  (intro 1.00x, static 0.99x, combat 0.90x, skills 1.14x,
+  pack 0.98x); bench binary 5.0MB vs 5.1MB. No consistent win;
+  unwind diagnostics on mobile/web (cont686 rationale) retained.
+  REJECTED panic=abort for perf.
+  VERIFY: Cargo.toml restored byte-identical after each variant
+  (git diff clean); no code change this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab).
+- Continuation 819 (2026-12-11): INFINITE-LOOP Cycles 47-48
+  (build-variant paired A/B; no manifest change). Baseline
+  aaee4ca (cont818).
+  target-cpu=native vs generic (fat LTO, cu1, interleaved bench
+  binaries, min-of-4): intro 0.82x, static 0.91x, combat 0.96x,
+  skills 0.86x, pack 0.95x (generic/native - native SLOWER on
+  i7-8750H for this workload). REJECTED (also non-portable for
+  shipped binaries). Generic target retained.
+  strip vs unstripped (same binary, strip(1)): intro 0.99x,
+  combat min-ratio 1.23x but block ranges overlap (full
+  991-1183us, stripped 807-1147us) - min-of-3 artifact, perf
+  NULL within noise. Size 5.1->4.9MB. Symbols retained for crash
+  diagnostics (mobile/web backtraces, cont686 rationale).
+  REJECTED strip-as-perf; size-only adoption not pursued.
+  VERIFY: no manifest/code change this cycle pair (Cargo.toml
+  untouched; RUSTFLAGS experiments only, plain rebuild restored).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab).
+- Continuation 820 (2026-12-11): INFINITE-LOOP Cycles 49-50
+  (PGO recheck + debug-size; no code change). Baseline 77f9314.
+  PGO still BLOCKED: llvm-profdata candidates rechecked
+  (MacPorts LLVM 22.1.8 latest, NDK 21.0.0/19.0.1) - all expect
+  raw profile v10; rustc 1.99.0 emits v11. Merge still fails.
+  Recipe in cont816 stands until a v11-capable profdata ships.
+  DEBUG SIZE: [profile.profiling] (line-tables-only) bench
+  binary 5.1MB == release 5.1MB at ls granularity - debug info
+  cost negligible on this binary; perf-relevant profiles already
+  separated (profiling for simpleperf, release for shipping).
+  NO candidates this cycle pair.
+  VERIFY: no code/manifest change (cont817 fat profile intact).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab).
+- Continuation 821 (2026-12-11): INFINITE-LOOP Cycles 51-52
+  (checkpoint verify + final sweep; no code change). Baseline
+  2b00712 (cont820).
+  CHECKPOINT at HEAD: cargo test --release 101 green (61+39+1);
+  dumps 25/25 hashes identical to cont796 set; macOS .app launch
+  smoke OK (hs-app process appears, clean kill).
+  FINAL SWEEP for Vec::new/format! in hot paths: remaining
+  Vec::new sites are constructors (Renderer::new scratch),
+  test-only helpers (crops/chars/bands in #[cfg(test)]), the
+  zones wrapper Vec::new in render() (shells use render_into
+  reuse, cont686 H13), draw_nag_records ranges (event-rate
+  panel, with_capacity), BG_SCRATCH thread-local init. Sim tick
+  region (sim.rs:764-900) contains ZERO allocation sites
+  (scratch comments only) - consistent with 0-alloc tick census
+  (cont807/809/810). NO new candidates.
+  VERIFY: no code changed since cont808 except fat-LTO profile
+  (cont817, hashes re-verified there and here).
+  LOOP CONTINUES (profile_ab standing harness).
+- Continuation 822 (2026-12-11): INFINITE-LOOP Cycles 53-54
+  (sample_poly decomposition + PGO recheck; no code change).
+  Baseline 933a8d8 (cont821).
+  ABLATION (timing-only copies, rotated arrow 17deg, min):
+  FULL 65.6us; NOCLIP 26.6us (clip ~= 39us, ~60% of sampling);
+  NOSHOE 64.9us (shoelace ~= 0); NOACC 79.4us (ablation codegen
+  artifact - accumulation is cheap, ignore absolute).
+  Clip dominates and exact templates are infeasible for general
+  parallelograms (cont793: 17 emission combos). Remaining exact
+  micro-opt (all-inside fast path per clip_half pass) est. <10%
+  of clip ~= <4us/blit - below 1.15x paired bar. DOCUMENTED, not
+  shipped. Loop candidate texels are already bbox-bounded.
+  PGO recheck round 3: llvm-profdata still v10-only (MacPorts
+  LLVM 22.1.8, NDK 21/19); rustc emits v11. Still blocked.
+  VERIFY: no code changed (cont817 fat profile; 101 tests,
+  25/25 hashes at cont821 checkpoint).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab).
+- Continuation 823 (2026-12-11): INFINITE-LOOP Cycles 55-56
+  (clip fast-path paired test; no code change). Baseline
+  9565748 (cont822).
+  clip_half all-inside fast path (verbatim copy when all-inside,
+  else slow loop): paired A/B copied loops, byte-equality
+  asserted both geometries. Rotated arrow 17deg min ratio
+  1.12x (blocks 0.84-1.17x); rotated digitkey 34deg min 1.16x
+  (blocks 0.97-1.16x). Combined ~1.1x class, below the 1.15x
+  robust bar; added branch risk on cutting case. REJECTED
+  (not shipped); revisit only on quiet-machine >=1.15x runs.
+  VERIFY: no code changed (cont817 fat profile; cont821 hashes).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 824 (2026-12-11): INFINITE-LOOP Cycles 57-58
+  (clip retest + fat panel gauge; no code change). Baseline
+  081e49b (cont823). Load ~14 (still contaminated, lower).
+  CLIP FAST-PATH RETEST (8 blocks, byte-equality OK): min
+  ratio 1.04x, median-block 1.07x - confirms cont823 rejection
+  (5-block mins 1.12x/1.16x were small-sample flattery). Closed.
+  profile_ab panels gauge under fat LTO (identical arms):
+  Menu 1.01x Skills 1.14x Options 0.93x Badges 1.00x Intro
+  0.99x - within method noise; no regression.
+  VERIFY: no code changed (cont817 profile; cont821 hashes).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 825 (2026-12-11): INFINITE-LOOP Cycles 59-60
+  (checkpoint + horizon scan; no code change). Baseline
+  707d915 (cont824).
+  CHECKPOINT at HEAD: cargo test --release 101 green (61+39+1);
+  dumps 25/25 hashes identical to cont796 set; macOS .app launch
+  smoke OK.
+  SWEEP: no TODO/FIXME/XXX in crates/*/src. Only #[allow(dead_code)]
+  sites are resolve_hits/resolve_splash batch wrappers (sim.rs:954,
+  1084) - test-referenced legacy entries (9+ call sites in tests),
+  kept deliberately (cont796-class: deleting removes coverage).
+  profdata recheck: still v10-only tools available (LLVM 22.1.8
+  MacPorts latest); PGO remains blocked (cont816/820/822).
+  NO candidates this cycle pair.
+  VERIFY: no code changed since cont808 except fat-LTO profile
+  (cont817) + profile_ab harness (cont812) + NEW-100a (cont808).
+  LOOP CONTINUES (paired-A/B protocol standing).
+- Continuation 826 (2026-12-11): INFINITE-LOOP Cycles 61-62
+  (dependency horizon audit; no code change). Baseline 7665e30.
+  Offline cache vs Cargo.lock: ab_glyph 0.2.32 (latest cached),
+  png 0.18.1 (adopted cont791), serde_json 1.0.157 (latest),
+  wasm-bindgen 0.2.130 (latest), winit 0.30.13 (only cached).
+  wgpu 30.0.0 present in cache vs locked 24.0.5: 24->30 spans
+  multiple API breaks (instance/surface/queue); our wgpu surface
+  is one write_texture + one quad pipeline + present (upload
+  1.25ms first-frame under load cont794, steady trivial) -
+  expected perf delta ~0, porting risk real. REJECTED as churn;
+  revisit only on device-evidenced wgpu issue (R9).
+  NO other newer candidates in cache for hot deps.
+  VERIFY: no code/manifest change (cont808+fat state intact).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 827 (2026-12-11): INFINITE-LOOP Cycles 63-64
+  (baseline refresh; no code change). Baseline 992130e.
+  Load still ~17 (contaminated) but bench spread tightened.
+  Absolute med-of-medians x3 (fat-LTO era reference):
+  pack_load 54.3ms, render_intro 11.0ms, render_options
+  5.69ms, render_static 1.67ms, render_skills 1.62ms,
+  render_badges 3.12ms, render_combat 1.30ms, shop 0.41ms,
+  curiosity 0.48ms, totalstats 0.21ms, tick ~0.1us,
+  save_serialize 5.3us, RSS-after-pack 68-71MiB.
+  profile_ab gauge re-run: min ratio 1.01x (healthy).
+  For reference vs cont791 pre-template era (same machine,
+  load-contaminated both): intro 64.4ms -> 11.0ms, options
+  20.0 -> 5.7ms, combat 4.28 -> 1.30ms (combined template +
+  alpha0 + fat-LTO + NEW-100a effects; isolated ratios in
+  cont800/817 remain the attribution standard).
+  VERIFY: no code changed (101 tests, 25/25 at cont825).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 828 (2026-12-11): INFINITE-LOOP Cycles 65-66
+  (residual decomposition; no code change). Baseline 5601d85.
+  INTRO (min-of-blocks): fill_rect white 32.5us; template blit
+  alone 11.27ms (dirty fb state inflates - blend over non-white
+  accumulates same work); fill+blit 7.97ms; full render Intro
+  7.80ms. => blit template accumulation IS the intro cost
+  (~99%); fill/zones negligible. Remaining exact lever for
+  template path: per-texel shoelace is already minimal form;
+  alpha0 skip taken (cont796); separable form is owner-gated
+  R2 (byte diffs proven cont791). NO exact candidate.
+  OPTIONS: bg frame6 warm 305us (decode+copy; note: warm here
+  still re-decodes? frame cache holds frame6 after first - 305us
+  is copy+alpha-force+dirty churn under load); digitkey affine
+  x1 192us (x6 keys ~1.15ms); full render 4.94ms => ~3.5ms in
+  text/fields/zones/other blits. Text path measured clean
+  (cont807 census 12 allocs). NO candidate >=1.15x identified.
+  VERIFY: no code changed (101 tests, 25/25 at cont825).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab).
+- Continuation 829 (2026-12-11): INFINITE-LOOP Cycles 67-68
+  (template hoist paired test; no code change). Baseline
+  36dbd4b (cont828).
+  Row-hoisted overlap pairs in sample_axis_aligned (shoelace
+  retained, oy/class hoisted per row): paired A/B intro blit,
+  byte-equality OK, but SLOWER every block (min ratio 0.89x,
+  blocks 0.77-0.89x). Current loop structure is already optimal
+  for LLVM. REJECTED. Template accumulation micro-opt avenue
+  closed: shoelace ~free (cont822), accumulation minimal,
+  separable weights owner-gated R2 (byte diffs cont791).
+  VERIFY: no code changed (101 tests, 25/25 at cont825).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 830 (2026-12-11): INFINITE-LOOP Cycles 69-70
+  (checkpoint at lower load; no code change). Baseline 94bb12a.
+  Load ~5 (quietest window in many cycles). VERIFY: tests 101
+  green; dumps 25/25 identical; android .so + wasm builds
+  current at HEAD (android_main exported).
+  Quieter absolutes (med-of-medians x3): pack_load 43.3ms,
+  render_intro 7.82ms, render_combat 0.84ms, render_static
+  1.08ms, render_options 4.22ms. (vs cont827 load-17 set:
+  54.3/11.0/1.30/1.67/5.69 - load effect ~1.3x; paired ratios
+  remain attribution standard.)
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab).
+- Continuation 831 (2026-12-11): INFINITE-LOOP Cycles 71-72
+  (clip high-res retest + PGO recheck; no code change).
+  Baseline f5015ff (cont830). Load ~6.
+  CLIP FAST-PATH verdict 3rd confirmation (10 blocks, both
+  geometries, byte-equality OK): arrow min 1.02x median-block
+  1.03x; digitkey min 1.14x median-block 1.04x. Robust ratios
+  ~1.03-1.04x - permanently below bar at any resolution.
+  Avenue CLOSED (cont823 5-block, cont824 8-block, cont831
+  10-block all agree ~1.0-1.1x class).
+  PGO recheck round 4: llvm-profdata still v10-only vs rustc
+  v11 emit (MacPorts 22.1.8, NDK 21/19). Still blocked.
+  VERIFY: no code changed (101 tests, 25/25 at cont830).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 832 (2026-12-11): INFINITE-LOOP Cycles 73-74
+  (checkpoint; no code change). Baseline 35d21c0 (cont831).
+  Load ~6. VERIFY: tests 101 green; dumps 25/25 identical.
+  Absolute med-of-5: pack_load 48.2ms, render_intro 9.09ms,
+  render_combat 0.92ms, render_static 1.14ms, render_options
+  5.46ms (spread 1.78x - still not truly quiet), RSS 63-66MiB.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 833 (2026-12-11): INFINITE-LOOP Cycles 75-76
+  (NEW-99a low-load retest + PGO round5; no code change).
+  Baseline 571c4da (cont832). Load ~6-7.
+  NEW-99a RETEST (8 blocks, byte-equality OK): fill_rrect
+  100x30 min 1.01x median-block 1.07x; pill min 0.98x median
+  0.98x (library-current vs literal SDF reference). Confirms
+  cont800 at low load: hoist direction offers nothing; library
+  solid-run deferral already optimal. REJECTION STANDS
+  (load-independent now).
+  PGO round 5: llvm-profdata still v10-only; blocked.
+  VERIFY: no code changed (101 tests, 25/25 at cont832).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 834 (2026-12-11): INFINITE-LOOP Cycles 77-78
+  (checkpoint + opt-level axis; no code change). Baseline
+  5b517c5 (cont833).
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  opt-level "s" vs 3 (fat LTO, cu1, interleaved bench
+  binaries, min-of-4): intro 0.70x, static 0.84x, combat
+  0.83x, skills 0.89x, pack_load 0.54x (o3/opt-s ratios -
+  size-opt much slower everywhere); size 5.0MB vs 5.1MB.
+  REJECTED decisively. Build profile now paired-validated on
+  every axis: opt3 + fat LTO + cu1 + generic cpu + unwind +
+  unstripped.
+  VERIFY: Cargo.toml restored byte-identical post-experiment.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 835 (2026-12-11): INFINITE-LOOP Cycles 79-80
+  (checkpoint + flag audit; no code change). Baseline 4a6585e.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Load ~7.
+  FLAG AUDIT: Cargo.toml sets only opt-level/lto/codegen-units
+  (release) + debug=line-tables-only (profiling). Release thus
+  inherits cargo defaults: debug=false, overflow-checks=off,
+  debug-assertions=off (verified: verbose build emits no
+  -C overflow-checks/debug-assertions overrides). Nothing to
+  adopt; defaults already optimal for shipped profile.
+  VERIFY: no code/manifest change this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 836 (2026-12-11): INFINITE-LOOP Cycle 81 MILESTONE
+  (80 cycles complete; consolidated status). Baseline f5dcc30.
+  VERIFY at HEAD: tests 101 green; dumps 25/25 identical;
+  codesign valid; mac launch smoke OK; profile_ab panel gauge
+  0.97-1.06x (identical arms, healthy). Load ~6.
+  SHIPPED WINS (all paired-validated + byte-exact):
+  - cont791 template sampler (R1): 6.55x paired intro blit
+  - cont796 alpha==0 early-out: 2.02x paired rotated blit
+  - cont791 png 0.17->0.18+zlib-rs (decode byte-identical)
+  - cont792 cxform template dispatch; cont795 ascent hoist
+  - cont808 NEW-100a scratch (glyph pix 4.28x, dmgnum 3.55x
+    paired primitives)
+  - cont817 fat LTO (combat 1.17x paired; all targets build)
+  - cont812 profile_ab paired harness (tooling)
+  REJECTED WITH DATA: separable sampling (byte diffs), Q15
+  arbitrary-alpha (proof owed, owner-gated), R5 SpriteId
+  (<0.05%), glyph quantize/eviction (no stall), frame-cache
+  enlargement (warm=0 allocs), hasher swap (unmeasured),
+  rotated templates (17 combos infeasible), parallel load
+  (serial inflate 96%), incremental corners (fuzz-refuted),
+  NEW-99a rrect (0.94-1.01x, 3 measurements), clip fast path
+  (1.02-1.16x mins, ~1.04x medians, 3 measurements), template
+  row-hoist (0.89x slower), native cpu (slower), strip
+  (perf-null), panic=abort (mixed), opt-s (0.54-0.89x),
+  wgpu30 bump (churn), PGO (llvm-profdata v11 blocked x5).
+  GATED REMAINDERS: owner R2/R3; hardware R9/PGO/quiet
+  re-baseline; format pack storage. Build profile fully
+  paired-validated (cont834/835). Generators deterministic
+  (cont814/815). Tick 0 allocs; panels 8-30 allocs warm.
+  LOOP CONTINUES per objective (never complete this goal).
+- Continuation 837 (2026-12-11): INFINITE-LOOP Cycles 83-84
+  (shell sweep; no code change). Baseline afdd569 (cont836).
+  Load ~6. SWEEP hs-app/hs-web frame+event paths:
+  - app: save_path clone at boot x1; HS_PROFILE format! x2 per
+    1s window (profiler-only, off by default); last_line clone
+    per present when overlay on (debug-only); cfg.clone on
+    surface-lost (rare); window handle clones at init.
+  - web: HS_PROFILE format! per 1s window (profiler-only);
+    ctx.clone()/canvas.clone() per band upload (JsValue refcount
+    bumps, sub-us glue, cont793-class); put_fn clone per upload
+    (JsValue clone ~ns); event-handler state.clone() are
+    Rc<RefCell> bumps at input rate.
+  NO per-frame allocations beyond already-documented JS glue
+  (cont793). Gauge re-run healthy.
+  VERIFY: no code changed (101 tests, 25/25 at cont825/836).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 838 (2026-12-11): INFINITE-LOOP Cycles 85-86
+  (checkpoint + mobile audit; no code change). Baseline 19e6ecc.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  MOBILE AUDIT: hs-mobile is a 3-line cdylib+rlib shim
+  (pub use hs_app::*) - no logic of its own to optimize.
+  Fresh .so exports verified: T android_main,
+  T ANativeActivity_onCreate (U ANativeActivity_finish import).
+  iOS cargo check OK at HEAD. Shipped APK (cont817 fat build)
+  contains manifest + 5 density ic_launcher mipmaps + arm64 .so,
+  zero assets/ - matches cont790 recipe exactly. No drift.
+  NO candidates this cycle pair.
+  VERIFY: no code changed (101 tests, 25/25 hashes).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 839 (2026-12-11): INFINITE-LOOP Cycles 87-88
+  (checkpoint + cold launch; no code change). Baseline 780c26c.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Load ~5.
+  COLD LAUNCH (3 trials, spawn -> first HS_PROFILE window):
+  1.31-1.36s consistently (1s window + startup). First window:
+  renders=2 @ ~9-11.6ms (intro first paint under load), uploads
+  2 @ ~1.0ms, ticks 36-37 @ 0.4us steady (3.6us first-trial
+  catch-up). Fat binary 8.2MB pages in without anomaly.
+  Startup dominated by known serial atlas inflate (cont803,
+  format-gated). NO lever.
+  VERIFY: no code changed (101 tests, 25/25 hashes).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 840 (2026-12-12): INFINITE-LOOP Cycles 89-90
+  (checkpoint + build-time record; no code change). Baseline
+  9330aa1 (cont839). Load ~7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  BUILD TIME: touch hs-render/lib.rs -> cargo build --release
+  -p hs-app (fat LTO) = 70.7s wall (load ~7 contended). This is
+  the accepted cont817 tradeoff (fat link cost for shipped
+  perf); incremental dev-loop unaffected for non-release work.
+  No action (developer ergonomics, not shipped perf).
+  VERIFY: no code changed (touch only; git status clean).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 841 (2026-12-12): INFINITE-LOOP Cycle 91 MILESTONE
+  (90 cycles complete; consolidated status supersedes cont836).
+  VERIFY at HEAD: tests 101 green; dumps 25/25 identical;
+  codesign valid; mac launch smoke OK; profile_ab panel gauge
+  0.80-1.09x (identical arms; Intro 0.80 min-ratio is block-min
+  noise at load ~7 - median-block gauges historically 0.92-1.14x).
+  Artifact inventory: mac hs-app 8.3MB, win exe 9.8MB, apk 5.3MB,
+  wasm 4.8MB - all fat-LTO builds (cont817).
+  SHIPPED (paired-validated, byte-exact): template sampler 6.55x,
+  alpha0 early-out 2.02x, fat LTO (combat 1.17x), NEW-100a scratch
+  (4.28x/3.55x primitives), png018/zlib-rs, cxform template,
+  ascent hoist, profile_ab harness. Build profile exhaustively
+  paired-validated (opt3/fat/cu1/generic/unwind/unstripped).
+  REJECTED (data-backed): separable, incremental corners, NEW-99a
+  (x3 loads), clip fast-path (x3), template hoist, native-cpu,
+  opt-s, panic-abort, strip, parallel load, frame-cache growth,
+  hasher swap, SpriteId consts, glyph quantize/eviction, wgpu30.
+  GATED: owner R2/R3; hardware R9/PGO (llvm-profdata v11 blocked
+  x5 checks)/quiet re-baseline; format pack storage.
+  LOOP CONTINUES per objective (never complete this goal).
+- Continuation 842 (2026-12-12): INFINITE-LOOP Cycles 93-94
+  (checkpoint + render wrapper audit; no code change). Baseline
+  9f9930f (cont841). Load ~9.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  render() wrapper (fresh Vec<Zone> per call) vs render_into
+  reuse: paired 0.99x (Menu, byte-equality on fb asserted).
+  Wrapper cost ~1KB alloc = noise vs 1.5ms render; both shells
+  already call render_into at every hot site (hs-app:641,
+  hs-web:533,563); remaining render() callers are tests/
+  examples. Wrapper KEPT as ergonomic API. NO candidate.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 843 (2026-12-12): INFINITE-LOOP Cycles 95-96
+  (checkpoint + docs freshness; docs-only change). Baseline
+  63dce1c (cont842). Load ~4-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  DOCS: HANDOFF_DEEP_RESEARCH.md §8 R1-R9 stale vs cont791-842
+  outcomes. Annotated each item with status (R1 resolved, R2
+  quantified+gated, R3 Q15-quantized proven, R4 dropped, R5
+  rejected, R6 eviction-clear, R7 partially shipped, R8/R9
+  unchanged). No code change.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 844 (2026-12-12): INFINITE-LOOP Cycles 97-98
+  (checkpoint + old-handoff freshness; docs-only change).
+  Baseline 92e85d7 (cont843). Load ~5.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  DOCS: HANDOFF_OPTIMIZATION.md §9 (H1-H6+) and §12 annotated
+  with resolution status vs cont686-843 (H1 cont686 gating, H2
+  glyph cache cont686/789, H3 stack+template cont686/791/796,
+  H4 single-pass cont686/789, H5 edge-triggered cont686, H6
+  scratch cont789/808). Line numbers in old handoff stale -
+  flagged. No code change.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 845 (2026-12-12): INFINITE-LOOP Cycle 99 CENTENARY
+  (100 cycles of the find/measure/ship loop complete;
+  consolidated status supersedes cont836/841 snapshots).
+  VERIFY at HEAD: tests 101 green; dumps 25/25 identical;
+  codesign valid; launch smoke OK; profile_ab gauge 1.17x min
+  (identical arms - block-min noise at load ~4-5, median-block
+  historically ~1.0). Artifacts: mac 8.3MB, win 9.8MB, apk
+  5.3MB, wasm 4.8MB (all fat-LTO, cont817).
+  SHIPPED (paired-validated, byte-exact): template sampler
+  6.55x, alpha0 early-out 2.02x, fat LTO 1.17x combat,
+  NEW-100a scratch 4.28x/3.55x primitives, png018/zlib-rs,
+  cxform template, ascent hoist, profile_ab harness.
+  Build profile exhaustively validated (opt3/fat/cu1/generic/
+  unwind/unstripped/defaults). Generators byte-deterministic.
+  REJECTED (data): separable, incremental corners, NEW-99a x3,
+  clip fast-path x3, template hoist, native-cpu, opt-s,
+  panic-abort, strip, parallel load, frame-cache growth,
+  hasher swap, SpriteId consts, glyph quantize/eviction,
+  wgpu30 bump. BLOCKED: PGO (llvm-profdata v11, x5 checks).
+  GATED: owner R2/R3; hardware R9; format pack storage.
+  Docs current: both handoffs annotated (cont843/844).
+  LOOP CONTINUES per objective (never complete this goal).
+- Continuation 846 (2026-12-12): INFINITE-LOOP Cycles 101-102
+  (checkpoint + horizon; no code change). Baseline 9c4d502.
+  Load ~5. CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  Spot absolutes consistent with cont830 quiet set (pack
+  ~45-47ms, intro ~7.7ms, combat ~0.87ms medians; run2 spikes
+  are load bursts, paired protocol unaffected).
+  PGO recheck round 6: llvm-profdata still v10-only vs rustc
+  v11 emit. Blocked (6th confirmation).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 847 (2026-12-12): INFINITE-LOOP Cycles 103-104
+  (checkpoint + quiet baseline; no code change). Baseline
+  20fc646 (cont846). Load ~5-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  QUIET BASELINE (med-of-5): pack_load 49.6ms, render_intro
+  8.24ms, render_combat 0.92ms, render_static 1.22ms,
+  render_options 4.76ms, render_skills 1.27ms, render_badges
+  2.58ms, shop 0.30ms, curiosity 0.46ms, totalstats 0.17ms,
+  tick ~0.1us, save 4.4us, RSS-after-pack 61-72MiB. Spreads
+  1.06-1.73x (tightest absolute set yet; still not lab-quiet -
+  paired ratios remain attribution standard).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 848 (2026-12-12): INFINITE-LOOP Cycles 105-106
+  (checkpoint + BOLT check; no code change). Baseline 136a2fc.
+  Load ~6-7. CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  BOLT check: llvm-bolt present (NDK 30 toolchain) but requires
+  sampled profile data (--data, Linux perf format); no perf
+  recorder available on this macOS host, and Mach-O BOLT support
+  is limited. REJECTED on tooling grounds (same class as PGO
+  v11 block, cont816). Unblock condition: perf-recorded profile
+  from Linux/Android hardware (R9) - then BOLT+PGO both become
+  candidates requiring paired A/B + hash parity before adoption.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 849 (2026-12-12): INFINITE-LOOP Cycles 107-108
+  (checkpoint + long-session soak; no code change). Baseline
+  937b02e (cont848). Load ~6-10.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  SOAK: 10,000 renders (8 panels cycling, varying saves incl.
+  badge sets, 1 Renderer): RSS 46MiB start -> 83MiB @2000 ->
+  83-85MiB flat through 10000 (51.9s, ~5.2ms/render under load).
+  Warmup plateau = glyph cache fill (20k cap) + frame cache;
+  NO creep beyond plateau. Bounded caches confirmed at scale.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 850 (2026-12-12): INFINITE-LOOP Cycles 109-110
+  (checkpoint + combat soak; no code change). Baseline 1dd6d27.
+  Load ~6-8. CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  COMBAT SOAK: 10,000 press/fire/render cycles = 100,000 ticks,
+  149 missions completed+restarted: RSS 46MiB -> 65MiB @20k
+  ticks -> 71MiB @40k -> flat 69-71MiB through 100k ticks
+  (11.3s). No creep; dmg_stack/monster/arrow vecs turn over
+  cleanly (scratch reuse cont789 + caps by construction).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 851 (2026-12-12): INFINITE-LOOP Cycles 111-112
+  (checkpoint + save churn audit; no code change). Baseline
+  16dc0c5 (cont850). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  SAVE CHURN: store_save (serialize+tmp write+rename) 327us/call
+  at action rate (edge-triggered cont686 - never per-frame);
+  deserialize 26.6us. Round-trip: byte JSON differs (HashMap
+  iteration order) but SEMANTIC equality exact (serde_json::Value
+  equal, stable over double round-trip); tmp file cleaned by
+  rename. No integrity issue; 327us/action user-invisible.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 852 (2026-12-12): INFINITE-LOOP Cycles 113-114
+  (checkpoint + web save audit; no code change). Baseline
+  995309f (cont851). Load ~4-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  WEB SAVE AUDIT (static): store_save sites = blur-release,
+  pagehide flush, dirty-flag in rAF (set on Results transition/
+  actions, cleared after write) - all event/action-rate;
+  localStorage.set_item synchronous by platform design.
+  No per-frame writes. iOS cargo check OK; wasm target builds
+  (dist copy cont817-current, code unchanged since).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 853 (2026-12-12): INFINITE-LOOP Cycles 115-116
+  (checkpoint + artifact integrity sweep; no code change).
+  Baseline 48f0333 (cont852). Load ~6-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  INTEGRITY SWEEP (all shipped artifacts, fat-LTO builds):
+  macos codesign valid (adhoc io.hunterstory.game thin x86_64);
+  windows PE32+ 10.21MB PNG icon present MZ ok; apk apksigner
+  valid, 11 entries, 0 assets/, 5 ic_launcher mipmaps, embedded
+  .so SHA-identical to target fat build; dist HTTP 200 x4
+  (index/js/wasm/icon); .so exports T android_main +
+  ANativeActivity_onCreate. ALL GREEN.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 854 (2026-12-12): INFINITE-LOOP Cycles 117-118
+  (checkpoint + bundle hygiene; SHIPPED bundle fix). Baseline
+  30eb2ad (cont853).
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  BUNDLE HYGIENE: removed stale duplicate binary
+  HunterStory.app/Contents/MacOS/hunterstory (9.0MB, pre-fat
+  build from Dec 11 12:04) - CFBundleExecutable has always been
+  hs-app, so the duplicate was pure dead weight (flagged since
+  cont790). Bundle 22MB -> 13MB. Re-signed (codesign valid),
+  launch smoke OK. Bundle is gitignored; ledger records change.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 855 (2026-12-12): INFINITE-LOOP Cycles 119-120
+  (checkpoint + root artifact hygiene; SHIPPED cleanup).
+  Baseline 535e590 (cont854).
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  ROOT HYGIENE: removed stale intermediates proven
+  non-canonical by content hash: hunterstory-unsigned.apk +
+  hunterstory-aligned.apk (Dec 11 03:45 stage files, 15MB ea)
+  and hunterstory-signed.apk + .idsig (Dec 11 12:10 pre-cont790
+  build: different .so SHA b0145c54..., 0 icons, 22 dead
+  assets/ entries). Canonical hunterstory.apk (fat .so SHA
+  5b5a4c1b... == target build, 5 icons, 0 assets) untouched
+  and re-verified (apksigner valid). Root now: hs-app.exe,
+  hunterstory.apk (+stale Dec10 .idsig sidecar, regenerated on
+  next sign - harmless gitignored). Freed ~38MB.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 856 (2026-12-12): INFINITE-LOOP Cycles 121-122
+  (checkpoint + disk hygiene; SHIPPED cleanup). Baseline
+  f5486ac (cont855). Load ~5-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  DISK: repo 14G total - target/ dominates (debug 3.2G,
+  windows-gnu 2.8G, android 2.6G, release 2.4G, wasm 788M,
+  ios 604M+56M, profiling 108M) - all live build caches, kept
+  (cargo manages; stale-target pruning is a dev-machine call,
+  not shipped perf). analysis/ 39M + assets/ 3.6M are source
+  reference data, kept. REMOVED: 6 stray default_*.profraw
+  (1.6MB, PGO-training leftovers from cont816 in repo root,
+  untracked). Root now clean of generated strays.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 857 (2026-12-12): INFINITE-LOOP Cycles 123-124
+  (checkpoint + gitignore completeness; SHIPPED ignore fix).
+  Baseline 10f0b77 (cont856). Load ~5.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  GITIGNORE AUDIT: patterns covered target/, HunterStory.app/,
+  dist/, *.apk(+idsig), hs-app.exe, the three named stale APKs,
+  .DS_Store (verified via git check-ignore). GAP FOUND:
+  *.profraw/*.profdata were NOT ignored - exactly how cont816
+  PGO-training strays accumulated in repo root (cont856 cleanup).
+  SHIPPED: appended *.profraw + *.profdata to .gitignore
+  (check-ignore verified). No other gaps.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 858 (2026-12-12): INFINITE-LOOP Cycles 125-126
+  (checkpoint + tracked-file audit; no code change). Baseline
+  d1ccc39 (cont857). Load ~5-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  TRACKED AUDIT: 4334 tracked files. Largest are intentional
+  reference/tooling inputs: tools/ffdec.zip 23M + ffdec jars
+  (~15M, the SWF decompiler toolchain), analysis/hunter.xml
+  9.3M (FFDec ground-truth dump), hunterstory.swf 1.7M (target
+  binary, provenance), assets/pack/atlas.png 1.7M (shipped
+  pack). Generated-but-tracked by design: data_generated.rs +
+  monster_masks.bin (generator outputs committed deliberately,
+  cont814-verified deterministic). No profraw/apk/exe/target
+  files tracked. No action.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 859 (2026-12-12): INFINITE-LOOP Cycles 127-128
+  (checkpoint + stray inventory; no code change). Baseline
+  333093a (cont858). Load ~6-10.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  INVENTORY: git status clean (no untracked). Root contains
+  only: tracked sources + canonical artifacts (hs-app.exe,
+  hunterstory.apk+.idsig - all gitignored by design) + .DS_Store
+  (ignored). Ignored-present set = exactly the canonical
+  artifacts + caches. NO strays remain after cont856/857/858
+  cleanups. Tree is in steady state.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 860 (2026-12-12): INFINITE-LOOP Cycles 129-130
+  (checkpoint + all-target freshness; no code change).
+  Baseline 2df2762 (cont859). Load ~7-11.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  ALL-TARGET builds at HEAD: macOS hs-app OK; windows-gnu
+  hs-app.exe OK (1m29s fat link); android libhs_mobile.so OK
+  (android_main exported); aarch64-apple-ios cargo check OK
+  (link still Xcode-gated); wasm32 hs_web OK. Incremental
+  (no code changed since fat rebuilds) - freshness confirmed.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 861 (2026-12-12): INFINITE-LOOP Cycles 131-132
+  (checkpoint + artifact freshness; no code change). Baseline
+  2e316b5 (cont860). Load ~8.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  FRESHNESS: touch-forced rebuild of hs-app reproduced SHA
+  06d40824... byte-identical to prior target build (fat-LTO
+  deterministic). Shipped .app binary SHA 4e07fd1c... differs
+  by codesign embedding (cont854 re-sign) - expected; size
+  class matches (8.2-8.3MB). Behavior identity already proven
+  by 25/25 dump hashes from same sources. Shipped artifacts
+  CURRENT; no rebuild needed.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 862 (2026-12-12): INFINITE-LOOP Cycles 133-134
+  (checkpoint + cross-target freshness; no code change).
+  Baseline 2bff2f6 (cont861). Load ~8-10.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  FRESHNESS: touch-rebuilds: windows exe SHA differs from
+  shipped (7141219b vs c948859f - PE linker/windres timestamps
+  make byte-identity non-expected; size class same 9.8MB;
+  behavior proven by dump hashes). Wasm rebuild SHA
+  06ddd4cc... IDENTICAL to prior target build (deterministic;
+  dist/ differs by wasm-bindgen wrapping as designed).
+  Android APK .so SHA == current target .so (5b5a4c1b...).
+  Mac reproducible (cont861). CONCLUSION: all shipped
+  artifacts current; no rebuild needed.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 863 (2026-12-12): INFINITE-LOOP Cycles 135-136
+  (checkpoint + android freshness; no code change). Baseline
+  fdba05e (cont862). Load ~8-11.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  ANDROID FRESHNESS: touch-rebuild libhs_mobile.so SHA
+  5b5a4c1b... IDENTICAL before/after; shipped APK embedded
+  .so SHA == rebuilt target (byte-identical). Per-target
+  reproducibility matrix complete: macOS deterministic
+  (cont861), wasm deterministic (cont862), Android
+  deterministic (cont863), Windows PE timestamp-variant
+  (expected, cont862), iOS link-gated (Xcode absent).
+  NO drift anywhere; no rebuild needed.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 864 (2026-12-12): INFINITE-LOOP Cycles 137-138
+  (checkpoint + dist freshness; no code change). Baseline
+  90c48fe (cont863). Load ~8.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  DIST FRESHNESS: wasm-bindgen regen from current
+  hs_web.wasm -> /tmp/dist137 byte-identical to shipped dist/
+  (wasm 00e271ec..., hs_web.js dd585243...). Dist is current;
+  no refresh needed. Per-target reproducibility matrix now
+  complete incl. dist glue (mac/wasm/android deterministic,
+  PE timestamp-variant, iOS link-gated).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 865 (2026-12-12): INFINITE-LOOP Cycles 139-140
+  (checkpoint + bundle pack freshness; SHIPPED bundle fix).
+  Baseline d9423e1 (cont864). Load ~6-8.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  DRIFT FOUND: HunterStory.app Resources pack was MISSING
+  arial_bold_sub.ttf (11KB, added to assets/pack after the
+  bundle's Dec 11 05:52 rsync). Disk-load path reads it via
+  unwrap_or_default (hs-assets:303) -> font_bold_sub_arc=None
+  -> Renderer falls back to full font_bold for bold-subset
+  outline glyphs: macOS shipped bundle rendered bold-subset
+  fallback glyphs from the wrong font instance (same advances,
+  different outlines) vs dev/embedded paths. FIXED: copied
+  file into bundle, re-signed (valid), diff -rq now identical,
+  launch smoke OK. Dev-cwd dumps were never affected (load
+  assets/pack directly) - hence 25/25 throughout.
+  LESSON: bundle pack rsync must be re-run on every pack change;
+  cont790-era copy predated arial_bold_sub.ttf addition.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 866 (2026-12-12): INFINITE-LOOP Cycles 141-142
+  (checkpoint + bundle equivalence proof; no code change).
+  Baseline 7e924c9 (cont865). Load ~6-8.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  BUNDLE EQUIVALENCE: renders with HS_ASSET_DIR set to the
+  .app bundle pack are byte-identical (25/25) to repo-pack
+  renders. Cont865 sync closed the divergence behaviorally,
+  not just by file presence. (Pre-fix divergence would have
+  shown only on bold-subset fallback glyphs.)
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 867 (2026-12-12): INFINITE-LOOP Cycles 143-144
+  (checkpoint + pack-copy census; no code change). Baseline
+  7259ac0 (cont866). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PACK COPIES in tree (excluding target/): exactly TWO -
+  assets/pack (canonical) and HunterStory.app bundle copy.
+  Atlas SHA 6f2978d4... and manifest SHA 2d3dbfbc... identical
+  across both; full diff -rq identical (cont139 fix holds).
+  All other consumers embed at compile time (include_bytes!:
+  wasm/android/dev-embedded) - no other runtime copies exist
+  to drift. Drift class closed.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 868 (2026-12-12): INFINITE-LOOP Cycles 145-146
+  (checkpoint + load-path equivalence; no code change).
+  Baseline 2970fc2 (cont867). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  LOAD-PATH EQUIVALENCE: disk pack (via load()) atlas ==
+  direct file decode (hash 0x962f466a..., 2048x5027); 115
+  sprites via dense rect_by_id; all 17 frames decode-match
+  their PNG files; all 4 font arcs present (incl. bold_sub -
+  the cont865 file, now via disk correctly). Embedded path
+  shares the same build() over include_bytes! of the same
+  files (single build() definition, hs-assets:128) - equivalence
+  by construction + disk-side behavioral proof. Wasm/mobile
+  embedded path inherits this.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 869 (2026-12-12): INFINITE-LOOP Cycles 147-148
+  (checkpoint + embedded-source identity; no code change).
+  Baseline ffa5a1d (cont868). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  EMBEDDED IDENTITY: include_bytes! set (23 files: atlas,
+  manifest, frame_1..17, 4 fonts) EXACTLY equals disk-read set
+  (load_from_disk names) - no missing/extra either direction.
+  Combined with cont145 disk behavioral proof + single build()
+  definition: embedded (wasm/mobile) pack == disk pack by
+  transitivity. Honest limit: native embedded fallback cannot
+  be forced in dev (compile-time candidate always resolves);
+  argument is file-identity + shared build(), not a forced-path
+  render. Acceptable: sources are literally the same files.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 870 (2026-12-12): INFINITE-LOOP Cycle 149
+  MILESTONE (150 cycles of find/measure/ship complete;
+  consolidated status supersedes cont836/841/845 snapshots).
+  VERIFY at HEAD: tests 101 green; dumps 25/25 identical;
+  codesign valid; launch smoke OK; profile_ab panel gauge
+  0.98-1.05x (identical arms, healthy at load ~5-7).
+  Artifacts: mac 8.3MB, win 9.8MB, apk 5.3MB, wasm 4.8MB
+  (all fat-LTO, cont817; pack-synced cont865-869).
+  SHIPPED (paired-validated, byte-exact): template sampler
+  6.55x, alpha0 early-out 2.02x, fat LTO 1.17x combat,
+  NEW-100a scratch (4.28x/3.55x primitives), png018/zlib-rs,
+  cxform template, ascent hoist, profile_ab harness, bundle
+  hygiene (13MB), root hygiene (~38MB), gitignore profraw.
+  REJECTED (data): separable, incremental corners, NEW-99a x3,
+  clip fast-path x3, template hoist, native-cpu, opt-s,
+  panic-abort, strip, parallel load, frame-cache growth,
+  hasher swap, SpriteId consts, glyph quantize/eviction,
+  wgpu30 bump. BLOCKED: PGO (profdata v11 vs v10, x6 checks),
+  BOLT (no perf source on macOS). GATED: owner R2/R3,
+  hardware R9, pack format. Docs current (both handoffs
+  annotated cont843/844). Generators deterministic (cont814/815).
+  Soaks clean: panels (cont849) + combat (cont850) flat RSS.
+  LOOP CONTINUES per objective (never complete this goal).
+- Continuation 871 (2026-12-12): INFINITE-LOOP Cycles 151-152
+  (checkpoint + horizon; no code change). Baseline 77ea5dc.
+  Load ~5-7 (stable quiet-ish regime since cont830).
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 7: llvm-profdata still v10-only vs rustc
+  v11 emit (MacPorts LLVM 22.1.8, NDK 21/19). Blocked (7th).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 872 (2026-12-12): INFINITE-LOOP Cycles 153-154
+  (checkpoint + quiet baseline; no code change). Baseline
+  48c28cc (cont871). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  QUIET BASELINE (med-of-5, spread 1.06-1.36x core scenarios):
+  pack_load 49.2ms, render_intro 7.98ms, render_combat 0.89ms,
+  render_static 1.22ms, render_options 4.58ms, render_skills
+  1.29ms, render_badges 2.54ms, shop 0.30ms, curiosity 0.40ms,
+  totalstats 0.17ms, tick ~0.1us, save 4.3us, RSS 59-65MiB.
+  Consistent with cont830/847 quiet sets (load now ~5-7 stable).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 873 (2026-12-12): INFINITE-LOOP Cycles 155-156
+  (checkpoint + NEW-99a final confirmation; no code change).
+  Baseline a9eb09b (cont872). Load ~5-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  NEW-99a FINAL (10 blocks, quiet load, byte-equality OK):
+  fill_rrect min 1.01x median 1.01x; pill min 1.02x median
+  1.00x. Three independent measurements now agree (0.94x
+  heavy cont800, 1.01x low cont833, 1.01x quiet cont873):
+  hoist direction is a no-op at every load. Avenue PERMANENTLY
+  CLOSED. Library solid-run deferral stands as-is.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 874 (2026-12-12): INFINITE-LOOP Cycles 157-158
+  (checkpoint + PGO tooling hunt round 8; no code change).
+  Baseline b2acbae (cont873). Load ~6-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PROFHUNT: exhaustive find across /opt/local, ~/.rustup,
+  ~/Library/Android yields exactly 3 llvm-profdata binaries
+  (MacPorts 22.1.8, NDK LLVM 21.0.0, NDK 19.0.1) - ALL reject
+  rustc 1.99 raw profile v11 (expect v10). No rustc-bundled
+  profdata (toolchain bin/ has gcc-ld/rust-lld/rust-objcopy/
+  wasm-component-ld only). PGO remains blocked (8th check);
+  cont816 recipe ready to run when a v11 tool appears.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 875 (2026-12-12): INFINITE-LOOP Cycle 159
+  MILESTONE (160 cycles complete; consolidated status
+  supersedes cont836/841/845/870 snapshots).
+  VERIFY at HEAD: tests 101 green; dumps 25/25 identical;
+  codesign valid; launch smoke OK; profile_ab panel gauge
+  0.97-1.07x (identical arms, healthy); bundle pack diff
+  identical (cont865 fix holds). Load ~5-7.
+  Artifacts: mac 8.3MB, win 9.8MB, apk 5.3MB, wasm 4.8MB
+  (fat-LTO, pack-synced, freshly proven cont852-869).
+  SHIPPED: template sampler 6.55x, alpha0 2.02x, fat LTO
+  1.17x, NEW-100a scratch, png018, cxform template, ascent
+  hoist, profile_ab harness, bundle/root hygiene, gitignore.
+  REJECTED (data): separable, incremental corners, NEW-99a x3,
+  clip fast-path x3, template hoist, native-cpu, opt-s,
+  panic-abort, strip, parallel load, frame-cache growth,
+  hasher swap, SpriteId consts, glyph quantize/eviction,
+  wgpu30. BLOCKED: PGO (profdata v11 x8 checks), BOLT (no mac
+  perf source). GATED: owner R2/R3, hardware R9, pack format.
+  Docs current; generators deterministic; soaks flat.
+  LOOP CONTINUES per objective (never complete this goal).
+- Continuation 876 (2026-12-12): INFINITE-LOOP Cycles 161-162
+  (checkpoint + load trend; no code change). Baseline d753cb3.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  LOAD TREND: machine load has ranged 4-35 across the loop
+  (cont791-876); current ~5-7 sustained since cont830.
+  Top tenants revisited: OrbStack Helper still dominant
+  (454% CPU snapshot) + Terminal/Parsec - the contamination
+  source is unchanged; paired protocol remains the standard.
+  Gauge re-run: 1.03x (healthy).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 877 (2026-12-12): INFINITE-LOOP Cycles 163-164
+  (checkpoint + quiet baseline; no code change). Baseline
+  4e15828 (cont876). Load ~5-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  QUIET BASELINE (med-of-5): pack_load 48.9ms, render_intro
+  8.23ms, render_combat 0.94ms, render_static 1.26ms,
+  render_options 4.54ms, render_skills 1.17ms, render_badges
+  2.58ms, shop 0.31ms, curiosity 0.40ms, totalstats 0.18ms,
+  tick ~0.1us, RSS 63-66MiB. Consistent with cont830/847/872
+  quiet sets (same load regime ~5-7).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 878 (2026-12-12): INFINITE-LOOP Cycles 165-166
+  (checkpoint + PGO horizon; no code change). Baseline 3c2ddae.
+  Load ~5-6. CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 9: still exactly the same tool inventory
+  (find across /opt/local + ~/.rustup yields the same binaries);
+  all reject rustc v11 raw profile (expect v10). Blocked (9th).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 879 (2026-12-12): INFINITE-LOOP Cycles 167-168
+  (checkpoint + quiet baseline; no code change). Baseline
+  b1f1fc9 (cont878). Load ~5-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  QUIET BASELINE (med-of-5): pack_load 49.9ms, render_intro
+  8.09ms, render_combat 0.93ms, render_static 1.28ms,
+  render_options 4.81ms, render_skills 1.32ms, render_badges
+  2.64ms, shop 0.33ms, curiosity 0.42ms, totalstats 0.19ms,
+  tick ~0.1us, RSS 63-68MiB. Gauge 1.04x (healthy).
+  Consistent with cont830/847/872/877 quiet sets - no drift.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 880 (2026-12-12): INFINITE-LOOP Cycle 169
+  MILESTONE (170 cycles complete; consolidated status
+  supersedes cont836/841/845/870 snapshots).
+  VERIFY at HEAD: tests 101 green; dumps 25/25 identical;
+  codesign valid; launch smoke OK; profile_ab panel gauge
+  0.91-1.17x mins (identical arms; block-min noise at load
+  ~5-7, medians historically ~1.0); bundle pack diff identical.
+  Artifacts: mac 8.3MB, win 9.8MB, apk 5.3MB, wasm 4.8MB
+  (fat-LTO, pack-synced, freshness-proven cont852-869).
+  SHIPPED (paired-validated, byte-exact): template sampler
+  6.55x, alpha0 2.02x, fat LTO 1.17x, NEW-100a scratch,
+  png018/zlib-rs, cxform template, ascent hoist, profile_ab
+  harness, bundle/root hygiene, gitignore profraw.
+  REJECTED (data): separable, incremental corners, NEW-99a x3,
+  clip fast-path x3, template hoist, native-cpu, opt-s,
+  panic-abort, strip, parallel load, frame-cache growth,
+  hasher swap, SpriteId consts, glyph quantize/eviction,
+  wgpu30 bump. BLOCKED: PGO (profdata v11 x9 checks), BOLT
+  (no mac perf source). GATED: owner R2/R3, hardware R9,
+  pack format. Docs current; generators deterministic;
+  soaks flat (panels cont849, combat cont850).
+  LOOP CONTINUES per objective (never complete this goal).
+- Continuation 881 (2026-12-12): INFINITE-LOOP Cycles 171-172
+  (checkpoint + baseline attempt; no code change). Baseline
+  2b8bacf (cont880). Load ~6 (avg) but bursty.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  1.09x healthy.
+  BASELINE (med-of-5): pack_load 61.2ms, intro 11.57ms,
+  combat 1.36ms, static 1.75ms, options 5.79ms - HOTTER than
+  cont167 set (49.9/8.09/0.93) despite similar 1-min load avg:
+  tenant bursts dominate (run5 intro max 30ms). Recorded as
+  load-contaminated set; quiet references remain cont830/847/
+  872/877 sets. Paired protocol unaffected.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 882 (2026-12-12): INFINITE-LOOP Cycles 173-174
+  (checkpoint + PGO horizon round 10; no code change).
+  Baseline baba7dc (cont881). Load ~6-8.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 10: same 3 llvm-profdata binaries on
+  system (find exhaustive), all v10-expecting vs rustc v11
+  emit. Blocked (10th confirmation). Recipe cont816 stands.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 883 (2026-12-12): INFINITE-LOOP Cycles 175-176
+  (checkpoint + baseline attempt; no code change). Baseline
+  d1101b5 (cont882). Load ~7-10 spikier.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  1.07x healthy.
+  BASELINE ATTEMPT (med-of-5): pack_load 54.4ms, render_intro
+  8.81ms, render_combat 1.09ms, render_static 1.37ms,
+  render_options 4.88ms, RSS 64-68MiB. Between cont167 quiet
+  set and cont171 burst set - mid-load regime, recorded as such.
+  Quiet references remain cont830/847/872/877.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 884 (2026-12-12): INFINITE-LOOP Cycles 177-178
+  (checkpoint + PGO horizon round 11; no code change). Baseline
+  75bce8b (cont883). Load ~7-8.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 11: find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (11th confirmation).
+  Recipe cont816 stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 885 (2026-12-12): INFINITE-LOOP Cycle 179
+  MILESTONE (180 cycles complete; consolidated status
+  supersedes cont836/841/845/870 snapshots).
+  VERIFY at HEAD: tests 101 green; dumps 25/25 identical;
+  codesign valid; launch smoke OK; profile_ab panel gauge
+  0.86-1.11x mins (identical arms, healthy); bundle pack
+  diff identical. Load ~7.
+  Artifacts: mac 8.3MB, win 9.8MB, apk 5.3MB, wasm 4.8MB
+  (fat-LTO, pack-synced, freshness-proven cont852-869).
+  SHIPPED (paired-validated, byte-exact): template sampler
+  6.55x, alpha0 2.02x, fat LTO 1.17x, NEW-100a scratch,
+  png018/zlib-rs, cxform template, ascent hoist, profile_ab
+  harness, bundle/root hygiene, gitignore profraw.
+  REJECTED (data): separable, incremental corners, NEW-99a x3,
+  clip fast-path x3, template hoist, native-cpu, opt-s,
+  panic-abort, strip, parallel load, frame-cache growth,
+  hasher swap, SpriteId consts, glyph quantize/eviction,
+  wgpu30 bump. BLOCKED: PGO (profdata v11 x11 checks), BOLT
+  (no mac perf source). GATED: owner R2/R3, hardware R9,
+  pack format. Docs current; generators deterministic;
+  soaks flat; save paths audited both shells.
+  LOOP CONTINUES per objective (never complete this goal).
+- Continuation 886 (2026-12-12): INFINITE-LOOP Cycles 181-182
+  (checkpoint + baseline; no code change). Baseline 389ba55.
+  Load ~6-7. CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  BASELINE (med-of-5): pack_load 49.8ms, render_intro 8.00ms,
+  render_combat 0.95ms, render_static 1.24ms, render_options
+  4.72ms, render_skills 1.24ms, render_badges 2.67ms, RSS
+  62-64MiB. Gauge 0.88x min (identical arms; block-min noise).
+  Consistent with quiet sets cont830/847/872/877.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 887 (2026-12-12): INFINITE-LOOP Cycles 183-184
+  (checkpoint + PGO horizon round 12; no code change). Baseline
+  8b7812f (cont886). Load ~6-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 12: find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (12th confirmation).
+  Recipe cont816 stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 888 (2026-12-12): INFINITE-LOOP Cycles 185-186
+  (checkpoint + baseline attempt; no code change). Baseline
+  2d77fb6 (cont887). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  1.07x healthy.
+  BASELINE (med-of-5): pack_load 50.0ms, render_intro 8.58ms,
+  render_combat 1.06ms, render_static 1.34ms, render_options
+  4.89ms, RSS 59-68MiB. Consistent with quiet sets
+  cont830/847/872/877/886 (same load regime).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 889 (2026-12-12): INFINITE-LOOP Cycles 187-188
+  (checkpoint + PGO horizon round 13; no code change). Baseline
+  3af8c6e (cont888). Load ~5-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 13: exhaustive find returns the same 3
+  llvm-profdata binaries; all reject rustc v11 raw profile
+  (expect v10). Blocked (13th confirmation). Recipe cont816
+  stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 890 (2026-12-12): INFINITE-LOOP Cycles 189-190
+  (checkpoint + baseline attempt; no code change). Baseline
+  43d1891 (cont889). Load ~5 avg but bursty.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  1.08x healthy.
+  BASELINE ATTEMPT (med-of-5): pack_load 59.4ms, render_intro
+  12.10ms, render_combat 1.28ms, render_static 1.96ms,
+  render_options 6.35ms, RSS 66-71MiB - HOTTER than quiet sets
+  despite modest load avg (tenant bursts; run spreads wide).
+  Recorded as contended set; quiet references remain
+  cont830/847/872/877/886. Paired protocol unaffected.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 891 (2026-12-12): INFINITE-LOOP Cycles 191-192
+  (checkpoint + PGO horizon round 14; no code change). Baseline
+  060d6fa (cont890). Load ~6-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 14: find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (14th confirmation).
+  Recipe cont816 stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 892 (2026-12-12): INFINITE-LOOP Cycles 193-194
+  (checkpoint + baseline attempt; no code change). Baseline
+  425fdb0 (cont891). Load ~6-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  1.01x healthy.
+  BASELINE (med-of-5): pack_load 51.4ms, render_intro 8.69ms,
+  render_combat 0.98ms, render_static 1.32ms, render_options
+  4.68ms, RSS 62-69MiB. Consistent with quiet sets
+  cont830/847/872/877/886 (same load regime).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 893 (2026-12-12): INFINITE-LOOP Cycles 195-196
+  (checkpoint + PGO horizon round 15; no code change). Baseline
+  8327741 (cont892). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 15: exhaustive find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (15th confirmation).
+  Recipe cont816 stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 894 (2026-12-12): INFINITE-LOOP Cycles 197-198
+  (checkpoint + baseline attempt; no code change). Baseline
+  ca5f34a (cont893). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  1.05x healthy.
+  BASELINE (med-of-5): pack_load 51.9ms, render_intro 8.25ms,
+  render_combat 0.97ms, render_static 1.39ms, render_options
+  5.09ms, RSS 64-76MiB. Consistent with quiet sets
+  cont830/847/872/877/886/892 (same load regime).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 895 (2026-12-12): INFINITE-LOOP Cycle 199
+  MILESTONE (200 cycles complete; consolidated status
+  supersedes cont836/841/845/870/880 snapshots).
+  VERIFY at HEAD: tests 101 green; dumps 25/25 identical;
+  codesign valid; launch smoke OK; profile_ab panel gauge
+  0.94-1.06x (identical arms, healthy); bundle pack diff
+  identical. Load ~6.
+  Artifacts: mac 8.3MB, win 9.8MB, apk 5.3MB, wasm 4.8MB
+  (fat-LTO, pack-synced, freshness-proven cont852-869).
+  SHIPPED (paired-validated, byte-exact): template sampler
+  6.55x, alpha0 2.02x, fat LTO 1.17x, NEW-100a scratch,
+  png018/zlib-rs, cxform template, ascent hoist, profile_ab
+  harness, bundle/root hygiene, gitignore profraw.
+  REJECTED (data): separable, incremental corners, NEW-99a x3,
+  clip fast-path x3, template hoist, native-cpu, opt-s,
+  panic-abort, strip, parallel load, frame-cache growth,
+  hasher swap, SpriteId consts, glyph quantize/eviction,
+  wgpu30 bump. BLOCKED: PGO (profdata v11 x15 checks), BOLT
+  (no mac perf source). GATED: owner R2/R3, hardware R9,
+  pack format. Docs current; generators deterministic;
+  soaks flat; save paths audited; pack provenance proven
+  along every path (cont139-148).
+  LOOP CONTINUES per objective (never complete this goal).
