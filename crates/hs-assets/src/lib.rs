@@ -9,6 +9,8 @@
 use ab_glyph::FontArc;
 use std::collections::HashMap;
 
+/// One sprite frame's rectangle inside the atlas (pixels) plus its
+/// registration offset (ox, oy).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Rect {
     pub x: u32,
@@ -22,6 +24,8 @@ pub struct Rect {
     pub oy: f32,
 }
 
+/// Decoded asset pack shared by all shells: atlas, per-sprite frame
+/// rectangles, main-timeline frame backgrounds, and font programs.
 #[derive(Clone, Debug)]
 pub struct AssetPack {
     pub atlas: Vec<u8>, // RGBA8, atlas_w * atlas_h * 4
@@ -50,7 +54,9 @@ pub struct AssetPack {
     pub font_full_arc: Option<FontArc>,
 }
 
+/// Stage width in pixels (SWF: 12800 twips at 20 twips/px).
 pub const FRAME_W: u32 = 640;
+/// Stage height in pixels (SWF: 6000 twips at 20 twips/px).
 pub const FRAME_H: u32 = 300;
 
 #[derive(serde::Deserialize)]
@@ -72,6 +78,7 @@ struct ManifestRect {
     oy: f32,
 }
 
+/// Decode PNG bytes to (RGBA8 pixels, width, height) via png+zlib-rs.
 pub fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     // cont791 R7: png 0.18 + zlib-rs inflate. Decode output is byte-identical
     // to png 0.17 on the shipped pack (SHA256 gate in tests); ~20% faster
@@ -301,6 +308,7 @@ impl AssetPack {
         true
     }
 
+    /// Number of main-timeline frame backgrounds available (17).
     pub fn frame_count_total(&self) -> usize {
         if !self.frame_pngs.is_empty() {
             self.frame_pngs.len()
@@ -309,10 +317,12 @@ impl AssetPack {
         }
     }
 
+    /// Dense numeric id for a sprite name, if packed.
     pub fn sprite_id(&self, name: &str) -> Option<u16> {
         self.sprite_ids.get(name).copied()
     }
 
+    /// Frame rect by dense id; frame index clamps to the last frame.
     pub fn rect_by_id(&self, id: u16, frame_idx: usize) -> Option<Rect> {
         let list = self.rects_by_id.get(id as usize)?;
         if list.is_empty() {
@@ -322,6 +332,7 @@ impl AssetPack {
         Some(list[i])
     }
 
+    /// Frame rect by name; frame index clamps to the last frame.
     pub fn rect(&self, name: &str, frame_idx: usize) -> Option<Rect> {
         // Existing behavior/clamping preserved, now via the dense table when
         // ids were built. Fall back to the string map for manually-built packs.
@@ -336,19 +347,24 @@ impl AssetPack {
         Some(list[i])
     }
 
+    /// Pre-parsed regular font (Arc), if parsing succeeded at load.
     pub fn font_arc(&self) -> Option<FontArc> {
         self.font_arc.clone()
     }
+    /// Pre-parsed bold font (Arc), if parsing succeeded at load.
     pub fn font_bold_arc(&self) -> Option<FontArc> {
         self.font_bold_arc.clone()
     }
+    /// Pre-parsed bold-subset font (Arc), if parsing succeeded at load.
     pub fn font_bold_sub_arc(&self) -> Option<FontArc> {
         self.font_bold_sub_arc.clone()
     }
+    /// Pre-parsed full fallback font (Arc), if parsing succeeded at load.
     pub fn font_full_arc(&self) -> Option<FontArc> {
         self.font_full_arc.clone()
     }
 
+    /// Number of packed frames for a sprite name (0 if unknown).
     pub fn frame_count(&self, name: &str) -> usize {
         if let Some(id) = self.sprite_id(name) {
             return self

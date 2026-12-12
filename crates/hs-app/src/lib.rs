@@ -1,6 +1,7 @@
-// hs-app: single winit+wgpu shell for macOS/Windows/Linux/iOS/Android.
-// All game logic lives in hs-core; all drawing in hs-render. This file only:
-// loads assets+save, maps input, fixed-steps Sim at 30 Hz, blits the framebuffer.
+//! hs-app: single winit+wgpu shell for macOS/Windows/Linux/iOS/Android.
+//!
+//! All game logic lives in hs-core; all drawing in hs-render. This file only:
+//! loads assets+save, maps input, fixed-steps Sim at 30 Hz, blits the framebuffer.
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // deliberate NaN guards (cont357 parity)
 #![allow(clippy::collapsible_if)] // nested badge gates are not collapsible (cont913)
 
@@ -1153,6 +1154,8 @@ pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidA
     store_save(&hs.sim);
 }
 
+/// C/FFI entry for mobile shells (iOS bootstrap; Android uses
+/// android_main in hs-mobile). Delegates to run().
 pub fn main_entry() {
     run();
 }

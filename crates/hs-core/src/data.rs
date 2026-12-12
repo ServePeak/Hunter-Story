@@ -4,6 +4,7 @@ use crate::data_generated::WEAPONS;
 use crate::save::Save;
 use crate::sim::as_round;
 
+/// One purchasable bow: cost and combat stats.
 #[derive(Clone, Copy, Debug)]
 pub struct WeaponInfo {
     pub name: &'static str,
@@ -13,6 +14,7 @@ pub struct WeaponInfo {
     pub z: f64,
 }
 
+/// One badge definition (title/description shown in the badge panel).
 #[derive(Clone, Copy, Debug)]
 pub struct BadgeInfo {
     pub key: &'static str,
@@ -21,6 +23,7 @@ pub struct BadgeInfo {
     pub earn: &'static str,
 }
 
+/// One monster spawn slot of a mission (template for spawned monsters).
 #[derive(Clone, Copy, Debug)]
 pub struct SpawnSlot {
     pub odds: f64,
@@ -35,6 +38,7 @@ pub struct SpawnSlot {
     pub fx: i32,
 }
 
+/// One mission: requirements plus its three spawn slots (a/b/c).
 #[derive(Clone, Copy, Debug)]
 pub struct MissionInfo {
     pub key: &'static str,
@@ -46,9 +50,11 @@ pub struct MissionInfo {
     pub c: SpawnSlot,
 }
 
+/// Slot indices "a"/"b"/"c" used to address a mission's spawn slots.
 pub const SLOTS: usize = 3;
 
 impl MissionInfo {
+    /// Spawn slot by index (0=a, 1=b, 2=c; any other value yields c).
     pub fn slot(&self, i: usize) -> &SpawnSlot {
         match i {
             0 => &self.a,
@@ -56,6 +62,7 @@ impl MissionInfo {
             _ => &self.c,
         }
     }
+    /// True for the m77 placeholder slot row (odds sentinel 9999).
     pub fn is_placeholder(&self) -> bool {
         self.a.odds == 9999.0
     }
@@ -144,6 +151,7 @@ pub static MONSTER_DIMS: &[(&str, f64, f64, f64, f64)] = &[
     ("zetagray", 105.0, 103.0, 0.0, 133.0),
     ("zombieshroom", 64.0, 75.0, 0.0, 49.0),
 ];
+/// Cached (w,h,ox,oy) union extents for a monster link (fallback 43x33).
 pub fn monster_dims(link: &str) -> (f64, f64, f64, f64) {
     MONSTER_DIMS
         .iter()
@@ -152,6 +160,7 @@ pub fn monster_dims(link: &str) -> (f64, f64, f64, f64) {
         .unwrap_or((43.0, 33.0, 0.0, 7.0))
 }
 
+/// SWF howmanybows(): 46 bow types, 45 owned-tier values mapped up.
 pub fn howmany_bows(yourbow: f64) -> f64 {
     if yourbow == 46.0 {
         47.0
@@ -161,6 +170,7 @@ pub fn howmany_bows(yourbow: f64) -> f64 {
         45.0
     }
 }
+/// Recompute derived combat stats from level/skills/equipment.
 pub fn recompute_stats(s: &mut Save) {
     if s.yourbow > 48.0 {
         let w = WEAPONS[(s.yourbow as usize).saturating_sub(1).min(50)];

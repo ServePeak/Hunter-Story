@@ -7293,3 +7293,40 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   in CI-style run below. Artifacts unchanged (still current
   from cont916 builds; code identical).
   LOOP CONTINUES.
+- Continuation 918 (2026-12-12): ENTERPRISE CLEAN-CODE PASS
+  (owner-requested: documented public API, single-responsibility
+  functions, no 5-line-function explosion; guidelines: Rust API
+  Guidelines C-*: doc comments on public items, module docs).
+  MEASURED BASELINE: 363 fns; 125/157 pub fns + 20/20 pub types
+  undocumented; hs-app/hs-web/hs-core-lib lacked //! module docs;
+  longest fns are per-panel renders (render_combat 444 lines,
+  skill_info 441, hs-web start 429, window_event 373,
+  render_options 352) - panel painters are inherently linear
+  sequences; splitting them further was REJECTED (would create
+  the 5-line-helper explosion the owner asked to avoid, and
+  risks pixel drift for zero clarity gain - each panel steps
+  already read as numbered SWF placement sequences).
+  SHIPPED (docs-only, zero behavior change):
+  - /// docs on ALL public types/fns/consts in hs-core,
+    hs-render, hs-assets, hs-app, hs-web (185 insertions
+    incl. module docs; recount: 0 undocumented pub items left
+    outside data_generated.rs which is generator-owned).
+    Docs state SWF semantics + units + invariants, not
+    paraphrase of the name (e.g. tabs_unlocked thresholds,
+    ARROW_PX registration, blend rounding contract).
+  - //! module docs added to hs-app, hs-web, hs-core crate roots
+    (hs-app/hs-web leading // summaries converted).
+  - Cryptic-name audit: no single-letter locals in non-test
+    sim/render code worth renaming (loop/index vars only);
+    SWF-parity names (m.x, s.save) retained deliberately -
+    they mirror AS2 field names in the scripts.
+  - fmt normalized the new doc blocks (cargo fmt --check clean).
+  Deliberately NOT done: extracting panel sub-helpers,
+  renaming SWF-literal identifiers, doc comments on private
+  test helpers. Private fns already carry contNNN provenance
+  comments at the same density as the ledger.
+  VERIFY: tests 101 green; clippy clean --all-targets; fmt
+  clean; dumps 25/25 identical; artifacts rebuilt current
+  (mac codesign OK, win icon OK, android_main OK + APK signed
+  OK, wasm dist regenerated).
+  LOOP CONTINUES.

@@ -17,9 +17,13 @@ use hs_core::{apply_commas, Phase, Sim, BADGES, MISSIONS, WEAPONS};
 mod framebuffer;
 pub use framebuffer::Framebuffer;
 
+/// Framebuffer width in pixels (stage width).
 pub const W: u32 = FRAME_W;
+/// Framebuffer height in pixels (stage height).
 pub const H: u32 = FRAME_H;
 
+/// Every clickable UI intent, produced by hit-testing zones and
+/// consumed by apply_action (single implementation for all shells).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
     OpenPanel(Panel),
@@ -58,6 +62,7 @@ pub enum UiAction {
     IntroPrev,
 }
 
+/// Top-level menu panel shown in the hub (menu/shop/skills/...).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Panel {
     Intro,
@@ -94,6 +99,8 @@ pub enum Panel {
 // buy 1541 (101,0) 30x28; fortune 1553 (491,109.55) same; ascend 1568
 // (491.1,199.6) same; shop btn 1558 (425.4,248) 90x33; mission 1557 (533,248).
 
+/// Clickable rectangle with its action and debug label.
+/// Built fresh each render; hit_test picks the topmost match.
 #[derive(Clone, Debug)]
 pub struct Zone {
     pub x: f32,
@@ -105,11 +112,13 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// Whether point (x,y) is inside this zone.
     pub fn hit(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
 }
 
+/// Action of the topmost zone containing (x,y), if any.
 pub fn hit_test(zones: &[Zone], x: f32, y: f32) -> Option<UiAction> {
     for z in zones.iter().rev() {
         if z.hit(x, y) {
@@ -122,6 +131,9 @@ pub fn hit_test(zones: &[Zone], x: f32, y: f32) -> Option<UiAction> {
 type GlyphKey = (u8, u16, u32, u32, u32);
 type GlyphEntry = (f32, f32, Vec<(i32, i32, f32)>);
 
+/// CPU renderer: Sim + AssetPack -> Framebuffer + zones.
+/// Owns font programs and the glyph raster cache; stateless per frame
+/// apart from that cache.
 #[derive(Clone)]
 pub struct Renderer {
     font: FontArc,
@@ -201,6 +213,7 @@ struct ScaledFonts<'a> {
 // (placements, width) directly and ScaledFonts is constructed per call.
 
 impl Renderer {
+    /// Build a renderer from a pack's (pre-parsed where possible) fonts.
     pub fn new(pack: &AssetPack) -> Self {
         // cont686 H16: prefer pre-parsed FontArcs from AssetPack (Arc clone, no
         // TTF byte clone/reparse); fall back to Vec parsing for manual packs.
@@ -655,6 +668,8 @@ impl Renderer {
         total
     }
 
+    /// Draw regular-weight text at (x,y) with device-font fallback
+    /// per glyph (SWF parity, cont227/641).
     pub fn draw_text(
         &self,
         fb: &mut Framebuffer,
@@ -667,6 +682,7 @@ impl Renderer {
         self.draw_text_ex(fb, x, y, size, color, s, 1.0);
     }
 
+    /// Draw text with an explicit font slot and clip width.
     pub fn draw_text_ex(
         &self,
         fb: &mut Framebuffer,
@@ -688,6 +704,7 @@ impl Renderer {
             alpha,
         );
     }
+    /// Draw bold text (device bold advances, bold-subset outlines).
     pub fn draw_text_bold(
         &self,
         fb: &mut Framebuffer,
@@ -4357,6 +4374,9 @@ fn skill_cells_for_tab(tab: usize) -> &'static [(usize, i32, i32)] {
 fn as_i(v: f64) -> i64 {
     v.round() as i64
 }
+/// Apply one UI action to Sim/panel/page state.
+/// Single implementation shared by all shells (cont913); `dirty`
+/// requests a save/refresh on the shell side.
 pub fn apply_action(
     sim: &mut Sim,
     panel: &mut Panel,

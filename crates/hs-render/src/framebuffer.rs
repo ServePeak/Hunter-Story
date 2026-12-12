@@ -3,9 +3,13 @@
 
 use hs_assets::{AssetPack, Rect, FRAME_H, FRAME_W};
 
+/// Framebuffer width in pixels (stage width).
 pub const W: u32 = FRAME_W;
+/// Framebuffer height in pixels (stage height).
 pub const H: u32 = FRAME_H;
 
+/// 640x300 RGBA8 software framebuffer with dirty-row tracking
+/// for partial uploads (cont686).
 pub struct Framebuffer {
     pub w: u32,
     pub h: u32,
@@ -24,6 +28,7 @@ impl Default for Framebuffer {
 }
 
 impl Framebuffer {
+    /// Zero-initialised framebuffer.
     pub fn new() -> Self {
         Self {
             w: W,
@@ -46,6 +51,7 @@ impl Framebuffer {
             self.dirty_hi = self.dirty_hi.max(y1);
         }
     }
+    /// Clear dirty-row tracking (after a successful upload).
     pub fn reset_dirty(&mut self) {
         self.dirty_lo = 0;
         self.dirty_hi = 0;
@@ -78,6 +84,8 @@ impl Framebuffer {
         }
         Some(((y as u32 * self.w + x as u32) * 4) as usize)
     }
+    /// Source-over blend of a solid color at alpha `a` (f32 path:
+    /// rounds src*a + dst*(1-a) per channel; alpha forced opaque).
     pub fn blend(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
         if let Some(i) = self.idx(x, y) {
             let a = a.clamp(0.0, 1.0);
@@ -135,6 +143,7 @@ impl Framebuffer {
             self.pixels[i + 3] = 255;
         }
     }
+    /// Fill an axis-aligned rect; clipped once, row-slice copies.
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
         // cont686 H8: clip once, then contiguous row-slice copies (was per-pixel idx()).
         let x0 = x.max(0);
@@ -886,6 +895,8 @@ impl Framebuffer {
     ) {
         self.blit_cxform_scaled(pack, r, ox, oy, 1.0, false, 1.0, mult, add, 256);
     }
+    /// Blit with CXFORMWITHALPHA color transform
+    /// (out = clamp(src*mult/amult + add)) and optional flip/scale.
     pub fn blit_cxform_scaled(
         &mut self,
         pack: &AssetPack,
@@ -1145,6 +1156,7 @@ impl Framebuffer {
             }
         }
     }
+    /// Blit main-timeline frame background `n` (1-based).
     pub fn blit_frame_bg(&mut self, pack: &AssetPack, frame_no: usize) {
         // cont789 #7: decode into a thread-local scratch instead of cloning
         // 768KB per panel paint via frame(). Same bytes (frame_into parity).

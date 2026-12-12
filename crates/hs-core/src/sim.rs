@@ -9,18 +9,27 @@ pub use crate::entities::{Arrow, DmgNum, Monster, Phase, PickIcon, Results, ARRO
 use crate::save::Save;
 use crate::{MissionInfo, SpawnSlot};
 
+/// Arrow gravity per tick^2 (SWF literal).
 pub const GRAVITY: f64 = 0.45;
+/// Stage width in pixels.
 pub const STAGE_W: f64 = 640.0;
+/// Stage height in pixels.
 pub const STAGE_H: f64 = 300.0;
+/// Hunter anchor x on the combat stage.
 pub const HUNTER_X: f64 = 32.0;
+/// Hunter anchor y on the combat stage.
 pub const HUNTER_Y: f64 = 232.0;
+/// Ground line y (monster spawn baseline).
 pub const GROUND_Y: f64 = 256.0;
 
+/// AS2 Math.round: half rounds toward +infinity.
 pub fn as_round(v: f64) -> f64 {
     // Math.round: half rounds toward +infinity
     (v + 0.5).floor()
 }
 
+/// Full game state: save, combat entities, timers and panel state.
+/// One instance per shell; advanced only via tick()/action methods.
 pub struct Sim {
     pub save: Save,
     pub phase: Phase,
@@ -117,6 +126,7 @@ pub struct Sim {
 }
 
 impl Sim {
+    /// Fresh state from save `s` (runs frame-1 migration on first entry).
     pub fn new(save: Save) -> Self {
         let mut rng = || 0.5f64;
         let mut save = save;
@@ -219,6 +229,7 @@ impl Sim {
         }
     }
 
+    /// xorshift64* PRNG; deterministic substitute for AS2 Math.random().
     pub fn rng(&mut self) -> f64 {
         // xorshift64* - deterministic; AS2 Math.random() source is unseeded in original.
         let mut x = self.rng_state;
@@ -229,13 +240,16 @@ impl Sim {
         let v = x.wrapping_mul(0x2545F4914F6CDD1D);
         ((v >> 11) as f64) / ((1u64 << 53) as f64)
     }
+    /// Random 0..1000 roll (spawn odds are per-1000).
     pub fn rand1000(&mut self) -> f64 {
         self.rng() * 1000.0
     }
 
+    /// Mission definition by key ("1".."90", "X1"), if defined.
     pub fn mission_by_key(&self, key: &str) -> Option<&'static MissionInfo> {
         MISSIONS.iter().find(|m| m.key == key)
     }
+    /// Number of missions unlocked by total GP acquired.
     pub fn howmany_missions(&self) -> usize {
         let m81r = MISSIONS
             .iter()
@@ -255,6 +269,7 @@ impl Sim {
             80
         }
     }
+    /// Whether mission `key` may be started (GP gate + zakum gate).
     pub fn mission_unlocked(&self, m: &MissionInfo) -> bool {
         if m.is_placeholder() {
             return false;
@@ -273,9 +288,11 @@ impl Sim {
         self.save.totalgp >= m.req_gp
     }
 
+    /// Start mission `key` if unlocked (enters combat phase).
     pub fn start_mission(&mut self, key: &str) {
         self.start_mission_inner(key, None);
     }
+    /// Start the X1 ascendance mission if its gates are met.
     pub fn start_ascendance(&mut self) {
         // DefineButton2_1565: requires mesos>=99999999, sk24>=11, level>=160; costs 1 meso (bug preserved)
         if self.save.mesos < 99999999.0 || self.save.sk(24) < 11.0 || self.save.level < 160.0 {
@@ -448,6 +465,7 @@ impl Sim {
         id
     }
 
+    /// Mouse-down firing input (charges bow power, starts aim).
     pub fn press_fire(&mut self) {
         if self.phase != Phase::Combat {
             return;
@@ -459,6 +477,7 @@ impl Sim {
         }
         self.charging = true;
     }
+    /// Mouse-up firing input (looses arrow at aim point).
     pub fn release_fire(&mut self, mx: f64, my: f64) {
         self.charging = false;
         if self.phase != Phase::Combat {
@@ -648,6 +667,7 @@ impl Sim {
         }
         self.bowpower = 0.0;
     }
+    /// Cycle quality LOW->MEDIUM->HIGH->BEST->LOW (btn 1517).
     pub fn cycle_quality(&mut self) {
         // btn 1517: HIGH->BEST, MEDIUM->HIGH, LOW->MEDIUM, BEST->LOW (quality idx 0..3); qual_txt.text = _quality (uppercase)
         self.save.quality = match self.save.quality {
@@ -658,15 +678,18 @@ impl Sim {
         };
         self.qual_touched = true;
     }
+    /// Quality label exactly as the SWF shows it in the options header.
     pub fn qual_display(&self) -> &'static str {
         // 1533 load sets qual_txt.text = _root._quality ("HIGH" default) on entry,
         // overwriting the field's "High" initialText before first paint (cont681;
         // title-case display was ours-only).
         self.quality_name()
     }
+    /// Quality id name: LOW/MEDIUM/HIGH/BEST.
     pub fn quality_name(&self) -> &'static str {
         ["LOW", "MEDIUM", "HIGH", "BEST"][(self.save.quality.min(3)) as usize]
     }
+    /// Snapshot of earned badges (ids 1..=86, plus secrets) for "new" marks.
     pub fn badge_seen_snapshot(&mut self) -> Vec<bool> {
         // cont789 NEW-27a: Vec<bool> indexed by badge id (1..=86) and
         // x1..x4 at 0..3, built from badge_seen map without cloning it.
@@ -700,6 +723,7 @@ impl Sim {
         }
         snap
     }
+    /// Enter badge panel bookkeeping (views counter -> badges 75/76).
     pub fn view_badges(&mut self) {
         // btn 1213: badgeviews++; >=10 badge75, >=100 badge76; then badgemenutest (frame10 load)
         self.save.badgeviews += 1.0;
@@ -711,6 +735,7 @@ impl Sim {
         }
         self.badgemenutest();
     }
+    /// Highest earned numbered badge id (drives badge paging).
     pub fn badge_high(&self) -> i32 {
         // event_mc load: highbadge = max earned badge id (loop 1..=howmanybadges=86)
         // cont789 NEW-27a: integer keys avoid 86 to_string() allocs; get by
@@ -728,6 +753,7 @@ impl Sim {
         }
         high
     }
+    /// Number of numbered-badge pages (7 per page).
     pub fn badge_pages(&self) -> i32 {
         // event_mc load: badgepages = floor((highbadge-1)/7); if(badgepages==0) badgepages++.
         // highbadge=0 -> floor(-1/7) = -1 (AS2 Math.floor) and -1 != 0, so pages stays -1.
@@ -737,6 +763,7 @@ impl Sim {
         }
         p
     }
+    /// Highest earned secret badge id (x1..x4).
     pub fn sbadge_high(&self) -> i32 {
         // frame11 load: highbadge over badgex1..howmanysecretbadges(4)
         let mut high = 0i32;
@@ -747,6 +774,7 @@ impl Sim {
         }
         high
     }
+    /// Number of secret-badge pages.
     pub fn sbadge_pages(&self) -> i32 {
         // frame11 drawBadge: badgepages=floor((highbadge-1)/7); if 0 -> ++ (cont464)
         let mut p = ((self.sbadge_high() - 1) as f64 / 7.0).floor() as i32;
@@ -755,6 +783,7 @@ impl Sim {
         }
         p
     }
+    /// Page the numbered-badge panel (prev/next with SWF gates).
     pub fn page_badges(&mut self, d: i32) {
         // btn1589/1590 verbatim: prev if offset>0; next if offset<badgepages && highbadge>7
         if d < 0 {
@@ -766,6 +795,7 @@ impl Sim {
         }
         self.badge_seen_snap = self.badge_seen_snapshot();
     }
+    /// Page the secret-badge panel.
     pub fn page_sbadges(&mut self, d: i32) {
         // btn1611/1612 verbatim (sbadgepages from badgex highbadge; next gate highbadge>7 unreachable for >4 secrets)
         if d < 0 {
@@ -778,20 +808,24 @@ impl Sim {
         }
         self.badge_seen_snap = self.badge_seen_snapshot();
     }
+    /// Mark a mission-click as indecisive (press-without-release state).
     pub fn set_indecisive_mission(&mut self, mid: f64) {
         // btn1194 releaseOutside: indecisive=true, indecisiveno=mid
         self.indecisive = true;
         self.indecisiveno = mid;
     }
+    /// Mark the non-mission indecisive state (btn 1460 releaseOutside).
     pub fn set_indecisive(&mut self) {
         // btn1460 releaseOutside: indecisive=true
         self.indecisive = true;
     }
+    /// Clear both indecisive flags (mission-list load).
     pub fn reset_indecisive(&mut self) {
         // mlister load (1224_1200_8 / 1496_1200_7): indecisive=false, indecisiveno=0
         self.indecisive = false;
         self.indecisiveno = 0.0;
     }
+    /// J-key press (mission shortcut bookkeeping, mlast--).
     pub fn press_j(&mut self) {
         // btn1443 keyPress J: mlast-- unconditionally (may go negative; arrowcounter2 turns white at ==0)
         self.mlast -= 1.0;
@@ -799,11 +833,13 @@ impl Sim {
             self.mlast_white = true;
         }
     }
+    /// Toggle dump-all-points view (Space handler on skills panel).
     pub fn toggle_shiftkeydown(&mut self) {
         // 1333 Space handler + load reset
         self.shiftkeydown = !self.shiftkeydown;
         self.dumppts_toggled = true;
     }
+    /// Load-time state for the options panel (frame 6 placements).
     pub fn enter_options_view(&mut self) {
         // SWF 1533 is placed only on main frame 6: leaving Options unloads it
         // (pick icons gone), re-entry load sets nowpicking=false, chosendigit=0 (cont672).
@@ -811,11 +847,13 @@ impl Sim {
         self.pick_icons.clear();
         self.chosen_digit = 0;
     }
+    /// Load-time state for the skills panel (resets shiftkeydown).
     pub fn enter_skills_view(&mut self) {
         // 1333 load: shiftkeydown=false (dumppts text/color recomputed in render from state)
         self.shiftkeydown = false;
         self.dumppts_toggled = false;
     }
+    /// Pick the hotkey slot being configured (btn 1501 release).
     pub fn key_pick_digit(&mut self, digit: i32) {
         // btn 1501 release: if !nowpicking { nowpicking=true; chosendigit=digit; spawn hotkey icons }
         // curhotkey_mc freezes at click point while picking (1533 enterFrame gates on !nowpicking);
@@ -851,6 +889,7 @@ impl Sim {
             putx += 36.0;
         }
     }
+    /// Assign the picked skill to the chosen hotkey slot (btn 1513).
     pub fn key_assign(&mut self, st: i32) {
         // btn 1513 release: keyconfig[chosen]=st; keyconfigskno[chosen]=skno(st); nowpicking=false
         let d = self.chosen_digit;
@@ -879,6 +918,7 @@ impl Sim {
         self.now_picking = false;
         self.pick_icons.clear();
     }
+    /// Skills offered in the hotkey picker (plain + owned actives).
     pub fn hotkey_choices(&self) -> Vec<(i32, String)> {
         // btn 1501 spawn list: plain always, then owned active skills in order
         let mut v = vec![(1i32, "00".to_string())];
@@ -903,6 +943,7 @@ impl Sim {
         }
         v
     }
+    /// Activate a configured hotkey (only while combat input is live).
     pub fn select_hotkey(&mut self, slot: usize) {
         // btn1443 (sole carrier of q/w/e/a/s/d keyPress) exists only on the
         // combat frame; in menu the keys do nothing (cont670).
@@ -926,6 +967,7 @@ impl Sim {
             self.shottype = st;
         }
     }
+    /// Abort combat to the Results panel.
     pub fn quit_to_results(&mut self) {
         if self.phase != Phase::Combat {
             return;
@@ -935,6 +977,7 @@ impl Sim {
         self.save.alltotalquits += 1.0;
         self.finish_mission(true);
     }
+    /// Current boss (hp, max hp) while a boss fight is active.
     pub fn boss_hp(&self) -> Option<(f64, f64)> {
         // While bossfight persists (incl. after NaN boss clip removal), SWF hpbar reads
         // bossmonster_mc.hp (last value; undefined once removed) - render uses boss_hp_last.
@@ -944,10 +987,12 @@ impl Sim {
             None
         }
     }
+    /// Whether a boss fight is currently active.
     pub fn boss_present(&self) -> bool {
         self.monsters.iter().any(|m| m.bossres.is_some())
     }
 
+    /// Advance the simulation one fixed 30 Hz step (dispatches by phase).
     pub fn tick(&mut self) {
         self.frame += 1;
         // 1514 enterFrame: rise to puty at 6.5/frame, then ease x 20%/frame to putx
@@ -1570,6 +1615,7 @@ impl Sim {
         }
     }
 
+    /// Grade and close the current mission (win/lose -> Results).
     pub fn finish_mission(&mut self, _quit: bool) {
         self.save.alltotalquits -= 1.0; // SWF grader load: unconditional -- (oven ++ nets 0; no clamp)
         self.save.mshots = self.save.mhit + self.save.mmiss;
@@ -1794,6 +1840,7 @@ impl Sim {
         }
     }
 
+    /// Badge-menu bookkeeping run on panel entry.
     pub fn badgemenutest(&mut self) {
         let s = &mut self.save;
         if s.level > 10.0 {
@@ -1955,6 +2002,7 @@ impl Sim {
         was && !self.popup_allows // cont686: shells re-render once when the latch flips
     }
     // ---- meta actions (menus) ----
+    /// Spend SP on skill `n` (shift = spend all possible).
     pub fn spend_skill(&mut self, n: usize, shift: bool) -> bool {
         if self.save.skillpoints <= 0.0 {
             return false;
@@ -2005,6 +2053,7 @@ impl Sim {
         true
     }
 
+    /// Mesos cost of the next bow tier.
     pub fn bow_cost(&self, bid: usize) -> Option<f64> {
         if (bid as f64) <= self.save.yourbow {
             return None;
@@ -2016,6 +2065,7 @@ impl Sim {
         let cur = WEAPONS[(self.save.yourbow as usize).saturating_sub(1).min(50)];
         Some(as_round(w.cost - cur.cost * 0.95))
     }
+    /// Buy the next bow tier if affordable.
     pub fn buy_bow(&mut self, bid: usize) -> bool {
         let cost = match self.bow_cost(bid) {
             Some(c) => c,
@@ -2049,9 +2099,11 @@ impl Sim {
         self.save.bowsbought += 1.0;
         true
     }
+    /// Mesos cost formula for a skill-points reset.
     pub fn sp_reset_cost(&self) -> f64 {
         self.save.spresets * self.save.level * 4200.0
     }
+    /// Reset all spent skill points for mesos.
     pub fn buy_sp_reset(&mut self) -> bool {
         let cost = self.sp_reset_cost();
         if self.save.mesos < cost {
@@ -2088,9 +2140,11 @@ impl Sim {
         self.sp_reset_done = true; // btn1541 gotoAndStop(2) on sprite1544: row frame2 message state
         true
     }
+    /// Mesos cost of the next fortune draw.
     pub fn fortune_cost(&self) -> f64 {
         1.0
     }
+    /// Draw a fortune (random stat bonus, meso sink).
     pub fn buy_fortune(&mut self) -> Option<&'static str> {
         if self.save.mesos < 1.0 {
             return None;
@@ -2132,10 +2186,12 @@ impl Sim {
         self.fortune_msg = Some(msg);
         Some(msg)
     }
+    /// Clear the fortune message (panel entry reset).
     pub fn clear_fortune_msg(&mut self) {
         self.fortune_msg = None;
         self.sp_reset_done = false;
     } // 1544/1553 loads reset on panel entry
+    /// Curiosity-shop Zakum unlock gate (btn 1557/1558).
     pub fn unlock_zakum(&mut self) -> bool {
         // DefineButton2_1557/1558: curiosity-shop gate; badluck forces Zakum entry
         if !self.badluck {
@@ -2148,6 +2204,7 @@ impl Sim {
         self.badluck_entry = false;
         true
     }
+    /// Mesos cost of the next score-type upgrade.
     pub fn score_type_cost(&self) -> f64 {
         if self.save.canzakum && !self.save.dynascoretype && self.save.ascents > 0.0 {
             9_999_999.0
@@ -2155,6 +2212,7 @@ impl Sim {
             1.0
         }
     }
+    /// Buy the next score-type upgrade.
     pub fn buy_score_type(&mut self) -> bool {
         let c = self.score_type_cost();
         if self.save.mesos < c {
@@ -2167,6 +2225,7 @@ impl Sim {
         true
     }
     // ---- Ascend flow: frame_13 (nag) + frame_14 (BP alloc), btns 1626/1631/1633/1634/1663-1667/1672/1646/1641 ----
+    /// Enter the ascendance nag dialog (frame sequence start).
     pub fn enter_ascend_nag(&mut self) {
         self.nag_page = 1;
         if !self.save.secondchance {
@@ -2175,16 +2234,19 @@ impl Sim {
         self.nag_num = if self.save.secondchance { 0 } else { 50 };
         self.ascend_msg.clear();
     }
+    /// Advance the ascendance nag dialog.
     pub fn nag_next(&mut self) {
         if self.nag_page < 4 {
             self.nag_page += 1;
         }
     }
+    /// Go back one nag dialog frame.
     pub fn nag_prev(&mut self) {
         if self.nag_page > 1 && self.nag_page < 4 {
             self.nag_page -= 1;
         }
     }
+    /// Decline ascendance at the nag prompt (may exhaust second chance).
     pub fn nag_no(&mut self) -> bool {
         // true = exhausted nagStr26 -> secondchance=false, entered frame14 alloc
         if self.nag_num < 26 {
@@ -2196,10 +2258,12 @@ impl Sim {
             true
         }
     }
+    /// Accept ascendance (enters BP-allocation view).
     pub fn nag_yes(&mut self) {
         self.ascend_guilt = true;
         self.enter_ascend_alloc();
     }
+    /// Enter the ascension BP-allocation view.
     pub fn enter_ascend_alloc(&mut self) {
         if self.ascend_guilt {
             self.bonus_point = 200.0;
@@ -2213,9 +2277,11 @@ impl Sim {
             self.bonus_point as i64
         );
     }
+    /// Reset allocated BP to the pre-ascension baseline.
     pub fn ascend_reset_bp(&mut self) {
         self.enter_ascend_alloc();
     }
+    /// Allocate one ascension BP to stat `k`.
     pub fn ascend_alloc(&mut self, idx: usize) {
         if self.bonus_point <= 0.0 || idx >= 5 {
             return;
@@ -2231,6 +2297,7 @@ impl Sim {
             "You have no bonus points left. If you made a mistake, press BP Reset.".to_string()
         };
     }
+    /// Confirm ascension allocation (applies and persists).
     pub fn ascend_confirm(&mut self) -> bool {
         if self.bonus_point != 0.0 {
             self.ascend_msg = format!(
@@ -2244,6 +2311,7 @@ impl Sim {
         self.ascend([p[3], p[0], p[1], p[4], p[2]]);
         true
     }
+    /// Clear the save and restart at frame 1 (btn 1537).
     pub fn delete_save(&mut self) {
         // btn 1537: my_so.clear(); gotoAndPlay(1) — frame-1 DoAction re-runs on the empty
         // SharedObject: migration chain to lastver=122 + _root runtime var resets +
@@ -2307,6 +2375,7 @@ impl Sim {
         self.next_monster_id = 1;
         self.next_arrow_id = 1;
     }
+    /// Buy the total-stats view access (btn 1561, 1234 mesos).
     pub fn buy_total_stats(&mut self) -> bool {
         // btn 1561: mesos>=1234 -> mesos-=1234 -> frame9
         if self.save.mesos < 1234.0 {
@@ -2315,9 +2384,11 @@ impl Sim {
         self.save.mesos -= 1234.0;
         true
     }
+    /// Cancel ascendance allocation and return to the menu.
     pub fn ascend_cancel(&mut self) {
         self.phase = Phase::Menu;
     }
+    /// Current ascendance nag dialog body text.
     pub fn nag_text(&self) -> &'static str {
         if self.nag_page == 4 {
             const S: [&str; 27] = [
@@ -2359,6 +2430,7 @@ impl Sim {
             ""
         }
     }
+    /// Perform ascension (bonus points awarded, stats reset per SWF).
     pub fn ascend(&mut self, bonus: [f64; 5]) {
         // DefineButton2_1646 (bonuspoint==0 gate handled by shell)
         let speed = self.save.alltotalmissions - self.save.curmissions;
@@ -2445,11 +2517,13 @@ impl Sim {
         self.save.keyconfigskno[0] = "00".to_string(); // SWF verbatim: only slot1 name reset (cont413)
         self.phase = Phase::Menu;
     }
+    /// Refresh menu derived values (GP/mission gating display).
     pub fn recompute_menu(&mut self) {
         recompute_stats(&mut self.save);
         self.expmulti = 1.0 + self.save.expbonus * 0.07;
         self.mesomulti = 1.0 + self.save.mesobonus * 0.15;
     }
+    /// Minimum damage roll used for display/grading.
     pub fn min_damage(&self) -> f64 {
         if self.save.sk(16) > 0.0 {
             as_round(self.save.damage * (self.save.sk(16) * 1.5 + 60.0) * 0.01)
@@ -2457,6 +2531,7 @@ impl Sim {
             as_round(self.save.damage * (self.save.sk(1) * 10.0 / 3.0 + 10.0) * 0.01)
         }
     }
+    /// Maximum damage roll used for display/grading.
     pub fn max_damage(&self) -> f64 {
         as_round(self.save.damage)
     }

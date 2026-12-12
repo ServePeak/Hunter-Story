@@ -1,3 +1,8 @@
+//! hs-core: deterministic simulation, save data and game tables.
+//!
+//! Pure logic: no rendering, no platform APIs. Shells drive `Sim`
+//! at a fixed 30 Hz; rendering lives in hs-render and must stay
+//! bit-identical to the SWF (see docs/FINDING_LEDGER.md).
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // deliberate NaN guards (cont357 parity)
 #![allow(clippy::collapsible_if)] // nested badge gates are not collapsible (cont913)
 
@@ -49,6 +54,8 @@ pub fn apply_commas_into(n: f64, out: &mut String) {
         out.push(digits[i] as char);
     }
 }
+/// AS2 applycommas(): thousands-separated integer string
+/// (delegates to the scratch variant for identical bytes).
 pub fn apply_commas(n: f64) -> String {
     // SWF applycommas: digits = ceil(log10(num)); num<=0 or NaN -> "" -> "0"; digits extracted by floor (truncation).
     if !(n > 0.0) || !n.is_finite() {

@@ -1,4 +1,7 @@
-// hs-web: wasm-bindgen + canvas2d shell over hs-core/hs-render. Blits only.
+//! hs-web: wasm-bindgen + canvas2d shell over hs-core/hs-render.
+//!
+//! Mirrors hs-app's shell role (30 Hz fixed step, event listeners,
+//! dirty-band canvas upload, rAF-gated rendering) for the browser.
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // deliberate NaN guards (cont357 parity)
 #![allow(clippy::collapsible_if)] // nested badge gates are not collapsible (cont913)
 
@@ -311,6 +314,8 @@ impl State {
 
 type RafClosure = Closure<dyn FnMut(f64)>;
 
+/// wasm entry point: build state, wire input listeners, kick the
+/// rAF loop and paint the first frame synchronously.
 #[wasm_bindgen(start)]
 pub fn start() {
     let doc = web_sys::window().unwrap().document().unwrap();

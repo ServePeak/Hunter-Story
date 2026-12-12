@@ -56,14 +56,17 @@ fn index() -> &'static [Entry] {
     })
 }
 
+/// Dense mask entry index for a monster link (cached on Monster).
 pub fn mask_entry_index(link: &str) -> Option<usize> {
     // cont686 H11: dense entry index cached on Monster at spawn; avoids the
     // per-pixel linear name scan in mask_hit.
     index().iter().position(|e| e.name == link)
 }
 
+/// One frame of a monster's alpha mask (twips origin + bitpacked rows).
 pub type MaskFrame = (i32, i32, i32, i32, usize, usize);
 
+/// Mask frames for a dense entry index.
 pub fn mask_frames(entry: Option<usize>) -> Option<&'static [MaskFrame]> {
     let e = index().get(entry?)?;
     if e.frames.is_empty() {
@@ -91,6 +94,7 @@ pub fn mask_hit_frames(frames: &[MaskFrame], frame: usize, lx: f64, ly: f64) -> 
     BLOB[idx] & (0x80u8 >> ((xi as usize) & 7)) != 0
 }
 
+/// Point-in-mask test by dense entry index (lx,ly rel registration).
 pub fn mask_hit_indexed(entry: Option<usize>, frame: usize, lx: f64, ly: f64) -> bool {
     let Some(entry) = entry else { return false };
     let Some(e) = index().get(entry) else {
@@ -114,6 +118,7 @@ pub fn mask_hit_indexed(entry: Option<usize>, frame: usize, lx: f64, ly: f64) ->
     BLOB[idx] & (0x80u8 >> ((xi as usize) & 7)) != 0
 }
 
+/// Point-in-mask test by frames slice (lx,ly rel registration origin).
 pub fn mask_hit(link: &str, frame: usize, lx: f64, ly: f64) -> bool {
     // lx,ly: sprite-local px rel to SWF registration origin (0,0), x right, y down, unscaled.
     mask_hit_indexed(mask_entry_index(link), frame, lx, ly)

@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Save value: AS2 loosely-typed fields are f64 or string.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Val {
     Num(f64),
@@ -11,13 +12,16 @@ pub enum Val {
     Str(&'static str),
 }
 
+/// Default skill-tree tab on a fresh save.
 pub fn default_skilltab() -> usize {
     1
 }
+/// Default graphics quality id (HIGH) on a fresh save.
 pub fn default_quality() -> u8 {
     2
 }
 
+/// Persistent player save (SharedObject keylog1337 equivalent).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Save {
@@ -343,9 +347,11 @@ impl Save {
         }
     }
 
+    /// Whether badge `k` is earned.
     pub fn badge(&self, k: &str) -> bool {
         self.badges.get(k).copied().unwrap_or(false)
     }
+    /// Mark badge `k` earned; repeats are no-ops (preserves first-earn order).
     pub fn set_badge(&mut self, k: &str) {
         // cont789 NEW-86a: entry API - repeat sets (hit-rate badges) skip the
         // String clone; first insert allocates once. Exact same map state.
@@ -354,6 +360,7 @@ impl Save {
     fn set_badge_raw(&mut self, k: &str, v: bool) {
         self.badges.insert(k.to_string(), v);
     }
+    /// Current rank of skill `n` (0 if untrained).
     pub fn sk(&self, n: usize) -> f64 {
         if n < self.sk.len() {
             self.sk[n]
@@ -361,6 +368,7 @@ impl Save {
             0.0
         }
     }
+    /// Spendable skill points for a tab rank threshold check.
     pub fn ranksp(&self, rank: usize) -> f64 {
         match rank {
             1 => self.rank1sp,
@@ -375,6 +383,7 @@ impl Save {
             _ => self.rank9000sp,
         }
     }
+    /// Add spendable skill points (rank-up awards).
     pub fn add_ranksp(&mut self, rank: usize) {
         match rank {
             1 => self.rank1sp += 1.0,
@@ -421,6 +430,7 @@ impl Save {
             _ => 100.0,
         }
     }
+    /// MP granted by skill tree `n` (0 for non-MP skills).
     pub fn sk_mp(&self, n: usize) -> f64 {
         let s = self.sk(n);
         match n {
@@ -440,6 +450,7 @@ impl Save {
             _ => 0.0,
         }
     }
+    /// Bonus arrows granted by skill tree `n`.
     pub fn sk_arrows(&self, n: usize) -> f64 {
         let s = self.sk(n);
         match n {
@@ -448,6 +459,7 @@ impl Save {
             _ => 0.0,
         }
     }
+    /// Knockback granted by skill tree `n`.
     pub fn sk_kb(&self, n: usize) -> f64 {
         match n {
             15 => self.sk(15) * 3.0 + 4.0,
@@ -455,9 +467,11 @@ impl Save {
             _ => 0.0,
         }
     }
+    /// Skill-25 performance multiplier contribution.
     pub fn sk25perf(&self) -> f64 {
         20.0 + (2.15 * self.sk(25)).round()
     }
+    /// Maximum attainable rank of skill `n`.
     pub fn skill_max(&self, n: usize) -> f64 {
         match n {
             1 => 15.0,
@@ -480,6 +494,7 @@ impl Save {
             _ => 0.0,
         }
     }
+    /// Whether skill `n`'s prerequisite rank is met.
     pub fn skill_prereq_met(&self, n: usize) -> bool {
         match n {
             8 => self.sk(6) >= 10.0,
@@ -492,6 +507,7 @@ impl Save {
             _ => true,
         }
     }
+    /// Rank tier (0..) of skill `n` for tab-unlock thresholds.
     pub fn skill_rank(&self, n: usize) -> usize {
         match n {
             1..=4 | 6 | 8 | 10 => 1,
@@ -503,6 +519,7 @@ impl Save {
             _ => 1,
         }
     }
+    /// tabschecker(): cumulative rank-SP thresholds 42/87/207/357/447.
     pub fn tabs_unlocked(&self) -> usize {
         // tabschecker(): cumulative rank SP thresholds 42/87/207/357/447
         let mut tab = 1usize;
@@ -544,10 +561,12 @@ pub struct SkillInfo {
     pub next_lv: String,
     pub red: bool, // prereq-locked: header fields red (16729156), this_lv white
 }
+/// AS2-integer rendering: rounded decimal, no commas.
 pub fn r0(v: f64) -> String {
     format!("{}", v.round() as i64)
 }
 impl Save {
+    /// Static per-skill display/cost data (name, requirements, costs).
     pub fn skill_info(&self, n: usize) -> SkillInfo {
         let lv = self.sk(n);
         let mx = self.skill_max(n);
@@ -990,6 +1009,7 @@ impl Save {
         }
     }
 }
+/// AS2 Number::toString: Infinity/-Infinity/NaN spelled out.
 pub fn fmt_as2(v: f64) -> String {
     // AS2 Number::toString: Infinity/-Infinity/NaN spelled out (Rust Display gives inf/NaN)
     if v.is_infinite() {
@@ -1008,6 +1028,7 @@ pub fn fmt_as2(v: f64) -> String {
         format!("{}", v)
     }
 }
+/// Skill-info "outside" hint text by skill index.
 pub fn outside_text(i: i64) -> &'static str {
     match i {
         1 => "14% chance of making new friends",

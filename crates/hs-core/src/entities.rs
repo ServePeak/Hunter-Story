@@ -3,6 +3,7 @@
 
 use crate::data::monster_dims;
 
+/// One placed pick-icon (hotkey-configuration slot) on the options panel.
 #[derive(Clone, Debug)]
 pub struct PickIcon {
     pub st: i32,
@@ -12,6 +13,8 @@ pub struct PickIcon {
     pub puty: f64,
 }
 
+/// Live monster instance: position/velocity, template link, cached
+/// collision dims and mask entry (see arrow_shape_hit).
 pub struct Monster {
     pub id: u64,
     pub slot: usize,
@@ -52,6 +55,7 @@ pub struct Monster {
     pub mask_frames: Option<&'static [crate::monster_masks::MaskFrame]>,
 }
 
+/// Live arrow instance in flight.
 #[derive(Clone, Debug)]
 pub struct Arrow {
     pub id: u32,
@@ -74,6 +78,7 @@ pub struct Arrow {
     pub rot_cos: f64,
 }
 
+/// Floating damage number spawned on a hit.
 #[derive(Clone, Debug)]
 pub struct DmgNum {
     pub x: f64,
@@ -85,6 +90,7 @@ pub struct DmgNum {
     pub life: i32,
 }
 
+/// Top-level game phase driving Sim::tick dispatch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Phase {
     Menu,
@@ -92,6 +98,7 @@ pub enum Phase {
     Results,
 }
 
+/// End-of-mission grading snapshot shown on the Results panel.
 #[derive(Clone, Debug)]
 pub struct Results {
     pub grade: i32,
@@ -110,6 +117,7 @@ pub struct Results {
 // against assets/pack/atlas.png): 33x8 bitmap, registration (15,1) -> shaft extends +x (tip at
 // local x=17), fletching at x -1..4. SWF collision is monster.hitTest(arrow_mc): object-vs-object
 // shape overlap (1378 enterFrame), so every arrow pixel is tested, not just the registration point.
+/// Arrow sprite 1172's shared alpha>20 pixel set (33x8, registration (15,1)).
 pub static ARROW_PX: &[(f64, f64)] = &[
     (-1.0, -1.0),
     (-1.0, 0.0),
