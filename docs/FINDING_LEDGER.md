@@ -5718,3 +5718,78 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   (examples unchanged in behavior); hs-render tests 39 green.
   No game-path code changed this cycle pair.
   LOOP CONTINUES (paired-A/B protocol now enforced by harness).
+- Continuation 813 (2026-12-11): INFINITE-LOOP Cycles 35-36
+  (find-only; no code change). Baseline eee0811 (cont812).
+  profile_ab panels gauge (identical code both arms): Menu
+  0.96x, Skills 1.04x, Options 1.01x, Badges 1.10x, Intro 0.92x
+  (min-of-blocks) - all within method noise; no panel regressed
+  since cont808. Harness validated across panels.
+  POPULATED COMBAT census (mission 90, in-combat, warm):
+  render 13 allocs/224B; tick x30 0 allocs/0B. Scratch discipline
+  (cont789 + NEW-100a cont808) holds under live state.
+  NO candidates >=1.15x paired this cycle pair.
+  VERIFY: no code changed (cont808 state: 101 tests, 25/25).
+  LOOP CONTINUES (profile_ab is now the standing harness).
+- Continuation 814 (2026-12-11): INFINITE-LOOP Cycles 37-38
+  (tooling determinism; no code change). Baseline ae22cd0.
+  GENERATORS deterministic at HEAD: gen_data.py regen ==
+  data_generated.rs byte-identical (51 weapons/91 badges/91
+  missions); gen_masks.py regen == monster_masks.bin
+  byte-identical (407195B, 78 links). Build pipeline repro-
+  ducible; no churn to commit from regen (git status clean).
+  fidelity_audit.py runs clean -> /tmp/fidelity/frames.json.
+  NO optimization candidates (build-time tooling; runtime paths
+  already swept cont791-813).
+  VERIFY: no code changed (cont808 state: 101 tests, 25/25;
+  generators byte-identical outputs).
+  LOOP CONTINUES (profile_ab standing harness).
+- Continuation 815 (2026-12-11): INFINITE-LOOP Cycles 39-40
+  (pack determinism + full verify; no code change). Baseline
+  3b7291a (cont814).
+  pack.py REGEN: atlas.png + manifest.json BYTE-IDENTICAL to
+  shipped (2048x2858 shelf + session appends, 330 rects/115
+  sprites); frame_*.png unchanged (git clean). arial.ttf subset
+  regen differs in BYTES only (same size 14908B; fontTools:
+  71 glyphs, upem 1024, cmap identical 68 entries, hmtx 0 diffs,
+  widths 0 diffs) - fonttools non-deterministic padding/checksum
+  bytes ("too much hmtx"/"extra bytes in head" warnings).
+  REVERTED the arial.ttf churn (git checkout) - shipped font is
+  semantically identical to regen; keeping HEAD bytes avoids
+  needless binary churn in pack/. NOTE for future regens:
+  expect arial.ttf byte diff on every run; verify via cmap/hmtx
+  equality (recipe above) rather than cmp.
+  FULL VERIFY at HEAD: cargo test --release 101 green (61+39+1);
+  dumps 25/25 hashes identical to cont796 set. Tree clean.
+  LOOP CONTINUES (profile_ab standing harness).
+- Continuation 816 (2026-12-11): INFINITE-LOOP Cycles 41-42
+  (PGO attempt; no code change). Baseline 8aec089 (cont815).
+  PGO FEASIBILITY: instrumented build OK (-Cinstrument-coverage),
+  training runs OK (bench+dumps, 3x profraw ~795KB). BLOCKED at
+  merge: rustc 1.99.0 (2026-09-28) emits raw profile format v11;
+  available llvm-profdata (NDK 28/30 toolchains, MacPorts LLVM
+  22.1.8) expect v10 -> "no profile can be merged". The follow-up
+  plain rebuild masquerading as PGO was DISCARDED (not shipped,
+  not measured - honest null). Recipe when unblocked: build
+  -Cinstrument-coverage -> train bench+dumps -> llvm-profdata
+  merge (matching version) -> rebuild -Cprofile-use=merged.
+  Expected gain class (literature): 5-15% on branchy render code;
+  MUST pass paired A/B (profile_ab scenarios as separate binaries)
+  + 25-hash parity before any adoption. REJECTED now on tooling.
+  VERIFY: no code changed (cont808 state: 101 tests, 25/25);
+  instrumented artifacts deleted, target/ plain rebuild restored
+  via cargo (no RUSTFLAGS leakage into shipped builds).
+  LOOP CONTINUES (paired-A/B protocol).
+- Continuation 817 (2026-12-11): INFINITE-LOOP Cycles 43-44.
+  SHIPPED: [profile.release] lto thin -> fat (Cargo.toml).
+  Paired bench binaries interleaved (4 blocks, profile_bench
+  n=20, min-of-blocks): render_combat 1.17x, render_static
+  1.14x, render_skills 1.14x, render_intro 1.04x, pack_load
+  1.05x. Bench binary 5.1MB fat vs 5.2MB thin. Hashes 25/25
+  identical under fat; tests hs-render+hs-assets green; Android
+  .so builds (android_main exported, cold link ~3min09);
+  iOS check OK; wasm builds same size (5.6MB). Cost: longer
+  links across targets - accepted for release profile.
+  codegen-units=1 retained (default-16 paired check skipped:
+  fat win already clears bar; cu16 would need separate A/B).
+  Rebuilt: mac/win/apk/wasm artifacts with fat LTO.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab).
