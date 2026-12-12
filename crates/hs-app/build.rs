@@ -2,7 +2,14 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     #[cfg(target_os = "ios")]
     {
-        for fw in ["Metal", "MetalKit", "QuartzCore", "CoreGraphics", "UIKit", "Foundation"] {
+        for fw in [
+            "Metal",
+            "MetalKit",
+            "QuartzCore",
+            "CoreGraphics",
+            "UIKit",
+            "Foundation",
+        ] {
             println!("cargo:rustc-link-lib=framework={fw}");
         }
     }
@@ -22,10 +29,18 @@ fn embed_icon_windows() {
     std::fs::write(&rc, format!("1 ICON \"{manifest_dir}/hunterstory.ico\"\n")).ok();
     let obj = format!("{out_dir}/hsicon.o");
     let target = std::env::var("TARGET").unwrap_or_default();
-    let windres = if target.contains("windows-gnu") { "x86_64-w64-mingw32-windres" } else { "windres" };
-    let st = Command::new(windres).args(["-O", "coff", "-o", &obj, &rc]).status();
+    let windres = if target.contains("windows-gnu") {
+        "x86_64-w64-mingw32-windres"
+    } else {
+        "windres"
+    };
+    let st = Command::new(windres)
+        .args(["-O", "coff", "-o", &obj, &rc])
+        .status();
     match st {
-        Ok(s) if s.success() => { println!("cargo:rustc-link-arg={obj}"); }
+        Ok(s) if s.success() => {
+            println!("cargo:rustc-link-arg={obj}");
+        }
         other => println!("cargo:warning=windres icon embed failed: {other:?}"),
     }
     println!("cargo:rerun-if-changed=hunterstory.ico");

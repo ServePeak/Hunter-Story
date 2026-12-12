@@ -11,6 +11,6 @@ hs-core = { path = "../hs-core" }
 hs-assets = { path = "../hs-assets" }
 hs-render = { path = "../hs-render" }
 wasm-bindgen = "0.2"
-web-sys = { version = "0.3", features = ["CanvasRenderingContext2d", "HtmlCanvasElement", "ImageData", "Window", "Document", "Element", "HtmlElement", "PointerEvent", "KeyboardEvent", "MouseEvent", "Touch", "TouchEvent", "Storage", "DomRect", "CssStyleDeclaration"] }
+web-sys = { version = "0.3", features = ["CanvasRenderingContext2d", "HtmlCanvasElement", "ImageData", "Window", "Document", "Element", "HtmlElement", "PointerEvent", "KeyboardEvent", "Storage", "DomRect", "CssStyleDeclaration"] }
 js-sys = "0.3"
 serde_json = "1.0"

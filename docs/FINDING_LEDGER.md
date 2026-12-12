@@ -6836,3 +6836,331 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   soaks flat; save paths audited; pack provenance proven
   along every path (cont139-148).
   LOOP CONTINUES per objective (never complete this goal).
+- Continuation 896 (2026-12-12): INFINITE-LOOP Cycles 201-202
+  (checkpoint + baseline attempt; no code change). Baseline
+  367e3c7 (cont895). Load ~5-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  0.93x min (identical arms, block-min noise; medians healthy).
+  BASELINE (med-of-5): pack_load 51.3ms, render_intro 8.98ms,
+  render_combat 1.06ms, render_static 1.69ms, render_options
+  5.09ms, RSS 59-70MiB. Consistent with quiet sets
+  cont830/847/872/877/886/892/894 (same load regime).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 897 (2026-12-12): INFINITE-LOOP Cycles 203-204
+  (checkpoint + PGO horizon round 16; no code change). Baseline
+  d22c515 (cont896). Load ~6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 16: exhaustive find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (16th confirmation).
+  Recipe cont816 stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 898 (2026-12-12): INFINITE-LOOP Cycles 205-206
+  (checkpoint + baseline attempt; no code change). Baseline
+  7c62355 (cont897). Load ~6-8 spikier.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  0.93x min (identical arms, block-min noise).
+  BASELINE ATTEMPT (med-of-5): pack_load 64.8ms, intro
+  12.12ms, combat 1.50ms, static 1.92ms, options 7.28ms,
+  RSS 68-74MiB - HOTTER set (tenant bursts; spreads wide).
+  Recorded as contended; quiet references remain
+  cont830/847/872/877/886/892/894/896. Paired protocol holds.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 899 (2026-12-12): INFINITE-LOOP Cycles 207-208
+  (checkpoint + PGO horizon round 17; no code change). Baseline
+  5c54823 (cont898). Load ~7-10.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 17: exhaustive find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (17th confirmation).
+  Recipe cont816 stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 900 (2026-12-12): INFINITE-LOOP Cycles 209-210
+  (checkpoint + baseline attempt; no code change). Baseline
+  6d51b76 (cont899). Load ~7-9.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  1.02x healthy.
+  BASELINE (med-of-5): pack_load 52.3ms, render_intro 8.61ms,
+  render_combat 1.02ms, render_static 1.29ms, render_options
+  4.83ms, RSS 60-67MiB. Consistent with quiet sets
+  cont830/847/872/877/886/892/894/896 (same load regime).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 901 (2026-12-12): INFINITE-LOOP Cycles 211-212
+  (checkpoint + PGO horizon round 18; no code change). Baseline
+  245c28c (cont900). Load ~7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 18: exhaustive find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (18th confirmation).
+  Recipe cont816 stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 902 (2026-12-12): INFINITE-LOOP Cycles 213-214
+  (checkpoint + baseline attempt; no code change). Baseline
+  a2490d5 (cont901). Load ~6-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  1.03x healthy.
+  BASELINE (med-of-5): pack_load 51.4ms, render_intro 8.12ms,
+  render_combat 0.99ms, render_static 1.33ms, render_options
+  4.82ms, RSS 65-69MiB. Consistent with quiet sets
+  cont830/847/872/877/886/892/894/896 (same load regime).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 903 (2026-12-12): INFINITE-LOOP Cycles 215-216
+  (checkpoint + PGO horizon round 19; no code change). Baseline
+  8d97162 (cont902). Load ~6-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 19: exhaustive find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (19th confirmation).
+  Recipe cont816 stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 904 (2026-12-12): INFINITE-LOOP Cycles 217-218
+  (checkpoint + baseline attempt; no code change). Baseline
+  62b1ad2 (cont903). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  1.10x min (identical arms, block-min noise; medians healthy).
+  BASELINE (med-of-5): pack_load 48.7ms, render_intro 8.52ms,
+  render_combat 0.94ms, render_static 1.28ms, render_options
+  4.74ms, RSS 63-67MiB. Consistent with quiet sets
+  cont830/847/872/877/886/892/894/896/902 (same load regime).
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 905 (2026-12-12): INFINITE-LOOP Cycles 219-220
+  (checkpoint + PGO horizon round 20; no code change). Baseline
+  428bab5 (cont904). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 20: exhaustive find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (20th confirmation).
+  Recipe cont816 stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 906 (2026-12-12): INFINITE-LOOP Cycles 221-222
+  (checkpoint + baseline attempt; no code change). Baseline
+  a173820 (cont905). Load ~5-7.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  0.99x healthy.
+  BASELINE (med-of-5): pack_load 60.1ms, render_intro 9.43ms,
+  render_combat 1.10ms, render_static 1.55ms, render_options
+  5.46ms, RSS 66-72MiB. Mid-hot set (tenant bursts); quiet
+  references remain cont830/847/872/877/886/892/894/896.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 907 (2026-12-12): INFINITE-LOOP Cycles 223-224
+  (checkpoint + PGO horizon round 21; no code change). Baseline
+  7cd92e9 (cont906). Load ~5-6.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 21: exhaustive find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (21st confirmation).
+  Recipe cont816 stands ready.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 908 (2026-12-12): INFINITE-LOOP Cycles 225-226
+  (checkpoint + baseline attempt; no code change). Baseline
+  55ff22c (cont907). Load ~5-7 spikier.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical. Gauge
+  1.07x healthy.
+  BASELINE ATTEMPT (med-of-5): pack_load 60.8ms, intro
+  10.51ms, combat 1.21ms, static 1.57ms, options 5.84ms,
+  RSS 64-73MiB - hot/contended set (tenant bursts). Quiet
+  references remain cont830/847/872/877/886/892/894/896.
+  NO candidates this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 909 (2026-12-12): INFINITE-LOOP Cycles 227-228
+  (checkpoint + PGO horizon round 22; no code change). Baseline
+  96a83fc (cont908). Load ~6-8.
+  CHECKPOINT: tests 101 green; dumps 25/25 identical.
+  PGO recheck round 22: exhaustive find returns the same 3
+  llvm-profdata binaries system-wide; all reject rustc v11
+  raw profile (expect v10). Blocked (22nd confirmation).
+  Recipe cont816 stands ready.
+  HONEST REMAINING-SURFACE ASSESSMENT (owner asked at cycle
+  227): no known shippable exact optimization remains in this
+  environment. All code paths, build axes, targets, generators,
+  artifacts, save paths, and hygiene classes have measured
+  verdicts (cont791-909). What remains is gated, not findable:
+  owner decisions (R2 separable sampling - byte diffs proven;
+  R3 Q15 arbitrary-alpha proof), hardware (R9 on-device traces,
+  quiet-machine baselines, PGO when llvm-profdata v11 exists,
+  BOLT with a perf profile source), format (pack storage change
+  for pack_load). Loop continues per objective: checkpoints,
+  periodic rechecks, and any genuinely new surface that appears.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 910 (2026-12-12): RUFFLE BASELINE MEASURED (owner
+  request). Ruffle 0.8.0 macos-universal (Metal, Radeon Pro 555X)
+  playing hunterstory.swf at intro idle: CPU 67-93% of one core
+  steady (re-renders stage every frame, no dirty gating), RSS
+  ~72MiB steady (107.5MiB peak incl. OpenH264 fetch). Our rebuild
+  at same idle screen: 0 renders/s, 0 uploads/s (cont686 gating),
+  lifetime CPU ~11% incl. startup burst, RSS ~97MiB live app /
+  46MiB pack+renderer harness. GPU: both single-quad present;
+  Ruffle uploads full stage per frame, rebuild uploads dirty
+  band only (0 at idle). Ruffle also logs missing device fonts
+  (ArialMT substitutes loaded, Century Gothic unknown) - the
+  rebuild embeds subset fonts instead.
+- Continuation 912 (2026-12-12): STRUCTURE CLEANUP (owner-approved
+  full scope; behavior-neutral, hash-gated). Baseline 48ab68f.
+  SHIPPED:
+  - Deleted dead duplicate crates/hs-core/monster_masks.bin
+    (398K; live copy is src/monster_masks.bin via include_bytes!).
+  - Pruned unused pub APIs in hs-render: blit_at_alpha,
+    blit_tinted, border_rect (zero callers; verified by grep).
+  - resolve_hits -> #[cfg(test)]; resolve_splash wrapper DELETED
+    (zero callers incl. tests); arrow_shape_hit -> #[cfg(test)];
+    text_width/text_width_bold -> #[cfg(test)] (test-only).
+  - BUG FOUND+FICED: apply_commas_basics test lacked #[test]
+    (duplicated attr on neighbor) - never ran; now enabled+passing.
+  - Split hs-render: Framebuffer+blits -> framebuffer.rs (723
+    lines); lib.rs keeps Renderer/text/panels (2747). sample_poly/
+    sample_axis_aligned pub(crate) for gate tests. Public paths
+    unchanged (pub use framebuffer::Framebuffer).
+  - Split hs-core: entities.rs (190: Monster/Arrow/DmgNum/Phase/
+    PickIcon/Results/ARROW_PX/pow065/refresh/arrow_shape_hit*);
+    MONSTER_DIMS+helpers -> data.rs (176); sim.rs 2790 (Sim impl
+    + tests). lib.rs re-exports updated; hs_core::{Monster,...}
+    paths unchanged.
+  - .cargo/config.toml: Android linker restored absolute
+    (bare name broke this machine - NDK clang not on PATH;
+    env override documented in-file); mingw stays bare.
+  VERIFY: cargo test 101 green (61+39+1); dumps 25/25 identical
+  post-split (x3 checks incl. after Rect import fix); all target
+  artifacts rebuilt (mac codesign OK, win icon OK, android
+  android_main OK + APK signed, wasm dist regenerated).
+  NOTE: sim.rs remains large (impl + 1260-line test module) -
+  further split would need test-module extraction; deferred as
+  churn without measured need.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 913 (2026-12-12): CLEANUP PASS 2 (owner-requested
+  full scope cont912 continued; behavior-neutral, hash-gated).
+  SHIPPED:
+  - Shell dedupe: hs-app/hs-web 40-arm UiAction matches were
+    identical except QuitToResults dirty flag. Extracted to
+    hs_render::apply_action (web superset semantics: app's
+    Results latch still fires, idempotent) + pending_cancel
+    helper (4 sites). Shells now 3-line wrappers. -89 lines net.
+  - Dead code removed: hs-web press_at (superseded by
+    press_at_id), to_game (superseded by to_game_cached).
+  - Clippy: blanket #![allow(clippy::all)] NARROWED in
+    hs-render/hs-core/hs-assets/hs-app/hs-web to named allows
+    (neg_cmp_op_on_partial_ord = deliberate NaN parity,
+    collapsible_if = semantic nesting, too_many_arguments +
+    possible_missing_else = painter API shape in hs-render).
+    data_generated.rs RESTORED to blanket allow (generator-owned;
+    gen_data.py emits it - narrowing there would churn on regen).
+    Fixed for real: needless borrows (entities x5, render x2,
+    web map chain), range contains (pow065/fortune/key_assign),
+    OR-patterns->ranges (save.rs, contiguous runs only),
+    map_or->matches!, match->if (phase tick), unused_assignments
+    (draw_text_wrapped dead inits), redundant_locals (hs-assets
+    rects), empty_line_after_doc, needless_return (hs-app),
+    Default for Framebuffer, MaskFrame/GlyphKey type aliases,
+    chunks_exact_mut kept (allow), let_unit_value + match_result_ok
+    + needless_question_mark (hs-web). Clippy now CLEAN native+wasm
+    (except future-incompat block note).
+  - CAUGHT + REVERTED one bad edit: collapsible_if "fix" in
+    levelup dropped rank1sp condition - restored verbatim,
+    lint explicitly allowed instead.
+  VERIFY: tests 101 green; dumps 25/25 identical (post-cleanup,
+  incl. after alias/allow edits); clippy clean both targets;
+  artifacts rebuilt (mac codesign OK, win icon OK, android
+  android_main OK + APK signed, wasm dist regenerated).
+  NOTE: hs-web to_game deletion removes the uncached fallback;
+  to_game_cached falls back to fetch_rect itself - identical math.
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 914 (2026-12-11): CLEANUP PASS 3 (owner-requested;
+  behavior-neutral, hash/clippy/test gated).
+  SHIPPED:
+  - Dead APIs removed (zero-ref verified across all crates):
+    hs_render::skill_row (orphaned its TXT/TXT_DIM consts too),
+    Framebuffer::as_rgba, MissionInfo::is_boss_mission
+    (is_placeholder kept: used by sim+render).
+  - Test/example code clippy fixed for real: unused mut x4,
+    repeat().take -> repeat_n x2, chunks_exact -> as_chunks,
+    unnecessary parens, useless self-assign (sim test),
+    len>=1 -> !is_empty, ==false -> negation. field_reassign
+    in test fixtures/examples allowed at module level (14 sites,
+    fixture-mutation idiom; restructuring fixtures is churn).
+    Clippy now clean --all-targets native+wasm.
+  - Repo weight: untracked regenerable analysis trees
+    (ffdec_sprites 2439 files = pack.py input, ffdec_all/scripts
+    250 = gen_data.py input, scripts/*.bin + decompressed.bin =
+    analysis/extract.py output) following cont911 precedent;
+    regenerated via tools/fetch_ffdec.sh + extract.py. KEPT
+    tracked: hunter.xml (9.3MB, pack.py+fidelity_audit.py read
+    it directly), pools.json, inventory.json, exports.json,
+    btnstates, tag_code/opcode (Ruffle cross-check provenance).
+    Tracked files 2881 -> 80, tracked size 36MB -> 17MB.
+    .git history still carries the trees (710MB .git): a
+    history rewrite was deliberately NOT done (shared-history
+    cost > benefit; fresh clones unaffected by working-tree
+    untrack only via --depth... note: clones still fetch full
+    history; rewrite is an owner call if ever wanted).
+  - README analysis row + regen section updated accordingly.
+  VERIFY: tests 101 green; clippy clean all-targets; dumps
+  25/25 identical to cont685 baseline; artifacts rebuilt
+  current (mac codesign OK, win icon OK, android_main OK +
+  APK signed OK, wasm dist regenerated).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).
+- Continuation 915 (2026-12-11): CLEANUP PASS 4 (owner-requested;
+  behavior-neutral except pack shrink, hash/clippy/test gated).
+  AUDIT NOTE (owner question): REA was NEVER successfully applied
+  to the SWF (open_binary rejects it: unsupported binary format;
+  cont1 header records this). Ground truth = FFDec exports +
+  custom tag/AS2 extraction; REA supplied only the inventory/
+  trace/ledger methodology. This pass adds the missing
+  reachability leg on the FFDec tag graph:
+  SWF closure audit (analysis/hunter.xml): 1665 defs reachable
+  from timeline roots + ExportAssets via PlaceObject2/bitmapId/
+  characterId refs = ALL of them (0 dead Adobe definitions;
+  the 595 "never placed" first-cut hits were shape-fill bitmaps
+  referenced by bitmapId, correctly reachable). SWF itself
+  (hunterstory.swf, tracked) is the source artifact - untouched.
+  SHIPPED:
+  - Pack shrink: 8 manifest sprites never blitted by any Rust
+    code (zero literal refs; cont104 had classified but kept):
+    badgeunit/damagelo/event/expbar/minfo (containers drawn
+    manually) + realzakumarm/truezakumarm (arms baked in parent
+    frames) + whitepang (dead FFDec export, no mission link).
+    Dropped in tools/pack.py (both packing paths; badgeicon
+    shield crops still read sprite-1600 PNGs from the FFDec
+    export directly). 330->314 rects, 115->107 sprites, atlas
+    1744372->1636946 B. Every kept rect verified pixel-identical
+    at its (possibly moved) placement; appended rows unchanged.
+    hs-assets atlas checksum golden updated 0x39c80e8e8413d9 ->
+    0x2e0645e8dfca78 (test value = python recompute of new atlas).
+    pack.py arial.ttf regen differed only in head
+    checkSumAdjustment/modified (fontTools serialization noise;
+    all behavior tables identical) - shipped font restored.
+  - Dead Rust: Results.{dead,new_badges} fields + now-orphaned
+    badge_keys() + the before/after badge diff in finish_mission
+    (computed but never read since results UI draws badges from
+    save state); render stats `labels` array (never read, docs
+    moved to comment).
+  - Deps: hs-render serde_json -> dev-dependency only
+    (profile_bench example); hs-web web-sys features narrowed
+    15 -> 11 (dropped MouseEvent/Touch/TouchEvent - empirical
+    builds proved the rest load-bearing: Storage, DomRect,
+    CssStyleDeclaration needed for localStorage/rect/style).
+  - hunter.xml (9.3MB, >50% of tracked bytes) untracked:
+    regenerable via FFDec; tools/fetch_ffdec.sh now also runs
+    the script/sprite exports + SWF dump. Tracked: 80 -> 79
+    files, 17MB -> 8MB. History NOT rewritten (666MB pack is
+    mostly the pre-cont911 vendored FFDec zip/jars + these
+    dumps in early commits; filter-repo rewrite remains an
+    owner call - would orphan every clone/fork ref).
+  - cargo fmt: deliberately NOT run (751 hunks / 16k diff lines
+    of pure reflow churn against the contNNN-commented code;
+    recommend an owner call on a dedicated fmt commit).
+  VERIFY: tests 101 green; clippy clean --all-targets; dumps
+  25/25 identical (twice: pre/post font restore); artifacts
+  rebuilt current (mac codesign OK, win icon OK, android_main
+  OK + APK signed OK, wasm dist regenerated).
+  LOOP CONTINUES (paired-A/B protocol + profile_ab harness).

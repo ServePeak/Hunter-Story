@@ -132,15 +132,19 @@ def frames_of(chid):
 
 sprites = {}  # name -> [(Image, ox, oy)]
 for chid_s, link in exports.items():
+    if link in ("realzakumarm", "truezakumarm", "whitepang"):
+        continue  # cont915: cont104 dead (arms baked in parents; whitepang unlinked)
     fr = frames_of(int(chid_s))
     if fr:
         sprites[link] = fr
 # named sprites: (name, chid) — monsters/damage already covered via exports
+# cont915: minfo/event/expbar/badgeunit/damagelo dropped from the shelf pack
+# (cont104: containers drawn manually, never blitted; badgeicon crops below
+# still read 1600 PNGs directly from the FFDec export).
 for name, chid in [("hunter", 1406), ("arrow", 1172), ("marker_now", 1418),
-                   ("grade", 1190), ("minfo", 1197), ("event", 1200), ("tabs", 1237),
+                   ("grade", 1190), ("tabs", 1237),
                    ("skillgrid", 1331), ("skillinfo", 1304), ("arrowtype", 1414),
-                   ("shottype", 1415), ("expbar", 1436), ("burst", 1440),
-                   ("badgeunit", 1600), ("damagelo", 1432)]:
+                   ("shottype", 1415), ("burst", 1440)]:
     fr = frames_of(chid)
     if fr:
         if name == "arrowtype":
@@ -225,10 +229,12 @@ def reg_offset(chid, frames):
     return (-ox, -oy)
 
 with_sprite = {"hunter": 1406, "arrow": 1172, "marker_now": 1418, "grade": 1190,
-               "minfo": 1197, "event": 1200, "tabs": 1237, "skillgrid": 1331,
+               "tabs": 1237, "skillgrid": 1331,
                "skillinfo": 1304, "arrowtype": 1414, "shottype": 1415,
-               "expbar": 1436, "burst": 1440, "badgeunit": 1600, "damagelo": 1432}
+               "burst": 1440}
 for link, chid in chid_by_link.items():
+    if link in ("realzakumarm", "truezakumarm", "whitepang"):
+        continue  # cont915: cont104 dead (arms baked in parents; whitepang unlinked)
     with_sprite.setdefault(link, chid)
 
 # shelf pack, width 2048

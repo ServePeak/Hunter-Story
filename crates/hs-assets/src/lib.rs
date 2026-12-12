@@ -3,7 +3,8 @@
 //! Native builds load from `assets/pack/` on disk (dev-friendly); wasm/mobile
 //! fall back to bytes embedded at compile time. Both paths produce the same
 //! `AssetPack`, so no shell forks asset handling.
-#![allow(clippy::all)]
+#![allow(clippy::neg_cmp_op_on_partial_ord)] // deliberate NaN guards (cont357 parity)
+#![allow(clippy::collapsible_if)] // nested badge gates are not collapsible (cont913)
 
 use ab_glyph::FontArc;
 use std::collections::HashMap;
@@ -125,14 +126,30 @@ pub fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((out, w, h))
 }
 
-fn build(atlas_png: &[u8], manifest_json: &[u8], frame_pngs: &[&[u8]], font: &[u8], font_bold: &[u8], font_full: &[u8], font_bold_sub: &[u8]) -> AssetPack {
+fn build(
+    atlas_png: &[u8],
+    manifest_json: &[u8],
+    frame_pngs: &[&[u8]],
+    font: &[u8],
+    font_bold: &[u8],
+    font_full: &[u8],
+    font_bold_sub: &[u8],
+) -> AssetPack {
     let (atlas, aw, ah) = decode_png(atlas_png).expect("atlas.png decode");
     let man: Manifest = serde_json::from_slice(manifest_json).expect("manifest.json parse");
     let mut rects: HashMap<String, Vec<Rect>> = HashMap::new();
     for (name, list) in man.sprites {
         let mut v: Vec<Rect> = list
             .into_iter()
-            .map(|r| Rect { x: r.x, y: r.y, w: r.w, h: r.h, frame: r.frame, ox: r.ox, oy: r.oy })
+            .map(|r| Rect {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+                frame: r.frame,
+                ox: r.ox,
+                oy: r.oy,
+            })
             .collect();
         v.sort_by_key(|r| r.frame);
         rects.insert(name, v);
@@ -154,22 +171,47 @@ fn build(atlas_png: &[u8], manifest_json: &[u8], frame_pngs: &[&[u8]], font: &[u
     }
     let font_arc = FontArc::try_from_vec(font.to_vec()).ok();
     let font_bold_arc = FontArc::try_from_vec(font_bold.to_vec()).ok();
-    let font_bold_sub_arc = if font_bold_sub.is_empty() { None } else { FontArc::try_from_vec(font_bold_sub.to_vec()).ok() };
-    let font_full_arc = if font_full.is_empty() { None } else { FontArc::try_from_vec(font_full.to_vec()).ok() };
+    let font_bold_sub_arc = if font_bold_sub.is_empty() {
+        None
+    } else {
+        FontArc::try_from_vec(font_bold_sub.to_vec()).ok()
+    };
+    let font_full_arc = if font_full.is_empty() {
+        None
+    } else {
+        FontArc::try_from_vec(font_full.to_vec()).ok()
+    };
     // cont789 (#6/LOOP5/LOOP8): when the arc parse succeeded, the retained
     // byte Vec is dead weight - Renderer prefers arcs and only consults the
     // Vecs on the parse-failure fallback path. Drop the copy in that case.
     let (font_v, font_bold_v, font_bold_sub_v, font_full_v) = (
-        if font_arc.is_some() { Vec::new() } else { font.to_vec() },
-        if font_bold_arc.is_some() { Vec::new() } else { font_bold.to_vec() },
-        if font_bold_sub_arc.is_some() { Vec::new() } else { font_bold_sub.to_vec() },
-        if font_full_arc.is_some() { Vec::new() } else { font_full.to_vec() },
+        if font_arc.is_some() {
+            Vec::new()
+        } else {
+            font.to_vec()
+        },
+        if font_bold_arc.is_some() {
+            Vec::new()
+        } else {
+            font_bold.to_vec()
+        },
+        if font_bold_sub_arc.is_some() {
+            Vec::new()
+        } else {
+            font_bold_sub.to_vec()
+        },
+        if font_full_arc.is_some() {
+            Vec::new()
+        } else {
+            font_full.to_vec()
+        },
     );
     // cont789 (LOOP5): drop the String-keyed rect map payload once dense ids
     // exist; rect() falls back to it only for manually-built packs (empty
     // sprite_ids). Built packs never reach the fallback, so clear it.
-    let mut rects = rects;
-    if !sprite_ids.is_empty() { rects.clear(); }
+    if !sprite_ids.is_empty() {
+        rects.clear();
+    }
     AssetPack {
         atlas,
         atlas_w: aw.max(man.w),
@@ -197,18 +239,26 @@ impl AssetPack {
     /// Returns an owned RGBA buffer (1-frame cache clone on hit) because a
     /// replacing cache cannot safely lend references across calls.
     pub fn frame(&self, n: usize) -> Option<Vec<u8>> {
-        if n == 0 { return None; }
-        if let Some(f) = self.frames.get(n - 1) { return Some(f.clone()); }
+        if n == 0 {
+            return None;
+        }
+        if let Some(f) = self.frames.get(n - 1) {
+            return Some(f.clone());
+        }
         let png = self.frame_pngs.get(n - 1)?;
         {
             let cache = self.frame_cache.borrow();
             if let Some((cn, px)) = &*cache {
-                if *cn == n { return Some(px.clone()); }
+                if *cn == n {
+                    return Some(px.clone());
+                }
             }
         }
         let (mut px, w, h) = decode_png(png)?;
         debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
-        for i in (3..px.len()).step_by(4) { px[i] = 255; }
+        for i in (3..px.len()).step_by(4) {
+            px[i] = 255;
+        }
         let out = px.clone();
         *self.frame_cache.borrow_mut() = Some((n, px));
         Some(out)
@@ -217,27 +267,46 @@ impl AssetPack {
     /// avoiding the owned Vec clone of `frame()`. Returns false on miss.
     /// cont789: exact same bytes as frame() (same decode + alpha force).
     pub fn frame_into(&self, n: usize, out: &mut Vec<u8>) -> bool {
-        if n == 0 { return false; }
-        if let Some(f) = self.frames.get(n - 1) { out.clear(); out.extend_from_slice(f); return true; }
+        if n == 0 {
+            return false;
+        }
+        if let Some(f) = self.frames.get(n - 1) {
+            out.clear();
+            out.extend_from_slice(f);
+            return true;
+        }
         {
             let cache = self.frame_cache.borrow();
             if let Some((cn, px)) = &*cache {
-                if *cn == n { out.clear(); out.extend_from_slice(px); return true; }
+                if *cn == n {
+                    out.clear();
+                    out.extend_from_slice(px);
+                    return true;
+                }
             }
         }
-        let Some(png) = self.frame_pngs.get(n - 1) else { return false };
-        let Some((mut px, w, h)) = decode_png(png) else { return false };
+        let Some(png) = self.frame_pngs.get(n - 1) else {
+            return false;
+        };
+        let Some((mut px, w, h)) = decode_png(png) else {
+            return false;
+        };
         debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
-        for i in (3..px.len()).step_by(4) { px[i] = 255; }
+        for i in (3..px.len()).step_by(4) {
+            px[i] = 255;
+        }
         out.clear();
         out.extend_from_slice(&px);
         *self.frame_cache.borrow_mut() = Some((n, px));
         true
     }
 
-
     pub fn frame_count_total(&self) -> usize {
-        if !self.frame_pngs.is_empty() { self.frame_pngs.len() } else { self.frames.len() }
+        if !self.frame_pngs.is_empty() {
+            self.frame_pngs.len()
+        } else {
+            self.frames.len()
+        }
     }
 
     pub fn sprite_id(&self, name: &str) -> Option<u16> {
@@ -246,7 +315,9 @@ impl AssetPack {
 
     pub fn rect_by_id(&self, id: u16, frame_idx: usize) -> Option<Rect> {
         let list = self.rects_by_id.get(id as usize)?;
-        if list.is_empty() { return None; }
+        if list.is_empty() {
+            return None;
+        }
         let i = frame_idx.min(list.len() - 1);
         Some(list[i])
     }
@@ -265,14 +336,26 @@ impl AssetPack {
         Some(list[i])
     }
 
-    pub fn font_arc(&self) -> Option<FontArc> { self.font_arc.clone() }
-    pub fn font_bold_arc(&self) -> Option<FontArc> { self.font_bold_arc.clone() }
-    pub fn font_bold_sub_arc(&self) -> Option<FontArc> { self.font_bold_sub_arc.clone() }
-    pub fn font_full_arc(&self) -> Option<FontArc> { self.font_full_arc.clone() }
+    pub fn font_arc(&self) -> Option<FontArc> {
+        self.font_arc.clone()
+    }
+    pub fn font_bold_arc(&self) -> Option<FontArc> {
+        self.font_bold_arc.clone()
+    }
+    pub fn font_bold_sub_arc(&self) -> Option<FontArc> {
+        self.font_bold_sub_arc.clone()
+    }
+    pub fn font_full_arc(&self) -> Option<FontArc> {
+        self.font_full_arc.clone()
+    }
 
     pub fn frame_count(&self, name: &str) -> usize {
         if let Some(id) = self.sprite_id(name) {
-            return self.rects_by_id.get(id as usize).map(|v| v.len()).unwrap_or(0);
+            return self
+                .rects_by_id
+                .get(id as usize)
+                .map(|v| v.len())
+                .unwrap_or(0);
         }
         self.rects.get(name).map(|v| v.len()).unwrap_or(0)
     }
@@ -303,7 +386,15 @@ impl AssetPack {
         let font_bold_sub = read("arial_bold_sub.ttf").unwrap_or_default();
         let font_full = read("arial_full.ttf").unwrap_or_default();
         let refs: Vec<&[u8]> = frame_bytes.iter().map(|v| v.as_slice()).collect();
-        Some(build(&atlas_png, &manifest_json, &refs, &font, &font_bold, &font_full, &font_bold_sub))
+        Some(build(
+            &atlas_png,
+            &manifest_json,
+            &refs,
+            &font,
+            &font_bold,
+            &font_full,
+            &font_bold_sub,
+        ))
     }
 
     fn embedded() -> AssetPack {
@@ -350,9 +441,7 @@ fn pack_dir() -> Option<std::path::PathBuf> {
         candidates.push(cwd.join("assets/pack"));
     }
     // Compile-time workspace location (dev runs).
-    candidates.push(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/pack"),
-    );
+    candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/pack"));
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("assets/pack"));
@@ -367,7 +456,9 @@ fn pack_dir() -> Option<std::path::PathBuf> {
             }
         }
     }
-    candidates.into_iter().find(|p| p.join("atlas.png").exists())
+    candidates
+        .into_iter()
+        .find(|p| p.join("atlas.png").exists())
 }
 
 #[cfg(test)]
@@ -379,9 +470,12 @@ mod tests {
         assert!(p.atlas_w >= 2048 && p.atlas_h > 0);
         assert_eq!(p.atlas.len(), (p.atlas_w * p.atlas_h * 4) as usize);
         assert_eq!(p.frame_count_total(), 17); // cont686: frames decode lazily
-        assert_eq!(p.frame(2).map(|f| f.len()), Some((FRAME_W * FRAME_H * 4) as usize)); // cont686: lazy decode
-        // cont789 LOOP5: built packs drop the String-keyed rect map (dense ids
-        // are canonical); assert via the supported lookup APIs instead.
+        assert_eq!(
+            p.frame(2).map(|f| f.len()),
+            Some((FRAME_W * FRAME_H * 4) as usize)
+        ); // cont686: lazy decode
+           // cont789 LOOP5: built packs drop the String-keyed rect map (dense ids
+           // are canonical); assert via the supported lookup APIs instead.
         assert!(p.sprite_id("hunter").is_some());
         assert!(p.sprite_id("arrow").is_some());
         assert!(p.sprite_id("truezakum").is_some());
@@ -392,8 +486,13 @@ mod tests {
         // cont791 R7: png 0.18+zlib-rs decode must stay byte-identical to the
         // 0.17 baseline (weighted checksum of the decoded atlas, recorded
         // at the bump; full SHA256 9a3c1e82...960e69f6... verified offline).
+        // cont915: checksum updated for the pack shrink (8 dead sprites
+        // dropped from the shelf pack; every kept rect byte-identical,
+        // verified rect-by-rect + 25/25 frame hashes).
         let mut chk: u64 = 0;
-        for (i, &b) in p.atlas.iter().enumerate() { chk = chk.wrapping_add((b as u64).wrapping_mul(i as u64 + 1)); }
-        assert_eq!(chk, 0x39c80e8e8413d9);
+        for (i, &b) in p.atlas.iter().enumerate() {
+            chk = chk.wrapping_add((b as u64).wrapping_mul(i as u64 + 1));
+        }
+        assert_eq!(chk, 0x2e0645e8dfca78);
     }
 }

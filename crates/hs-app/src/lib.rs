@@ -1,7 +1,8 @@
 // hs-app: single winit+wgpu shell for macOS/Windows/Linux/iOS/Android.
 // All game logic lives in hs-core; all drawing in hs-render. This file only:
 // loads assets+save, maps input, fixed-steps Sim at 30 Hz, blits the framebuffer.
-#![allow(clippy::all)]
+#![allow(clippy::neg_cmp_op_on_partial_ord)] // deliberate NaN guards (cont357 parity)
+#![allow(clippy::collapsible_if)] // nested badge gates are not collapsible (cont913)
 
 use hs_assets::AssetPack;
 use hs_core::{Phase, Save, Sim};
@@ -20,8 +21,9 @@ const STEP: f64 = 1.0 / 30.0;
 fn save_path() -> std::path::PathBuf {
     // cont789 NEW-37a: resolve once (env read at first call - same semantics);
     // was create_dir_all + 2 exists() stats per edge-triggered save.
-    static CACHED: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::new(resolve_save_path);
-    return CACHED.clone();
+    static CACHED: std::sync::LazyLock<std::path::PathBuf> =
+        std::sync::LazyLock::new(resolve_save_path);
+    CACHED.clone()
 }
 fn resolve_save_path() -> std::path::PathBuf {
     // HS_SAVE_DIR override (tests/automation)
@@ -32,8 +34,8 @@ fn resolve_save_path() -> std::path::PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            let dir = std::path::PathBuf::from(home)
-                .join("Library/Application Support/HunterStory");
+            let dir =
+                std::path::PathBuf::from(home).join("Library/Application Support/HunterStory");
             let _ = std::fs::create_dir_all(&dir);
             // App Support is canonical; fall back to a cwd-relative save only
             // when no App Support save exists yet (dev runs in the repo).
@@ -96,13 +98,28 @@ impl Prof {
         // valueless/1/true -> stderr only; any other value is a file path
         let log_path = v.filter(|x| !x.is_empty() && x != "1" && x != "true");
         let overlay = std::env::var_os("HS_PROFILE_OVERLAY").is_some();
-        Self { on, log_path, overlay, ..Default::default() }
+        Self {
+            on,
+            log_path,
+            overlay,
+            ..Default::default()
+        }
     }
     fn maybe_log(&mut self) {
-        if !self.on { return; }
+        if !self.on {
+            return;
+        }
         let now = Instant::now();
-        let start = match self.window_start { Some(s) => s, None => { self.window_start = Some(now); return; } };
-        if (now - start).as_secs_f64() < 1.0 { return; }
+        let start = match self.window_start {
+            Some(s) => s,
+            None => {
+                self.window_start = Some(now);
+                return;
+            }
+        };
+        if (now - start).as_secs_f64() < 1.0 {
+            return;
+        }
         let line = format!("[HS_PROFILE] tick {:.2}ms x{} | render {:.2}ms x{} | upload {:.2}ms x{} | save {:.2}ms x{} | skipped {}",
             self.tick_ms / (self.ticks.max(1) as f64), self.ticks,
             self.render_ms / (self.renders.max(1) as f64), self.renders,
@@ -119,12 +136,23 @@ impl Prof {
                 self.save_ms * 1000.0 / (self.saves.max(1) as f64), self.saves,
                 self.skipped);
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
                 let _ = writeln!(f, "{j}");
             }
         }
         let keep = (self.log_path.clone(), self.overlay, self.last_line.clone());
-        *self = Self { on: true, log_path: keep.0, overlay: keep.1, last_line: keep.2, window_start: Some(now), ..Default::default() };
+        *self = Self {
+            on: true,
+            log_path: keep.0,
+            overlay: keep.1,
+            last_line: keep.2,
+            window_start: Some(now),
+            ..Default::default()
+        };
     }
 }
 
@@ -139,7 +167,9 @@ struct App {
     mouse: (f64, f64),
     win_size: (f64, f64),
     // cont789 NEW-30a: cached letterbox (scale, ox, oy) - recomputed on resize only.
-    lb_scale: f64, lb_ox: f64, lb_oy: f64,
+    lb_scale: f64,
+    lb_ox: f64,
+    lb_oy: f64,
     last: Instant,
     acc: f64,
     // cont686 H1: render only when the scene can have changed (tick in an
@@ -172,7 +202,10 @@ struct App {
 impl App {
     fn to_game(&self, px: f64, py: f64) -> (f64, f64) {
         // cont789 NEW-30a: cached letterbox from resize sites (same f64 ops).
-        ((px - self.lb_ox) / self.lb_scale, (py - self.lb_oy) / self.lb_scale)
+        (
+            (px - self.lb_ox) / self.lb_scale,
+            (py - self.lb_oy) / self.lb_scale,
+        )
     }
     fn set_win_size(&mut self, ww: f64, wh: f64) {
         self.win_size = (ww, wh);
@@ -184,54 +217,22 @@ impl App {
 
     fn apply(&mut self, a: UiAction) {
         self.scene_dirty = true; // cont686 H1
-        match a {
-            UiAction::OpenPanel(p) => { if p == Panel::Menu || p == Panel::Missions { self.sim.recompute_menu(); } if p == Panel::Skills { self.sim.enter_skills_view(); } if p == Panel::Options { self.sim.enter_options_view(); } if p == Panel::Curiosity { self.sim.clear_fortune_msg(); } if p == Panel::Menu || p == Panel::Missions || p == Panel::Shop || p == Panel::Skills { self.sim.reset_indecisive(); } self.panel = p; self.page = 0; if p == Panel::Badges { self.sim.view_badges(); self.dirty_save = true; } if p == Panel::Badges || p == Panel::SecretBadges { self.sim.badge_seen_snap = self.sim.badge_seen_snapshot(); } if p == Panel::AscendNag { self.sim.phase = Phase::Menu; self.sim.enter_ascend_nag(); if self.sim.nag_page == 4 && !self.sim.save.secondchance { /* frame13 already at nag frame4 */ } if !self.sim.save.nagme { self.panel = Panel::AscendAlloc; self.sim.enter_ascend_alloc(); } } }
-            UiAction::StartMission(k) => { self.sim.start_mission(&k); }
-            UiAction::StartAscendance => { self.sim.start_ascendance(); }
-            UiAction::BuyTotalStats => { if self.sim.buy_total_stats() { self.panel = Panel::TotalStats; self.dirty_save = true; } }
-            UiAction::DeleteSave => { self.sim.delete_save(); self.panel = Panel::Intro; self.page = 0; self.dirty_save = true; }
-            UiAction::SecretBadges => { self.panel = Panel::SecretBadges; self.sim.badge_seen_snap = self.sim.badge_seen_snapshot(); } // frame11 drawBadge load (cont531)
-            UiAction::Credits => { self.panel = Panel::Credits; }
-            UiAction::KeyPickDigit(d) => { self.sim.key_pick_digit(d); }
-            UiAction::KeyAssign(st) => { self.sim.key_assign(st); self.dirty_save = true; }
-            UiAction::AscendNagNext => { self.sim.nag_next(); }
-            UiAction::AscendNagPrev => { self.sim.nag_prev(); }
-            UiAction::AscendNagNo => { if self.sim.nag_no() { self.panel = Panel::AscendAlloc; } self.dirty_save = true; }
-            UiAction::AscendNagYes => { self.sim.nag_yes(); self.panel = Panel::AscendAlloc; self.dirty_save = true; }
-            UiAction::AscendAlloc(i) => { self.sim.ascend_alloc(i); self.dirty_save = true; }
-            UiAction::AscendResetBp => { self.sim.ascend_reset_bp(); self.dirty_save = true; }
-            UiAction::AscendCancel => { self.sim.ascend_cancel(); self.panel = Panel::Menu; self.dirty_save = true; }
-            UiAction::AscendConfirm => { if self.sim.ascend_confirm() { self.panel = Panel::Menu; self.dirty_save = true; } }
-            UiAction::BuyBow(id) => { self.sim.buy_bow(id); self.dirty_save = true; }
-            UiAction::BuySpReset => { self.sim.buy_sp_reset(); self.dirty_save = true; }
-            UiAction::BuyFortune => { let _ = self.sim.buy_fortune(); self.dirty_save = true; }
-            UiAction::BuyScoreType => { if self.sim.buy_score_type() { self.dirty_save = true; } }
-            UiAction::UnlockZakum => { self.sim.unlock_zakum(); }
-            UiAction::SpendSkill(n, shift) => { let sh = shift || self.sim.shiftkeydown; self.sim.spend_skill(n, sh); self.dirty_save = true; }
-            UiAction::IntroNext => { self.sim.intro_page = (self.sim.intro_page + 1).min(3); }
-            UiAction::IntroPrev => { self.sim.intro_page = (self.sim.intro_page - 1).max(1); }
-            UiAction::CycleQuality => { self.sim.cycle_quality(); self.dirty_save = true; }
-            UiAction::ToggleDmgGfx => { self.sim.save.dmggfx = !self.sim.save.dmggfx; self.dirty_save = true; }
-            UiAction::SetSkillTab(n) => { self.sim.save.skilltab = n.clamp(1, 6); self.sim.save.skillpage = true; self.dirty_save = true; }
-            UiAction::SetSkillPage(skills) => { if skills { self.sim.enter_skills_view(); } self.sim.save.skillpage = skills; self.dirty_save = true; }
-            UiAction::SetScoreDisp(ty) => { self.sim.save.scoredisptype = ty as f64; self.dirty_save = true; }
-            UiAction::ToggleOops => { self.sim.save.oops = !self.sim.save.oops; self.dirty_save = true; }
-            UiAction::QuitToResults => { self.sim.quit_to_results(); }
-            UiAction::Page(p, d) => { self.panel = p; self.page = (self.page + d).max(0);
-                match p { Panel::Missions => { if d < 0 { self.sim.save.pageoffset = (self.sim.save.pageoffset - 5.0).max(0.0); } else { let m = self.sim.howmany_missions() as f64; if self.sim.save.pageoffset + 5.0 < m { self.sim.save.pageoffset += 5.0; } } }
-                    Panel::Shop => { let howmanybows = hs_core::howmany_bows(self.sim.save.yourbow); if d < 0 { if self.sim.save.bowpageoffset >= self.sim.save.yourbow { self.sim.save.bowpageoffset = (self.sim.save.bowpageoffset - 5.0).max(0.0); } } else if self.sim.save.bowpageoffset + 5.0 < howmanybows { self.sim.save.bowpageoffset += 5.0; } }
-                    Panel::Badges => { self.sim.page_badges(d); }
-                    Panel::SecretBadges => { self.sim.page_sbadges(d); }
-                    Panel::Skills => { self.sim.save.skillpage = d > 0; }
-                    _ => {} }
-                self.dirty_save = true; }
-            UiAction::Noop => {}
-        }
+        hs_render::apply_action(
+            &mut self.sim,
+            &mut self.panel,
+            &mut self.page,
+            a,
+            &mut self.dirty_save,
+        );
     }
 
-    fn press_at(&mut self, gx: f64, gy: f64) { self.press_at_id(gx, gy, u64::MAX); }
+    fn press_at(&mut self, gx: f64, gy: f64) {
+        self.press_at_id(gx, gy, u64::MAX);
+    }
     fn press_at_id(&mut self, gx: f64, gy: f64, pid: u64) {
-        if self.active_pointer.is_some() { return; } // second contact: Flash has no such event (cont544)
+        if self.active_pointer.is_some() {
+            return;
+        } // second contact: Flash has no such event (cont544)
         self.active_pointer = Some(pid);
         self.renderer.mouse_down = true;
         self.mouse = (gx, gy);
@@ -250,9 +251,13 @@ impl App {
         }
     }
 
-    fn release_at(&mut self, gx: f64, gy: f64) { self.release_at_id(gx, gy, u64::MAX); }
+    fn release_at(&mut self, gx: f64, gy: f64) {
+        self.release_at_id(gx, gy, u64::MAX);
+    }
     fn release_at_id(&mut self, gx: f64, gy: f64, pid: u64) {
-        if self.active_pointer.map(|a| a != pid).unwrap_or(false) { return; } // non-active pointer release: ignore (cont544)
+        if self.active_pointer.map(|a| a != pid).unwrap_or(false) {
+            return;
+        } // non-active pointer release: ignore (cont544)
         self.active_pointer = None;
         self.renderer.mouse_down = false;
         self.mouse = (gx, gy);
@@ -265,14 +270,14 @@ impl App {
         if self.sim.phase == Phase::Menu || self.sim.phase == Phase::Results {
             if let Some(pa) = self.pending_action.take() {
                 match hit_test(&self.zones, gx as f32, gy as f32) {
-                    Some(a) if a == pa => { if self.sim.phase == Phase::Results { self.sim.phase = Phase::Menu; } self.apply(a); }
-                    _ => {
-                        // releaseOutside (btns 1194/1460): indecisive badges 72/73/74 setup
-                        match &pa {
-                            UiAction::StartMission(k) => { let n: f64 = k.parse().unwrap_or(0.0); self.sim.set_indecisive_mission(n); }
-                            UiAction::BuyBow(_) => { self.sim.set_indecisive(); }
-                            _ => {}
+                    Some(a) if a == pa => {
+                        if self.sim.phase == Phase::Results {
+                            self.sim.phase = Phase::Menu;
                         }
+                        self.apply(a);
+                    }
+                    _ => {
+                        hs_render::pending_cancel(&mut self.sim, &pa); // cont913 dedupe
                     }
                 }
             }
@@ -286,11 +291,7 @@ impl App {
         self.renderer.mouse_down = false;
         self.charging = false;
         if let Some(pa) = self.pending_action.take() {
-            match &pa {
-                UiAction::StartMission(k) => { let n: f64 = k.parse().unwrap_or(0.0); self.sim.set_indecisive_mission(n); }
-                UiAction::BuyBow(_) => { self.sim.set_indecisive(); }
-                _ => {}
-            }
+            hs_render::pending_cancel(&mut self.sim, &pa); // cont913 dedupe
         }
         store_save(&self.sim);
         self.dirty_save = false;
@@ -302,41 +303,71 @@ impl App {
         let instance = wgpu::Instance::default();
         let surface = match instance.create_surface(window.clone()) {
             Ok(s) => s,
-            Err(e) => { eprintln!("hs-app: surface creation failed ({e}); running headless (no drawing)"); return; }
+            Err(e) => {
+                eprintln!("hs-app: surface creation failed ({e}); running headless (no drawing)");
+                return;
+            }
         };
         // Adapter-less environments (headless CI, VM, broken driver): fall back
         // to wgpu's software adapter instead of panicking (cont560).
-        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::default(),
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        })) {
-            Some(a) => a,
-            None => match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::default(),
                 compatible_surface: Some(&surface),
-                force_fallback_adapter: true,
+                force_fallback_adapter: false,
             })) {
                 Some(a) => a,
-                None => { eprintln!("hs-app: no GPU adapter; running headless (no drawing)"); return; }
-            },
-        };
+                None => match pollster::block_on(instance.request_adapter(
+                    &wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::default(),
+                        compatible_surface: Some(&surface),
+                        force_fallback_adapter: true,
+                    },
+                )) {
+                    Some(a) => a,
+                    None => {
+                        eprintln!("hs-app: no GPU adapter; running headless (no drawing)");
+                        return;
+                    }
+                },
+            };
         let (device, queue) = match pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default(), memory_hints: wgpu::MemoryHints::default() },
+            &wgpu::DeviceDescriptor {
+                label: None,
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
             None,
         )) {
             Ok(dq) => dq,
-            Err(e) => { eprintln!("hs-app: device creation failed ({e}); running headless (no drawing)"); return; }
+            Err(e) => {
+                eprintln!("hs-app: device creation failed ({e}); running headless (no drawing)");
+                return;
+            }
         };
         let caps = surface.get_capabilities(&adapter);
-        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: caps.present_modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo),
-            alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            present_mode: caps
+                .present_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::PresentMode::Fifo),
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: vec![],
             desired_maximum_frame_latency: 1, // cont789 NEW-80a: 2->1 A/B on device only (pixels identical)
         };
@@ -344,7 +375,11 @@ impl App {
 
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("fb"),
-            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -368,18 +403,29 @@ impl App {
             label: None,
             entries: &[
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1, visibility: wgpu::ShaderStages::FRAGMENT,
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -394,22 +440,38 @@ impl App {
             label: None,
             layout: &bind_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tex_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: uni_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uni_buf.as_entire_binding(),
+                },
             ],
         });
         let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None, bind_group_layouts: &[&bind_layout], push_constant_ranges: &[],
+            label: None,
+            bind_group_layouts: &[&bind_layout],
+            push_constant_ranges: &[],
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blit"),
             layout: Some(&pipe_layout),
             vertex: wgpu::VertexState {
-                module: &shader, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default(),
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader, entry_point: Some("fs_main"), targets: &[Some(format.into())],
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(format.into())],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
@@ -436,8 +498,12 @@ impl App {
         let Some(surface) = &self.surface else { return };
         let Some(queue) = &self.queue else { return };
         let Some(config) = &self.config else { return };
-        let Some(pipeline) = &self.pipeline else { return };
-        let Some(bind_group) = &self.bind_group else { return };
+        let Some(pipeline) = &self.pipeline else {
+            return;
+        };
+        let Some(bind_group) = &self.bind_group else {
+            return;
+        };
         let frame = match surface.get_current_texture() {
             Ok(f) => f,
             Err(_) => {
@@ -459,7 +525,16 @@ impl App {
             let mut last = LAST_UNI.lock().unwrap();
             if *last != (config.width, config.height) {
                 if let Some(buf) = &self.uni_buf {
-                    let data: [f32; 8] = [config.width as f32, config.height as f32, W as f32, H as f32, 0.0, 0.0, 0.0, 0.0];
+                    let data: [f32; 8] = [
+                        config.width as f32,
+                        config.height as f32,
+                        W as f32,
+                        H as f32,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ];
                     queue.write_buffer(buf, 0, bytemuck::cast_slice(&data));
                 }
                 *last = (config.width, config.height);
@@ -469,40 +544,91 @@ impl App {
         // Row stride 640*4=2560 is a multiple of the 256B alignment, so the
         // band keeps bytes_per_row aligned; full_upload on first/resize/panel
         // transitions (fb.reset_dirty happens after a successful band upload).
-        let t0u = if self.prof.on { Some(Instant::now()) } else { None };
-        let band = if self.full_upload { None } else { self.fb.dirty_band() };
+        let t0u = if self.prof.on {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let band = if self.full_upload {
+            None
+        } else {
+            self.fb.dirty_band()
+        };
         match band {
             Some((y0, y1)) if y1 > y0 => {
                 let row_bytes = (W * 4) as usize;
                 let slice = &self.fb.pixels[(y0 as usize) * row_bytes..(y1 as usize) * row_bytes];
                 queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture: self.tex.as_ref().unwrap(), mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: self.tex.as_ref().unwrap(),
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
                     slice,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(y1 - y0) },
-                    wgpu::Extent3d { width: W, height: y1 - y0, depth_or_array_layers: 1 },
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(W * 4),
+                        rows_per_image: Some(y1 - y0),
+                    },
+                    wgpu::Extent3d {
+                        width: W,
+                        height: y1 - y0,
+                        depth_or_array_layers: 1,
+                    },
                 );
             }
             _ => {
                 queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture: self.tex.as_ref().unwrap(), mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: self.tex.as_ref().unwrap(),
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
                     &self.fb.pixels,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(H) },
-                    wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(W * 4),
+                        rows_per_image: Some(H),
+                    },
+                    wgpu::Extent3d {
+                        width: W,
+                        height: H,
+                        depth_or_array_layers: 1,
+                    },
                 );
             }
         }
         self.full_upload = false;
         self.fb.reset_dirty();
-        if let Some(t) = t0u { self.prof.upload_ms += t.elapsed().as_secs_f64() * 1000.0; self.prof.uploads += 1; }
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut enc = self.device.as_ref().unwrap().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        if let Some(t) = t0u {
+            self.prof.upload_ms += t.elapsed().as_secs_f64() * 1000.0;
+            self.prof.uploads += 1;
+        }
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = self
+            .device
+            .as_ref()
+            .unwrap()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0784, g: 0.0863, b: 0.1098, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0784,
+                            g: 0.0863,
+                            b: 0.1098,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 occlusion_query_set: None,
@@ -547,18 +673,25 @@ impl ApplicationHandler for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() { return; }
+        if self.window.is_some() {
+            return;
+        }
         let mut attrs = Window::default_attributes()
             .with_title("HunterStory")
             .with_inner_size(LogicalSize::new(960.0, 450.0));
         // cont790: assets/icon.png as window/taskbar icon (embedded bytes;
         // decoded with the same PNG path as the pack - no new deps).
-        if let Some((px, w, h)) = hs_assets::decode_png(include_bytes!("../../../assets/icon.png")) {
-            if let Ok(icon) = winit::window::Icon::from_rgba(px, w, h) { attrs = attrs.with_window_icon(Some(icon)); }
+        if let Some((px, w, h)) = hs_assets::decode_png(include_bytes!("../../../assets/icon.png"))
+        {
+            if let Ok(icon) = winit::window::Icon::from_rgba(px, w, h) {
+                attrs = attrs.with_window_icon(Some(icon));
+            }
         }
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         self.ensure_surface(window);
-        if let Some(w) = &self.window { w.request_redraw(); }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -569,11 +702,14 @@ impl ApplicationHandler for App {
         let pending = self.acc + (Instant::now() - self.last).as_secs_f64().min(0.25);
         if self.scene_dirty || pending >= STEP {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
-            if let Some(w) = &self.window { w.request_redraw(); }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         } else {
             let remain = (STEP - pending).max(0.001);
             event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                Instant::now() + std::time::Duration::from_secs_f64(remain)));
+                Instant::now() + std::time::Duration::from_secs_f64(remain),
+            ));
         }
     }
 
@@ -581,9 +717,12 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                self.scene_dirty = true; self.full_upload = true; // cont686: resize repaints (letterbox change)
+                self.scene_dirty = true;
+                self.full_upload = true; // cont686: resize repaints (letterbox change)
                 self.set_win_size(size.width as f64, size.height as f64);
-                if let (Some(s), Some(cfg), Some(dev)) = (&self.surface, &mut self.config, &self.device) {
+                if let (Some(s), Some(cfg), Some(dev)) =
+                    (&self.surface, &mut self.config, &self.device)
+                {
                     cfg.width = size.width.max(1);
                     cfg.height = size.height.max(1);
                     s.configure(dev, cfg);
@@ -595,7 +734,9 @@ impl ApplicationHandler for App {
                 if let Some(w) = &self.window {
                     let sz = w.inner_size();
                     self.set_win_size(sz.width as f64, sz.height as f64);
-                    if let (Some(s), Some(cfg), Some(dev)) = (&self.surface, &mut self.config, &self.device) {
+                    if let (Some(s), Some(cfg), Some(dev)) =
+                        (&self.surface, &mut self.config, &self.device)
+                    {
                         cfg.width = sz.width.max(1);
                         cfg.height = sz.height.max(1);
                         s.configure(dev, cfg);
@@ -607,16 +748,25 @@ impl ApplicationHandler for App {
                 let dt = (now - self.last).as_secs_f64().min(0.25);
                 self.last = now;
                 self.acc += dt;
-                let t0 = if self.prof.on { Some(Instant::now()) } else { None };
+                let t0 = if self.prof.on {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 let mut steps = 0;
                 while self.acc >= STEP && steps < 5 {
                     self.sim.tick();
                     self.acc -= STEP;
                     steps += 1;
                 }
-                if let Some(t) = t0 { self.prof.tick_ms += t.elapsed().as_secs_f64() * 1000.0; self.prof.ticks += steps as u64; }
+                if let Some(t) = t0 {
+                    self.prof.tick_ms += t.elapsed().as_secs_f64() * 1000.0;
+                    self.prof.ticks += steps as u64;
+                }
                 // Drop catch-up debt like SWF frame skipping (no fast-forward after stalls)
-                if steps >= 5 && self.acc >= STEP { self.acc = 0.0; }
+                if steps >= 5 && self.acc >= STEP {
+                    self.acc = 0.0;
+                }
                 // cont686 H5: edge-triggered Results save (was: every presented frame
                 // while resting on Results = 60-120 disk writes/s). The Combat->Results
                 // transition inside tick() doesn't set dirty_save, so latch it here once.
@@ -626,39 +776,84 @@ impl ApplicationHandler for App {
                 }
                 self.prev_phase = self.sim.phase;
                 if self.dirty_save {
-                    let t0 = if self.prof.on { Some(Instant::now()) } else { None };
+                    let t0 = if self.prof.on {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                     store_save(&self.sim);
-                    if let Some(t) = t0 { self.prof.save_ms += t.elapsed().as_secs_f64() * 1000.0; self.prof.saves += 1; }
+                    if let Some(t) = t0 {
+                        self.prof.save_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        self.prof.saves += 1;
+                    }
                     self.dirty_save = false;
                 }
                 // cont686 H1: render only when the scene can have changed. Menu/Results
                 // ticks advance sim.frame only (pick icons excepted) - pixels are static.
-                let animated = steps > 0 && (self.sim.phase == Phase::Combat || self.sim.now_picking);
+                let animated =
+                    steps > 0 && (self.sim.phase == Phase::Combat || self.sim.now_picking);
                 if animated || self.scene_dirty {
                     self.scene_dirty = false;
-                    if self.panel != self.rendered_panel { self.full_upload = true; self.rendered_panel = self.panel; } // cont686: bg switch -> full upload
-                    let t0 = if self.prof.on { Some(Instant::now()) } else { None };
-                    self.renderer.render_into(&self.sim, &self.pack, self.panel, self.page, &mut self.fb, &mut self.zones); // cont686 H13: reuse zone buffer
-                    let popup_flipped = self.sim.note_popup_hover(match hs_render::hit_test(&self.zones, self.mouse.0 as f32, self.mouse.1 as f32) { Some(UiAction::SpendSkill(n, _)) => Some(n), _ => None });
-                    if popup_flipped { self.scene_dirty = true; } // one settling render (latch flipped after render)
-                    if let Some(t) = t0 { self.prof.render_ms += t.elapsed().as_secs_f64() * 1000.0; self.prof.renders += 1; }
+                    if self.panel != self.rendered_panel {
+                        self.full_upload = true;
+                        self.rendered_panel = self.panel;
+                    } // cont686: bg switch -> full upload
+                    let t0 = if self.prof.on {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    self.renderer.render_into(
+                        &self.sim,
+                        &self.pack,
+                        self.panel,
+                        self.page,
+                        &mut self.fb,
+                        &mut self.zones,
+                    ); // cont686 H13: reuse zone buffer
+                    let popup_flipped = self.sim.note_popup_hover(
+                        match hs_render::hit_test(
+                            &self.zones,
+                            self.mouse.0 as f32,
+                            self.mouse.1 as f32,
+                        ) {
+                            Some(UiAction::SpendSkill(n, _)) => Some(n),
+                            _ => None,
+                        },
+                    );
+                    if popup_flipped {
+                        self.scene_dirty = true;
+                    } // one settling render (latch flipped after render)
+                    if let Some(t) = t0 {
+                        self.prof.render_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        self.prof.renders += 1;
+                    }
                     // cont688: optional on-screen profiler overlay (top-left, debug red).
                     // Drawn AFTER timing so overlay cost is not in render_ms; it only
                     // marks the fb (real upload below carries it). Off by default.
                     if self.prof.overlay && !self.prof.last_line.is_empty() {
                         let txt = self.prof.last_line.clone();
-                        self.renderer.draw_text(&mut self.fb, 4, 4, 10.0, [255, 80, 80], &txt);
+                        self.renderer
+                            .draw_text(&mut self.fb, 4, 4, 10.0, [255, 80, 80], &txt);
                     }
                     // Hover cursor: pointer over any clickable zone (cont641 #9).
-                    let hov = hs_render::hit_test(&self.zones, self.mouse.0 as f32, self.mouse.1 as f32).is_some();
+                    let hov =
+                        hs_render::hit_test(&self.zones, self.mouse.0 as f32, self.mouse.1 as f32)
+                            .is_some();
                     if hov != self.cursor_pointer {
                         self.cursor_pointer = hov;
                         if let Some(w) = &self.window {
-                            w.set_cursor(if hov { winit::window::CursorIcon::Pointer } else { winit::window::CursorIcon::Default });
+                            w.set_cursor(if hov {
+                                winit::window::CursorIcon::Pointer
+                            } else {
+                                winit::window::CursorIcon::Default
+                            });
                         }
                     }
                     self.draw();
-                } else if self.prof.on { self.prof.skipped += 1; }
+                } else if self.prof.on {
+                    self.prof.skipped += 1;
+                }
                 self.prof.maybe_log();
                 // cont686 H1: sleep until the next 30 Hz tick deadline instead of
                 // chaining request_redraw at display rate (about_to_wait re-arms).
@@ -666,10 +861,14 @@ impl ApplicationHandler for App {
                     winit::event_loop::ControlFlow::Poll
                 } else {
                     let remain = (STEP - self.acc).max(0.001);
-                    winit::event_loop::ControlFlow::WaitUntil(Instant::now() + std::time::Duration::from_secs_f64(remain))
+                    winit::event_loop::ControlFlow::WaitUntil(
+                        Instant::now() + std::time::Duration::from_secs_f64(remain),
+                    )
                 });
                 if self.scene_dirty || self.acc >= STEP {
-                    if let Some(w) = &self.window { w.request_redraw(); }
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
                 }
             }
             WindowEvent::Focused(false) => {
@@ -689,70 +888,197 @@ impl ApplicationHandler for App {
                 // + digit states poll mouse), Curiosity/AscendNag/Alloc
                 // (rect-hover fills + latch polling), dynascoretype hub hover.
                 let exempt = self.sim.phase == Phase::Combat
-                    || matches!(self.panel, Panel::Options | Panel::Curiosity | Panel::AscendNag | Panel::AscendAlloc)
+                    || matches!(
+                        self.panel,
+                        Panel::Options | Panel::Curiosity | Panel::AscendNag | Panel::AscendAlloc
+                    )
                     || self.sim.save.dynascoretype;
                 if exempt {
                     self.scene_dirty = true;
                 } else {
                     let fp = hit_test(&self.zones, gx as f32, gy as f32);
-                    if fp != self.hover_fp { self.hover_fp = fp; self.scene_dirty = true; }
+                    if fp != self.hover_fp {
+                        self.hover_fp = fp;
+                        self.scene_dirty = true;
+                    }
                 }
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
                 self.scene_dirty = true; // cont686
-                // CursorMoved may not have fired yet (click without prior move on macOS):
-                // fall back to stored position only if it is non-origin; press_at updates mouse.
+                                         // CursorMoved may not have fired yet (click without prior move on macOS):
+                                         // fall back to stored position only if it is non-origin; press_at updates mouse.
                 self.press_at(self.mouse.0, self.mouse.1);
             }
-            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
                 self.scene_dirty = true; // cont686
                 self.release_at(self.mouse.0, self.mouse.1);
             }
-            WindowEvent::Touch(winit::event::Touch { phase, location, id, .. }) => {
+            WindowEvent::Touch(winit::event::Touch {
+                phase,
+                location,
+                id,
+                ..
+            }) => {
                 self.scene_dirty = true; // cont686
                 let (gx, gy) = self.to_game(location.x, location.y);
                 let pid = id;
                 match phase {
                     winit::event::TouchPhase::Started => self.press_at_id(gx, gy, pid),
                     winit::event::TouchPhase::Ended => self.release_at_id(gx, gy, pid),
-                    winit::event::TouchPhase::Cancelled => { if self.active_pointer == Some(pid) { self.blur_release() } }, // gesture taken over: releaseOutside, no fire
-                    _ => { if self.active_pointer.map(|a| a != pid).unwrap_or(false) { /* second contact move: cursor stays with active pointer (cont544) */ } else { self.mouse = (gx, gy); self.renderer.mouse = (gx as f32, gy as f32); self.sim.cursor_x = gx; self.sim.cursor_y = gy; } }
+                    winit::event::TouchPhase::Cancelled => {
+                        if self.active_pointer == Some(pid) {
+                            self.blur_release()
+                        }
+                    } // gesture taken over: releaseOutside, no fire
+                    _ => {
+                        if self.active_pointer.map(|a| a != pid).unwrap_or(false) { /* second contact move: cursor stays with active pointer (cont544) */
+                        } else {
+                            self.mouse = (gx, gy);
+                            self.renderer.mouse = (gx as f32, gy as f32);
+                            self.sim.cursor_x = gx;
+                            self.sim.cursor_y = gy;
+                        }
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if !event.state.is_pressed() { return; }
+                if !event.state.is_pressed() {
+                    return;
+                }
                 self.scene_dirty = true; // cont686: keys can change the scene (hotkeys, space toggle)
                 match event.physical_key {
                     // AS2 keyPress "q"/"w"/... are character events: text must be the lowercase char (Shift+Q gives "Q", no fire)
-                    PhysicalKey::Code(KeyCode::KeyQ) => { if event.text.as_ref().map(|s| s.as_str().contains('q')).unwrap_or(false) { self.sim.select_hotkey(1) } },
-                    PhysicalKey::Code(KeyCode::KeyW) => { if event.text.as_ref().map(|s| s.as_str().contains('w')).unwrap_or(false) { self.sim.select_hotkey(2) } },
-                    PhysicalKey::Code(KeyCode::KeyE) => { if event.text.as_ref().map(|s| s.as_str().contains('e')).unwrap_or(false) { self.sim.select_hotkey(3) } },
-                    PhysicalKey::Code(KeyCode::KeyA) => { if event.text.as_ref().map(|s| s.as_str().contains('a')).unwrap_or(false) { self.sim.select_hotkey(4) } },
-                    PhysicalKey::Code(KeyCode::KeyS) => { if event.text.as_ref().map(|s| s.as_str().contains('s')).unwrap_or(false) { self.sim.select_hotkey(5) } },
-                    PhysicalKey::Code(KeyCode::KeyD) => { if event.text.as_ref().map(|s| s.as_str().contains('d')).unwrap_or(false) { self.sim.select_hotkey(6) } },
+                    PhysicalKey::Code(KeyCode::KeyQ) => {
+                        if event
+                            .text
+                            .as_ref()
+                            .map(|s| s.as_str().contains('q'))
+                            .unwrap_or(false)
+                        {
+                            self.sim.select_hotkey(1)
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::KeyW) => {
+                        if event
+                            .text
+                            .as_ref()
+                            .map(|s| s.as_str().contains('w'))
+                            .unwrap_or(false)
+                        {
+                            self.sim.select_hotkey(2)
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::KeyE) => {
+                        if event
+                            .text
+                            .as_ref()
+                            .map(|s| s.as_str().contains('e'))
+                            .unwrap_or(false)
+                        {
+                            self.sim.select_hotkey(3)
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::KeyA) => {
+                        if event
+                            .text
+                            .as_ref()
+                            .map(|s| s.as_str().contains('a'))
+                            .unwrap_or(false)
+                        {
+                            self.sim.select_hotkey(4)
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::KeyS) => {
+                        if event
+                            .text
+                            .as_ref()
+                            .map(|s| s.as_str().contains('s'))
+                            .unwrap_or(false)
+                        {
+                            self.sim.select_hotkey(5)
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::KeyD) => {
+                        if event
+                            .text
+                            .as_ref()
+                            .map(|s| s.as_str().contains('d'))
+                            .unwrap_or(false)
+                        {
+                            self.sim.select_hotkey(6)
+                        }
+                    }
                     PhysicalKey::Code(KeyCode::Space) => {
                         // SWF Space handler lives on 1200_1 inside 1333: skills sub-view only (cont542)
-                        if self.sim.phase == Phase::Menu && self.panel == Panel::Skills { self.sim.toggle_shiftkeydown(); }
+                        if self.sim.phase == Phase::Menu && self.panel == Panel::Skills {
+                            self.sim.toggle_shiftkeydown();
+                        }
                     }
                     PhysicalKey::Code(KeyCode::Escape) => {
                         // SWF: no Escape handler anywhere (cont522; was menu->hub navigation)
                     }
                     PhysicalKey::Code(KeyCode::KeyP) => {
                         // AS2 keyPress "P" = Shift+P; text is "P" only when shifted
-                        let shifted = event.text.as_ref().map(|s| s.as_str().contains('P')).unwrap_or(false);
-                        if shifted && self.sim.phase == Phase::Combat { self.sim.quit_to_results(); self.dirty_save = true; }
+                        let shifted = event
+                            .text
+                            .as_ref()
+                            .map(|s| s.as_str().contains('P'))
+                            .unwrap_or(false);
+                        if shifted && self.sim.phase == Phase::Combat {
+                            self.sim.quit_to_results();
+                            self.dirty_save = true;
+                        }
                     }
-                    PhysicalKey::Code(KeyCode::KeyJ) => { let capj = event.text.as_ref().map(|s| s.as_str().contains('J')).unwrap_or(false); if capj && self.sim.phase == Phase::Combat { self.sim.press_j() } } // btn1443 keyPress "J" = Shift+J, combat-only (cont542)
+                    PhysicalKey::Code(KeyCode::KeyJ) => {
+                        let capj = event
+                            .text
+                            .as_ref()
+                            .map(|s| s.as_str().contains('J'))
+                            .unwrap_or(false);
+                        if capj && self.sim.phase == Phase::Combat {
+                            self.sim.press_j()
+                        }
+                    } // btn1443 keyPress "J" = Shift+J, combat-only (cont542)
                     PhysicalKey::Code(KeyCode::Digit1) => {
                         // btn 1210 keyPress "!": Shift+1 (text "!" when shifted) -> frame7 delete-confirm; only from hub/options
-                        let bang = event.text.as_ref().map(|s| s.as_str().contains('!')).unwrap_or(false);
-                        if bang && self.sim.phase == Phase::Menu && matches!(self.panel, Panel::Menu | Panel::Missions | Panel::Skills) { self.panel = Panel::DeleteConfirm; } // btn1210 only in hub frame (cont523)
+                        let bang = event
+                            .text
+                            .as_ref()
+                            .map(|s| s.as_str().contains('!'))
+                            .unwrap_or(false);
+                        if bang
+                            && self.sim.phase == Phase::Menu
+                            && matches!(self.panel, Panel::Menu | Panel::Missions | Panel::Skills)
+                        {
+                            self.panel = Panel::DeleteConfirm;
+                        } // btn1210 only in hub frame (cont523)
                     }
                     PhysicalKey::Code(KeyCode::Slash) => {
                         // event_mc 1200 keyPress "?": Shift+/ -> frame11 secret badges (+ badgex4/hasxbadge per SWF)
-                        let ques = event.text.as_ref().map(|s| s.as_str().contains('?')).unwrap_or(false);
-                        if ques && self.sim.phase == Phase::Menu && self.panel == Panel::Skills { self.sim.save.badgx[3] = true; self.sim.save.hasxbadge = true; self.panel = Panel::SecretBadges; self.sim.badge_seen_snap = self.sim.badge_seen_snapshot(); self.dirty_save = true; } // 1200_1 inside 1333 = skills sub-view only (cont542; cont420 widened wrongly)
-                        else if ques && self.sim.phase == Phase::Combat { self.sim.hit_testing = true; } // btn1443 '?' sets textColor 0 one-way, never toggles back (cont542)
+                        let ques = event
+                            .text
+                            .as_ref()
+                            .map(|s| s.as_str().contains('?'))
+                            .unwrap_or(false);
+                        if ques && self.sim.phase == Phase::Menu && self.panel == Panel::Skills {
+                            self.sim.save.badgx[3] = true;
+                            self.sim.save.hasxbadge = true;
+                            self.panel = Panel::SecretBadges;
+                            self.sim.badge_seen_snap = self.sim.badge_seen_snapshot();
+                            self.dirty_save = true;
+                        }
+                        // 1200_1 inside 1333 = skills sub-view only (cont542; cont420 widened wrongly)
+                        else if ques && self.sim.phase == Phase::Combat {
+                            self.sim.hit_testing = true;
+                        } // btn1443 '?' sets textColor 0 one-way, never toggles back (cont542)
                     }
                     _ => {}
                 }
@@ -774,7 +1100,10 @@ fn default_app() -> App {
         page: 0,
         zones: Vec::new(),
         mouse: (320.0, 150.0),
-        win_size: (960.0, 450.0), lb_scale: (960.0 / W as f64).min(450.0 / H as f64).max(0.01), lb_ox: 0.0, lb_oy: 0.0,
+        win_size: (960.0, 450.0),
+        lb_scale: (960.0 / W as f64).min(450.0 / H as f64).max(0.01),
+        lb_ox: 0.0,
+        lb_oy: 0.0,
         last: Instant::now(),
         acc: 0.0,
         scene_dirty: true, // cont686: first frame always renders
@@ -797,7 +1126,8 @@ fn default_app() -> App {
         active_pointer: None,
         pending_action: None,
         dirty_save: false,
-        cursor_pointer: false, hover_fp: None,
+        cursor_pointer: false,
+        hover_fp: None,
     }
 }
 
@@ -823,4 +1153,6 @@ pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidA
     store_save(&hs.sim);
 }
 
-pub fn main_entry() { run(); }
+pub fn main_entry() {
+    run();
+}

@@ -10,3 +10,14 @@ hunterstory-signed.apk
 .DS_Store
 *.profraw
 *.profdata
+
+# Vendored toolchain (fetch via tools/fetch_ffdec.sh) and trimmed
+# FFDec dump subdirs (regenerable with FFDec; see README).
+tools/ffdec/
+tools/ffdec.zip
+analysis/ffdec_all/
+analysis/ffdec_sprites/
+analysis/scripts/
+analysis/decompressed.bin
+analysis/hunter.xml
+analysis/svg_frames/

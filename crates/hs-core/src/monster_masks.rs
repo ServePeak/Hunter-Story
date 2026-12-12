@@ -2,7 +2,10 @@
 //! Binary: u32 links; link: u8 namelen, name, u8 nframes; frame: i32 w,h,ox20,oy20 (twips), u32 off, u32 len; then bit rows (MSB first).
 use std::sync::OnceLock;
 
-struct Entry { name: &'static str, frames: Vec<(i32, i32, i32, i32, usize, usize)> }
+struct Entry {
+    name: &'static str,
+    frames: Vec<MaskFrame>,
+}
 static INDEX: OnceLock<Vec<Entry>> = OnceLock::new();
 static DATA_OFF: OnceLock<usize> = OnceLock::new();
 static BLOB: &[u8] = include_bytes!("monster_masks.bin");
@@ -23,14 +26,20 @@ fn index() -> &'static [Entry] {
             let n = rd32(b, &mut p)? as usize;
             let mut v = Vec::new();
             for _ in 0..n {
-                let nl = *b.get(p)? as usize; p += 1;
-                let name = std::str::from_utf8(b.get(p..p + nl)?).ok()?; p += nl;
-                let nf = *b.get(p)? as usize; p += 1;
+                let nl = *b.get(p)? as usize;
+                p += 1;
+                let name = std::str::from_utf8(b.get(p..p + nl)?).ok()?;
+                p += nl;
+                let nf = *b.get(p)? as usize;
+                p += 1;
                 let mut frames = Vec::new();
                 for _ in 0..nf {
-                    let w = rd32(b, &mut p)? as i32; let h = rd32(b, &mut p)? as i32;
-                    let ox = rd32(b, &mut p)? as i32; let oy = rd32(b, &mut p)? as i32;
-                    let off = rd32(b, &mut p)? as usize; let len = rd32(b, &mut p)? as usize;
+                    let w = rd32(b, &mut p)? as i32;
+                    let h = rd32(b, &mut p)? as i32;
+                    let ox = rd32(b, &mut p)? as i32;
+                    let oy = rd32(b, &mut p)? as i32;
+                    let off = rd32(b, &mut p)? as usize;
+                    let len = rd32(b, &mut p)? as usize;
                     frames.push((w, h, ox, oy, off, len));
                 }
                 v.push(Entry { name, frames });
@@ -38,7 +47,10 @@ fn index() -> &'static [Entry] {
             Some((v, p))
         };
         match parse() {
-            Some((v, end)) => { let _ = DATA_OFF.set(end); v }
+            Some((v, end)) => {
+                let _ = DATA_OFF.set(end);
+                v
+            }
             None => Vec::new(),
         }
     })
@@ -50,34 +62,54 @@ pub fn mask_entry_index(link: &str) -> Option<usize> {
     index().iter().position(|e| e.name == link)
 }
 
-pub fn mask_frames(entry: Option<usize>) -> Option<&'static [(i32, i32, i32, i32, usize, usize)]> {
+pub type MaskFrame = (i32, i32, i32, i32, usize, usize);
+
+pub fn mask_frames(entry: Option<usize>) -> Option<&'static [MaskFrame]> {
     let e = index().get(entry?)?;
-    if e.frames.is_empty() { None } else { Some(&e.frames) }
+    if e.frames.is_empty() {
+        None
+    } else {
+        Some(&e.frames)
+    }
 }
 
 /// cont789 NEW-16a: hit test against a pre-resolved frames slice (skips the
 /// per-pixel index().get + DATA_OFF OnceLock atomics of mask_hit_indexed).
 /// Identical arithmetic/bit test to mask_hit_indexed.
-pub fn mask_hit_frames(frames: &[(i32, i32, i32, i32, usize, usize)], frame: usize, lx: f64, ly: f64) -> bool {
+pub fn mask_hit_frames(frames: &[MaskFrame], frame: usize, lx: f64, ly: f64) -> bool {
     let (w, h, ox20, oy20, off, _len) = frames[frame.min(frames.len() - 1)];
-    let xi = (((lx * 20.0) + 1e-9) as i32 + ox20).div_euclid(20); let yi = (((ly * 20.0) + 1e-9) as i32 + oy20).div_euclid(20);
-    if xi < 0 || yi < 0 || xi >= w || yi >= h { return false; }
+    let xi = (((lx * 20.0) + 1e-9) as i32 + ox20).div_euclid(20);
+    let yi = (((ly * 20.0) + 1e-9) as i32 + oy20).div_euclid(20);
+    if xi < 0 || yi < 0 || xi >= w || yi >= h {
+        return false;
+    }
     let rowb = ((w + 7) / 8) as usize;
     let idx = *DATA_OFF.get().unwrap_or(&0) + off + (yi as usize) * rowb + ((xi as usize) >> 3);
-    if idx >= BLOB.len() { return false; }
+    if idx >= BLOB.len() {
+        return false;
+    }
     BLOB[idx] & (0x80u8 >> ((xi as usize) & 7)) != 0
 }
 
 pub fn mask_hit_indexed(entry: Option<usize>, frame: usize, lx: f64, ly: f64) -> bool {
     let Some(entry) = entry else { return false };
-    let Some(e) = index().get(entry) else { return false };
-    if e.frames.is_empty() { return false; }
+    let Some(e) = index().get(entry) else {
+        return false;
+    };
+    if e.frames.is_empty() {
+        return false;
+    }
     let (w, h, ox20, oy20, off, len) = e.frames[frame.min(e.frames.len() - 1)];
-    let xi = (((lx * 20.0) + 1e-9) as i32 + ox20).div_euclid(20); let yi = (((ly * 20.0) + 1e-9) as i32 + oy20).div_euclid(20);
-    if xi < 0 || yi < 0 || xi >= w || yi >= h { return false; }
+    let xi = (((lx * 20.0) + 1e-9) as i32 + ox20).div_euclid(20);
+    let yi = (((ly * 20.0) + 1e-9) as i32 + oy20).div_euclid(20);
+    if xi < 0 || yi < 0 || xi >= w || yi >= h {
+        return false;
+    }
     let rowb = ((w + 7) / 8) as usize;
     let idx = *DATA_OFF.get().unwrap_or(&0) + off + (yi as usize) * rowb + ((xi as usize) >> 3);
-    if idx >= BLOB.len() { return false; }
+    if idx >= BLOB.len() {
+        return false;
+    }
     let _ = len;
     BLOB[idx] & (0x80u8 >> ((xi as usize) & 7)) != 0
 }
@@ -91,12 +123,20 @@ mod tests {
     use super::*;
     #[test]
     fn mask_shape_sanity() {
-        let mut hits = 0; let mut total = 0;
-        for xi in 0..43 { for yi in 0..33 {
-            total += 1;
-            if mask_hit("greensnail", 0, xi as f64, yi as f64 - 7.0) { hits += 1; }
-        }}
-        assert!(hits > total / 4, "greensnail mask too sparse: {hits}/{total}");
+        let mut hits = 0;
+        let mut total = 0;
+        for xi in 0..43 {
+            for yi in 0..33 {
+                total += 1;
+                if mask_hit("greensnail", 0, xi as f64, yi as f64 - 7.0) {
+                    hits += 1;
+                }
+            }
+        }
+        assert!(
+            hits > total / 4,
+            "greensnail mask too sparse: {hits}/{total}"
+        );
         assert!(!mask_hit("greensnail", 0, -50.0, -50.0));
         assert!(!mask_hit("greensnail", 0, 500.0, 500.0));
         assert!(!mask_hit("nonexistent", 0, 0.0, 0.0));

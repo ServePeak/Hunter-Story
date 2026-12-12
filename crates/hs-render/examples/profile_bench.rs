@@ -1,3 +1,4 @@
+#![allow(clippy::field_reassign_with_default)] // fixture defaults (cont914)
 //! HS_PROFILE before/after benchmark (cont688).
 //!
 //! Deterministic headless harness on APIs stable across the pre-opt commit
@@ -25,15 +26,24 @@ fn rss_bytes() -> u64 {
     // exposed to Rust std. Use `ps -o rss=` on self (KB) — portable enough
     // for this dev-machine harness; returns 0 on failure.
     let pid = std::process::id();
-    match std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().map(|kb| kb * 1024).unwrap_or(0),
+    match std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u64>()
+            .map(|kb| kb * 1024)
+            .unwrap_or(0),
         Err(_) => 0,
     }
 }
 
 fn bench<F: FnMut()>(name: &str, reps: u32, mut f: F, results: &mut Vec<(String, f64, u32)>) {
     // warmup
-    for _ in 0..3 { f(); }
+    for _ in 0..3 {
+        f();
+    }
     let mut samples: Vec<f64> = Vec::with_capacity(reps as usize);
     for _ in 0..reps {
         let t0 = Instant::now();
@@ -43,7 +53,12 @@ fn bench<F: FnMut()>(name: &str, reps: u32, mut f: F, results: &mut Vec<(String,
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let med = samples[samples.len() / 2];
     results.push((name.to_string(), med, reps));
-    eprintln!("{name:16} median {:>10.1} us/call  (n={reps}, min {:.1}, max {:.1})", med, samples[0], samples[samples.len() - 1]);
+    eprintln!(
+        "{name:16} median {:>10.1} us/call  (n={reps}, min {:.1}, max {:.1})",
+        med,
+        samples[0],
+        samples[samples.len() - 1]
+    );
 }
 
 fn main() {
@@ -55,26 +70,52 @@ fn main() {
     let mut results: Vec<(String, f64, u32)> = Vec::new();
 
     // pack_load: full embedded load+decode (before: 17 frames decoded eagerly)
-    bench("pack_load", 5, || { std::hint::black_box(AssetPack::load()); }, &mut results);
+    bench(
+        "pack_load",
+        5,
+        || {
+            std::hint::black_box(AssetPack::load());
+        },
+        &mut results,
+    );
 
     let pack = AssetPack::load();
     let rss_pack = rss_bytes();
 
-    bench("renderer_new", reps, || { std::hint::black_box(Renderer::new(&pack)); }, &mut results);
+    bench(
+        "renderer_new",
+        reps,
+        || {
+            std::hint::black_box(Renderer::new(&pack));
+        },
+        &mut results,
+    );
 
     let renderer = Renderer::new(&pack);
     let mut fb = Framebuffer::new();
     let rich = {
         let mut s = Save::default();
-        s.level = 50.0; s.totalgp = 5000.0; s.totalscore = 1234567.0; s.mesos = 7654321.0;
-        s.skillpoints = 42.0; s.yourbow = 5.0; s.lastver = 122.0;
-        for i in 1..=10 { s.set_badge(&i.to_string()); }
+        s.level = 50.0;
+        s.totalgp = 5000.0;
+        s.totalscore = 1234567.0;
+        s.mesos = 7654321.0;
+        s.skillpoints = 42.0;
+        s.yourbow = 5.0;
+        s.lastver = 122.0;
+        for i in 1..=10 {
+            s.set_badge(&i.to_string());
+        }
         s
     };
     let sim_menu = Sim::new(rich.clone());
-    bench("render_static", reps, || {
-        std::hint::black_box(renderer.render(&sim_menu, &pack, Panel::Menu, 0, &mut fb));
-    }, &mut results);
+    bench(
+        "render_static",
+        reps,
+        || {
+            std::hint::black_box(renderer.render(&sim_menu, &pack, Panel::Menu, 0, &mut fb));
+        },
+        &mut results,
+    );
 
     // cont789 NEW-11a: per-panel scenarios (rich save, same sim).
     for (pname, panel) in [
@@ -86,39 +127,80 @@ fn main() {
         ("render_totalstats", Panel::TotalStats),
         ("render_intro", Panel::Intro),
     ] {
-        bench(pname, reps, || {
-            std::hint::black_box(renderer.render(&sim_menu, &pack, panel, 0, &mut fb));
-        }, &mut results);
+        bench(
+            pname,
+            reps,
+            || {
+                std::hint::black_box(renderer.render(&sim_menu, &pack, panel, 0, &mut fb));
+            },
+            &mut results,
+        );
     }
 
     // combat scenario: mission 1, 90 ticks to spawn, fire at monsters
     let mut sim = Sim::new(rich);
     sim.start_mission("1");
-    for _ in 0..90 { sim.tick(); }
+    for _ in 0..90 {
+        sim.tick();
+    }
     sim.press_fire();
-    for _ in 0..20 { sim.tick(); }
+    for _ in 0..20 {
+        sim.tick();
+    }
     sim.release_fire(500.0, 150.0);
-    for _ in 0..30 { sim.tick(); }
-    eprintln!("combat state: phase={:?} monsters={} arrows={}", sim.phase, sim.monsters.len(), sim.arrows.len());
-    bench("render_combat", reps, || {
-        std::hint::black_box(renderer.render(&sim, &pack, Panel::Menu, 0, &mut fb));
-    }, &mut results);
+    for _ in 0..30 {
+        sim.tick();
+    }
+    eprintln!(
+        "combat state: phase={:?} monsters={} arrows={}",
+        sim.phase,
+        sim.monsters.len(),
+        sim.arrows.len()
+    );
+    bench(
+        "render_combat",
+        reps,
+        || {
+            std::hint::black_box(renderer.render(&sim, &pack, Panel::Menu, 0, &mut fb));
+        },
+        &mut results,
+    );
 
     // per-tick cost in combat (sim advances; same work both trees)
-    bench("tick_combat", reps, || { sim.tick(); std::hint::black_box(&sim); }, &mut results);
+    bench(
+        "tick_combat",
+        reps,
+        || {
+            sim.tick();
+            std::hint::black_box(&sim);
+        },
+        &mut results,
+    );
 
-    bench("save_serialize", reps, || {
-        std::hint::black_box(serde_json::to_string(&sim.save).unwrap().len());
-    }, &mut results);
+    bench(
+        "save_serialize",
+        reps,
+        || {
+            std::hint::black_box(serde_json::to_string(&sim.save).unwrap().len());
+        },
+        &mut results,
+    );
 
     let pixels = fb.pixels.clone();
     let mut sink = vec![0u8; pixels.len()];
-    bench("upload_full", reps, || {
-        sink.copy_from_slice(&pixels); std::hint::black_box(&sink);
-    }, &mut results);
+    bench(
+        "upload_full",
+        reps,
+        || {
+            sink.copy_from_slice(&pixels);
+            std::hint::black_box(&sink);
+        },
+        &mut results,
+    );
 
     let rss_end = rss_bytes();
-    let scenarios: Vec<String> = results.iter()
+    let scenarios: Vec<String> = results
+        .iter()
         .map(|(n, us, r)| format!("\"{n}\":{{\"us_per_call\":{us:.1},\"n\":{r}}}"))
         .collect();
     let json = format!(
@@ -126,5 +208,7 @@ fn main() {
         fb.pixels.len(), scenarios.join(",")
     );
     println!("{json}");
-    if let Some(p) = &out_path { std::fs::write(p, &json).unwrap(); }
+    if let Some(p) = &out_path {
+        std::fs::write(p, &json).unwrap();
+    }
 }

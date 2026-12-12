@@ -7,4 +7,6 @@ edition = "2021"
 hs-core = { path = "../hs-core" }
 hs-assets = { path = "../hs-assets" }
 ab_glyph = "0.2"
-serde_json = "1.0"
+
+[dev-dependencies]
+serde_json = "1.0" # profile_bench example only (cont915)
