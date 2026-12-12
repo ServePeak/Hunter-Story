@@ -15,6 +15,27 @@ import os, json, shutil, sys
 import xml.etree.ElementTree as ET
 from PIL import Image
 
+# cont952: filter-none PNG writer for the atlas. Pillow ignores filter=0
+# (verified: byte-identical to its adaptive output), and Paeth unfiltering
+# costs ~35ms of the ~95ms atlas decode in the png crate while the thicker
+# filtered stream also compresses worse on this atlas (1.56MiB adaptive vs
+# 1.23MiB none+zlib9; decode 93ms -> 61ms measured). Byte-identical pixels;
+# only the deflate encoding changes. Stdlib zlib/struct/binascii only.
+import struct as _struct, zlib as _zlib, binascii as _binascii
+def _png_chunk(_typ, _data):
+    return _struct.pack(">I", len(_data)) + _typ + _data + _struct.pack(
+        ">I", _binascii.crc32(_typ + _data) & 0xFFFFFFFF)
+def save_png_none(im, path):
+    w, h = im.size; raw = im.tobytes(); stride = w * 4
+    stream = bytearray()
+    for y in range(h):
+        stream.append(0); stream += raw[y * stride:(y + 1) * stride]
+    comp = _zlib.compress(bytes(stream), 9)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + _png_chunk(b"IHDR", _struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+           + _png_chunk(b"IDAT", comp) + _png_chunk(b"IEND", b""))
+    open(path, "wb").write(png)
+
 SRC = "analysis/ffdec_sprites"
 OUT = "assets/pack"
 CLEAN = "/tmp/ffdec_frames_svg"
@@ -263,7 +284,7 @@ atlas_h = y + row_h + 2
 atlas = Image.new("RGBA", (W, atlas_h), (0, 0, 0, 0))
 for name, i, im, px, py in placements:
     atlas.paste(im, (px, py))
-atlas.save(f"{OUT}/atlas.png")
+save_png_none(atlas, f"{OUT}/atlas.png")
 json.dump({"w": W, "h": atlas_h, "sprites": rects}, open(f"{OUT}/manifest.json", "w"), indent=1)
 # full-frame backgrounds 1..17 (640x300 renders): clean SVG renders win
 for n in range(1, 18):
@@ -359,7 +380,7 @@ for _i in range(6):
     _y = 4853 + _i * 24
     _new.paste(_im, (0, _y))
     rects["digitkey"].append({"frame": _i + 1, "x": 0, "y": _y, "w": _im.width, "h": _im.height, "ox": 0.0, "oy": -5.0})
-_new.save(f"{OUT}/atlas.png")
+save_png_none(_new, f"{OUT}/atlas.png")
 json.dump({"w": W2, "h": _total_h, "sprites": rects}, open(f"{OUT}/manifest.json", "w"), indent=1)
 # Bold = system Arial Bold. The FFDec-exported 1205 subset TTF has a broken
 # cmap for ab_glyph (digits map to glyph 0/.notdef - verified cont226), so

@@ -10,3 +10,10 @@ ar = "/Users/jia/Library/Android/sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/
 [target.x86_64-pc-windows-gnu]
 linker = "x86_64-w64-mingw32-gcc"
 ar = "x86_64-w64-mingw32-ar"
+
+# cont952: wasm SIMD autovectorization. bulk-memory is already a default
+# target feature in current rustc; +simd128 enables v128 codegen for the
+# render/blend loops (21k v128 opcodes, same 5.2MB size; browser support
+# for wasm SIMD is universal in evergreen browsers since 2021-2023).
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

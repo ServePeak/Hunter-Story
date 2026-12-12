@@ -586,15 +586,41 @@ impl Renderer {
                 cache.get(&key).map(|(minx, miny, pix)| {
                     let minx = *minx;
                     let miny = *miny;
+                    // cont952 B8: full-coverage runs (cov*alpha>=1.0,
+                    // consecutive rounded x on one row) fill directly -
+                    // blend's opaque path writes the same [r,g,b,255].
+                    // Sub-threshold pixels (finite a, a*255<0.5) provably
+                    // round back to dst (|a*(src-dst)|<0.5), so skipping
+                    // is bit-identical; all other pixels take blend.
+                    let ink = [color[0], color[1], color[2], 255u8];
+                    let (mut run_y, mut run_x0, mut run_x1) = (i32::MIN, 0i32, 0i32);
                     for (gx, gy, cov) in pix.iter() {
-                        fb.blend(
-                            (minx + *gx as f32).round() as i32,
-                            (miny + *gy as f32).round() as i32,
-                            color[0],
-                            color[1],
-                            color[2],
-                            *cov * alpha,
-                        );
+                        let px = (minx + *gx as f32).round() as i32;
+                        let py = (miny + *gy as f32).round() as i32;
+                        let a = *cov * alpha;
+                        if a >= 1.0 && py == run_y && px == run_x1 {
+                            run_x1 = px + 1;
+                            continue;
+                        }
+                        if run_x1 > run_x0 {
+                            fb.fill_run(run_x0, run_x1, run_y, ink);
+                            run_y = i32::MIN;
+                            run_x0 = 0;
+                            run_x1 = 0;
+                        }
+                        if a.is_finite() && a * 255.0 < 0.5 {
+                            continue;
+                        }
+                        if a >= 1.0 {
+                            run_y = py;
+                            run_x0 = px;
+                            run_x1 = px + 1;
+                            continue;
+                        }
+                        fb.blend(px, py, color[0], color[1], color[2], a);
+                    }
+                    if run_x1 > run_x0 {
+                        fb.fill_run(run_x0, run_x1, run_y, ink);
                     }
                 })
             };

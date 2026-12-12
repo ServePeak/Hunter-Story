@@ -7624,3 +7624,54 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   926: Q16 non-exact in production, load 95% atlas decode,
   A/B at noise floor). Loop ledger cont919-cont951 stands as
   the record. Goal completed.
+- Continuation 952 (2026-12-12): ALL-FEASIBLE OPTIMIZATIONS pass
+  (owner: "do them all that we can on this device"). Every item
+  measured by checkout/interleaved A/B on this i7-8750H; all
+  shipped changes bit-exact (105 tests + 25/25 hashes identical
+  after each step).
+  SHIPPED:
+  - PGO (tools/build_pgo.sh): rustc 1.99/LLVM23 raw profiles (v11)
+    rejected by CLT llvm-profdata 17; fixed via rustup llvm-tools
+    (exact-match LLVM 23.1.1). 6 interleaved rounds: median ratio
+    0.933 (badges 0.80, static 0.92, combat 0.91, intro 0.91;
+    totalstats 1.17 on a 0.35ms panel). HS_NATIVE=1 adds
+    target-cpu=native: combined median 0.919 (intro 0.71).
+    Desktop .app shipped PGO+native; plain cargo build stays the
+    portable path.
+  - Atlas filter-none re-encode: png crate split measured
+    (inflate ~40ms + Paeth unfilter ~32ms of 93ms decode). Pillow
+    ignores filter=0 (verified byte-identical), so pack.py gained
+    a stdlib filter-none/zlib-9 writer. Atlas 1.56MiB -> 1.23MiB,
+    decode 93ms -> 61ms (-35%). Pixel-identical (25/25 gate).
+  - mimalloc global allocator (hs-app, covers cdylib via hs-mobile
+    re-export; exactly one declaration allowed - hs-mobile must
+    not redeclare, verified compile error). 6 interleaved rounds:
+    renders neutral (0.995-1.021x), pack_load -22% (6/6),
+    RSS-after-pack 71.5 -> 47.8 MiB.
+  - wasm +simd128 via .cargo/config.toml (bulk-memory already
+    default in this rustc): 20,851 v128 opcodes, same size class.
+  - Unit-scale blit split loops (blit_at_aniso + blit_cxform_scaled):
+    loop-invariant scale branch hoisted, sampler inlined verbatim
+    (identical f32 expressions/order). Intro -11% interleaved
+    (3/3 rounds). Gated by axis-aligned exhaustive test.
+  - Glyph replay runs (B8): full-coverage consecutive runs via new
+    fill_run (bytes == blend opaque path); sub-threshold pixels
+    (finite a, a*255<0.5) skipped - provably round to dst.
+  MEASURED, NOT SHIPPED:
+  - Static panel/background cache: bg blit is 1-25% of panel cost
+    (Options 1.7%, Shop 25% worst) - cap too low, staleness risk.
+  - fill_rect word-fill (B4): 0.040 vs 0.039ms - LLVM already
+    vectorizes the pattern copy. No-action.
+  - Sparse multi-band upload (A2): dirty band is 100% of rows for
+    every panel (full repaint by construction). Nothing to exploit.
+  - Font Vec<->FontArc sharing: already shipped cont789.
+  - A1 GPU scene renderer: NO-GO - no parity harness; exact CPU
+    raster is the product. A3 identical-present skip: static
+    already gated (WaitUntil); animated phases always change.
+  - Parallel decode: inflate is serial (cont793 stands); frame
+    PNGs decode lazily on first paint (~0.09ms each).
+  HARNESSES KEPT: alloc_probe (counting allocator: render ~0-17
+  allocs/call, tick 0 - arena work unjustified), hot_probe,
+  decode_probe. fill_probe/dirty_probe deleted (questions answered).
+  Artifacts rebuilt: mac .app 7.9MB codesigned, win exe 9.7MB icon
+  OK, apk 4.9MB signed/aligned (android_main T), web dist simd.

@@ -15,6 +15,10 @@ wgpu = "24"
 pollster = "0.4"
 serde_json = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
+# cont952: mimalloc global allocator. A/B on this machine (6 interleaved
+# rounds): renders neutral (0.995-1.021x), pack_load -22% (6/6 wins),
+# RSS-after-pack 71.5MiB -> 47.8MiB. Not used on wasm (hs-web keeps dlmalloc).
+mimalloc = "0.1"
 
 [target.'cfg(target_os = "ios")'.build-dependencies]
 

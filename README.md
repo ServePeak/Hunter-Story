@@ -25,6 +25,12 @@ cargo test --release             # 105 tests
 cargo run --release -p hs-render --example profile_bench   # benchmarks
 cargo run --release -p hs-render --example profile_ab -- panels  # paired A/B
 ```
+PGO (profile-guided) builds: `tools/build_pgo.sh [target]` runs the
+instrument → train → merge → rebuild cycle (needs
+`rustup component add llvm-tools` for a version-matched
+`llvm-profdata`). Measured ~7% median faster (badges −20%, static
+−8%, combat −9%) with identical framebuffer bytes; see
+`docs/FINDING_LEDGER.md` cont952.
 
 Cross-targets (linker names must be on `PATH`; see
 `.cargo/config.toml` comments for env overrides):

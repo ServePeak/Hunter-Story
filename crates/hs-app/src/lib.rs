@@ -17,6 +17,14 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+/// cont952: mimalloc global allocator (measured: pack_load −22%,
+/// RSS-after-pack −24 MiB, renders neutral). Declared here (the lib
+/// crate root) so desktop bin and mobile cdylib (via hs-mobile's
+/// re-export) both pick it up; exactly one declaration may exist in
+/// the graph, so hs-mobile must NOT redeclare it (compile error).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const STEP: f64 = 1.0 / 30.0;
 
 fn save_path() -> std::path::PathBuf {

@@ -163,6 +163,23 @@ impl Framebuffer {
             }
         }
     }
+    /// Fill one horizontal run [x0,x1) on row y with an opaque color
+    /// (cont952 B8 glyph full-coverage runs; bytes identical to repeated
+    /// blend with a>=1.0, which writes [r,g,b,255] per pixel).
+    pub fn fill_run(&mut self, x0: i32, x1: i32, y: i32, c: [u8; 4]) {
+        let x0 = x0.max(0);
+        let x1 = x1.min(self.w as i32);
+        if x1 <= x0 || y < 0 || y >= self.h as i32 {
+            return;
+        }
+        self.mark_dirty(y, y + 1);
+        let row = (y as u32 * self.w) as usize * 4;
+        let s = row + (x0 as usize) * 4;
+        let e = row + (x1 as usize) * 4;
+        for px in self.pixels[s..e].chunks_exact_mut(4) {
+            px.copy_from_slice(&c);
+        }
+    }
     /// Recolor a baked button-state face: fill interior with `c` but restore
     /// dark baked ink (outline + label glyphs) from the pre-fill framebuffer.
     pub fn fill_button_face(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
@@ -720,6 +737,137 @@ impl Framebuffer {
             }
             return;
         }
+        // cont952: unit-scale axis-aligned loop. Identical expressions and
+        // accumulation order to the general path below (the (sx-1)<1e-6
+        // branch and sampler call are loop-invariant, hoisted here); the
+        // sampler body is inlined verbatim from sample_axis_aligned.
+        // Gated by the axis-aligned exhaustive test + 25-hash parity.
+        if !flip && (sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6 {
+            fn poly_area4(p: [(f32, f32); 4]) -> f32 {
+                let mut a = 0.0f32;
+                for i in 0..4 {
+                    let (x1, y1) = p[i];
+                    let (x2, y2) = p[(i + 1) % 4];
+                    a += x1 * y2 - x2 * y1;
+                }
+                (a * 0.5).abs()
+            }
+            for py in dy0.floor() as i32..dy1.ceil() as i32 {
+                for px in dx0.floor() as i32..dx1.ceil() as i32 {
+                    if exact11 {
+                        let gx = r.x + (px as f32 - dx0) as u32;
+                        let gy = r.y + (py as f32 - dy0) as u32;
+                        if gx >= pack.atlas_w || gy >= pack.atlas_h {
+                            continue;
+                        }
+                        let si = ((gy * pack.atlas_w + gx) * 4) as usize;
+                        if si + 3 >= pack.atlas.len() {
+                            continue;
+                        }
+                        if alpha == 1.0 {
+                            if pack.atlas[si + 3] > 0 {
+                                self.blend_u8(
+                                    px,
+                                    py,
+                                    pack.atlas[si],
+                                    pack.atlas[si + 1],
+                                    pack.atlas[si + 2],
+                                    pack.atlas[si + 3],
+                                );
+                            }
+                        } else {
+                            let a = pack.atlas[si + 3] as f32 / 255.0 * alpha;
+                            if a > 0.003 {
+                                self.blend(
+                                    px,
+                                    py,
+                                    pack.atlas[si],
+                                    pack.atlas[si + 1],
+                                    pack.atlas[si + 2],
+                                    a,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    let ix0 = (px as f32).max(dx0);
+                    let ix1 = (px as f32 + 1.0).min(dx1);
+                    let iy0 = (py as f32).max(dy0);
+                    let iy1 = (py as f32 + 1.0).min(dy1);
+                    if ix1 <= ix0 || iy1 <= iy0 {
+                        continue;
+                    }
+                    let sx0 = (ix0 - dx0) / sx;
+                    let sx1 = (ix1 - dx0) / sx;
+                    let sy0 = (iy0 - dy0) / sy;
+                    let sy1 = (iy1 - dy0) / sy;
+                    // sample_axis_aligned inlined (verbatim expressions/order).
+                    let total_area = poly_area4([(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)]);
+                    if total_area <= 0.0 {
+                        continue;
+                    }
+                    let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    for syi in sy0.floor() as i32..sy1.ceil() as i32 {
+                        for sxi in sx0.floor() as i32..sx1.ceil() as i32 {
+                            if sxi < 0 || syi < 0 || sxi >= r.w as i32 || syi >= r.h as i32 {
+                                continue;
+                            }
+                            let (fx0, fy0) = (sxi as f32, syi as f32);
+                            let (fx1, fy1) = (fx0 + 1.0, fy0 + 1.0);
+                            let ox0 = sx0.max(fx0);
+                            let ox1 = sx1.min(fx1);
+                            let oy0 = sy0.max(fy0);
+                            let oy1 = sy1.min(fy1);
+                            if ox1 <= ox0 || oy1 <= oy0 {
+                                continue;
+                            }
+                            let wgt = if oy0 > fy0 {
+                                poly_area4([(ox0, oy1), (ox0, oy0), (ox1, oy0), (ox1, oy1)])
+                            } else {
+                                poly_area4([(ox0, oy0), (ox1, oy0), (ox1, oy1), (ox0, oy1)])
+                            };
+                            if wgt <= 0.0 {
+                                continue;
+                            }
+                            let gx = r.x + sxi as u32;
+                            let gy = r.y + syi as u32;
+                            if gx >= pack.atlas_w || gy >= pack.atlas_h {
+                                continue;
+                            }
+                            let si = ((gy * pack.atlas_w + gx) * 4) as usize;
+                            if si + 3 >= pack.atlas.len() {
+                                continue;
+                            }
+                            if pack.atlas[si + 3] == 0 {
+                                continue;
+                            }
+                            let a = pack.atlas[si + 3] as f32 / 255.0;
+                            sr += pack.atlas[si] as f32 * a * wgt;
+                            sg += pack.atlas[si + 1] as f32 * a * wgt;
+                            sb += pack.atlas[si + 2] as f32 * a * wgt;
+                            sa += a * wgt;
+                        }
+                    }
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let (sr, sg, sb, sa) = (sr / sa, sg / sa, sb / sa, (sa / total_area).min(1.0));
+                    let cov = (ix1 - ix0) * (iy1 - iy0);
+                    let a = sa * cov * alpha;
+                    if a > 0.003 {
+                        self.blend(
+                            px,
+                            py,
+                            sr.round() as u8,
+                            sg.round() as u8,
+                            sb.round() as u8,
+                            a,
+                        );
+                    }
+                }
+            }
+            return;
+        }
         for py in dy0.floor() as i32..dy1.ceil() as i32 {
             for px in dx0.floor() as i32..dx1.ceil() as i32 {
                 if exact11 {
@@ -935,6 +1083,121 @@ impl Framebuffer {
             && !flip
             && (dx0 - dx0.round()).abs() < 1e-6
             && (dy0 - dy0.round()).abs() < 1e-6;
+        // cont952: unit-scale !flip loop, same hoist as blit_at_aniso
+        // (identical expressions/order; sampler inlined verbatim).
+        if !flip && (scale - 1.0).abs() < 1e-6 {
+            fn poly_area4(p: [(f32, f32); 4]) -> f32 {
+                let mut a = 0.0f32;
+                for i in 0..4 {
+                    let (x1, y1) = p[i];
+                    let (x2, y2) = p[(i + 1) % 4];
+                    a += x1 * y2 - x2 * y1;
+                }
+                (a * 0.5).abs()
+            }
+            for py in dy0.floor() as i32..dy1.ceil() as i32 {
+                for px in dx0.floor() as i32..dx1.ceil() as i32 {
+                    if exact11 {
+                        let gx = r.x + (px as f32 - dx0) as u32;
+                        let gy = r.y + (py as f32 - dy0) as u32;
+                        if gx >= pack.atlas_w || gy >= pack.atlas_h {
+                            continue;
+                        }
+                        let si = ((gy * pack.atlas_w + gx) * 4) as usize;
+                        if si + 3 >= pack.atlas.len() {
+                            continue;
+                        }
+                        let sa0 = pack.atlas[si + 3] as f32 / 255.0;
+                        let a = sa0 * (amult as f32 / 256.0) * alpha;
+                        if a > 0.003 {
+                            self.blend(
+                                px,
+                                py,
+                                f(pack.atlas[si] as f32, mult[0], add[0]),
+                                f(pack.atlas[si + 1] as f32, mult[1], add[1]),
+                                f(pack.atlas[si + 2] as f32, mult[2], add[2]),
+                                a,
+                            );
+                        }
+                        continue;
+                    }
+                    let ix0 = (px as f32).max(dx0);
+                    let ix1 = (px as f32 + 1.0).min(dx1);
+                    let iy0 = (py as f32).max(dy0);
+                    let iy1 = (py as f32 + 1.0).min(dy1);
+                    if ix1 <= ix0 || iy1 <= iy0 {
+                        continue;
+                    }
+                    let sx0 = (ix0 - dx0) / scale;
+                    let sx1 = (ix1 - dx0) / scale;
+                    let sy0 = (iy0 - dy0) / scale;
+                    let sy1 = (iy1 - dy0) / scale;
+                    let total_area = poly_area4([(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)]);
+                    if total_area <= 0.0 {
+                        continue;
+                    }
+                    let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    for syi in sy0.floor() as i32..sy1.ceil() as i32 {
+                        for sxi in sx0.floor() as i32..sx1.ceil() as i32 {
+                            if sxi < 0 || syi < 0 || sxi >= r.w as i32 || syi >= r.h as i32 {
+                                continue;
+                            }
+                            let (fx0, fy0) = (sxi as f32, syi as f32);
+                            let (fx1, fy1) = (fx0 + 1.0, fy0 + 1.0);
+                            let ox0 = sx0.max(fx0);
+                            let ox1 = sx1.min(fx1);
+                            let oy0 = sy0.max(fy0);
+                            let oy1 = sy1.min(fy1);
+                            if ox1 <= ox0 || oy1 <= oy0 {
+                                continue;
+                            }
+                            let wgt = if oy0 > fy0 {
+                                poly_area4([(ox0, oy1), (ox0, oy0), (ox1, oy0), (ox1, oy1)])
+                            } else {
+                                poly_area4([(ox0, oy0), (ox1, oy0), (ox1, oy1), (ox0, oy1)])
+                            };
+                            if wgt <= 0.0 {
+                                continue;
+                            }
+                            let gx = r.x + sxi as u32;
+                            let gy = r.y + syi as u32;
+                            if gx >= pack.atlas_w || gy >= pack.atlas_h {
+                                continue;
+                            }
+                            let si = ((gy * pack.atlas_w + gx) * 4) as usize;
+                            if si + 3 >= pack.atlas.len() {
+                                continue;
+                            }
+                            if pack.atlas[si + 3] == 0 {
+                                continue;
+                            }
+                            let a = pack.atlas[si + 3] as f32 / 255.0;
+                            sr += pack.atlas[si] as f32 * a * wgt;
+                            sg += pack.atlas[si + 1] as f32 * a * wgt;
+                            sb += pack.atlas[si + 2] as f32 * a * wgt;
+                            sa += a * wgt;
+                        }
+                    }
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let (sr, sg, sb, sa) = (sr / sa, sg / sa, sb / sa, (sa / total_area).min(1.0));
+                    let cov = (ix1 - ix0) * (iy1 - iy0);
+                    let a = sa * cov * (amult as f32 / 256.0) * alpha;
+                    if a > 0.003 {
+                        self.blend(
+                            px,
+                            py,
+                            f(sr, mult[0], add[0]),
+                            f(sg, mult[1], add[1]),
+                            f(sb, mult[2], add[2]),
+                            a,
+                        );
+                    }
+                }
+            }
+            return;
+        }
         for py in dy0.floor() as i32..dy1.ceil() as i32 {
             for px in dx0.floor() as i32..dx1.ceil() as i32 {
                 if exact11 {
