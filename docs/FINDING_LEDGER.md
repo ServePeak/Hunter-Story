@@ -7559,3 +7559,68 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   Lesson recorded for remaining cycles: doc-displacement on
   kernel insertions is the recurring failure mode - recount
   after every insertion-type change.
+- Continuation 942 (2026-12-12): AUTONOMOUS LOOP clean 1/10 (v4).
+  Dead-code + TODO rescan: cargo check --all-targets zero
+  dead_code/unused warnings; reference scan finds only the
+  intentional iOS FFI main_entry; zero TODO/FIXME/XXX/HACK
+  markers in crates/tools/CI/README. No findings. Streak v4: 1/10.
+- Continuation 943 (2026-12-12): AUTONOMOUS LOOP clean 2/10 (v4).
+  Shell duplication re-audit post-PointerState: identical
+  3-line windows 110 -> 82; remaining 6-line windows classify
+  as pointer adapters (thin delegations, intentional), save
+  IO (platform stores genuinely differ: file vs localStorage),
+  and profiler structs (duplicated by design per shell).
+  No further extractable logic duplication found without
+  forcing platform types together. No findings. Streak v4: 2/10.
+- Continuation 944 (2026-12-12): AUTONOMOUS LOOP clean 3/10 (v4).
+  README spot re-verification: cargo build --release (default
+  members) OK; iOS check exit 0; profile_ab -- panels runs
+  (A/B self-ratios ~0.9-1.0 under load, as expected). Claims
+  in README (105 tests, hashes, perf ranges) unchanged and
+  consistent with cont936/938 measurements. No findings.
+  Streak v4: 3/10.
+- Continuation 945 (2026-12-12): AUTONOMOUS LOOP clean 4/10 (v4).
+  Doc-coverage recount post-cont941 fix: 193 pub items, 0
+  undocumented; rustdoc builds warning-free (hs-app included
+  this time). No findings. Streak v4: 4/10.
+- Continuation 946 (2026-12-12): AUTONOMOUS LOOP clean 5/10 (v4).
+  Pack integrity re-audit: unchanged from cont940 (314 rects/
+  107 sprites, 0 overlaps/OOB, links resolve, shipped==HEAD).
+  No findings. Streak v4: 5/10.
+- Continuation 947 (2026-12-12): AUTONOMOUS LOOP clean 6/10 (v4).
+  Test inventory re-scan: --list = 105 (matches docs); gap
+  scan unchanged (only decode_png untested directly, gated
+  indirectly by embedded checksum + frame decode cont924).
+  No findings. Streak v4: 6/10.
+- Continuation 948 (2026-12-12): AUTONOMOUS LOOP clean 7/10 (v4).
+  Dependency re-audit: unchanged (3 transitive duplicates,
+  all direct deps used, lockfile versions current). No
+  findings. Streak v4: 7/10.
+- Continuation 949 (2026-12-12): AUTONOMOUS LOOP clean 8/10 (v4).
+  CI rehearsal: fmt clean; clippy -D warnings exit 0 native +
+  wasm; ci.yml parses. No findings. Streak v4: 8/10.
+- Continuation 950 (2026-12-12): AUTONOMOUS LOOP clean 9/10 (v4).
+  Repo hygiene re-check: 80 tracked files, tree clean, all 7
+  ignored paths still ignored, all 4 artifacts present and
+  current (cont934 builds, Dec 12 02:16-02:21). No findings.
+  Streak v4: 9/10.
+- Continuation 951 (2026-12-12): AUTONOMOUS LOOP clean 10/10 (v4)
+  FINAL AUDIT - clean. Combined sweep: tree clean; zero
+  TODO/FIXME/XXX; dead-pub scan = only intentional FFI
+  main_entry; 0 undocumented pub items (193); fmt clean;
+  tests 105 passed (executed count matches docs); dumps
+  25/25 byte-identical to cont685 baseline; clippy
+  -D warnings exit 0. This is the 10th consecutive
+  finding-free audit since the cont941 streak reset (audits:
+  cont942 dead/TODO, cont943 shell dup, cont944 README,
+  cont945 docs, cont946 pack, cont947 tests, cont948 deps,
+  cont949 CI, cont950 hygiene, cont951 final). Per the
+  loop's stop rule (10 clean cycles in a row), the autonomous
+  loop STOPS here: no genuine cleanup/optimization work
+  remains that is not either (a) owner-gated non-bit-exact
+  (R2/R3 seam, atlas storage format), (b) environment-blocked
+  (Xcode/iOS link, Flash reference for AGG, physical Android
+  device for R9), or (c) measured-noise (cycles cont919/920/
+  926: Q16 non-exact in production, load 95% atlas decode,
+  A/B at noise floor). Loop ledger cont919-cont951 stands as
+  the record. Goal completed.
