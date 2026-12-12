@@ -16,13 +16,14 @@ data yet** — treat rankings as hypotheses to re-measure, not facts.
 > - “No benchmark harness exists” (§10) — **false now.** `profile_bench.rs`
 >   (cont688) + cont789 per-panel scenarios + `HS_PROFILE` in both shells.
 > - `hs-app` near-duplicate `main.rs`/`lib.rs` (§3.7) — **merged in cont686.**
->   `crates/hs-app/src/main.rs` is a 5-line wrapper over `lib.rs` (1,158 lines post-fmt, cont916).
-> - Test count 93 (§ corrected brief) — **now 99** (hs-core 61 = lib 4 + sim 51
->   + save 5 + monster_masks 1; hs-render 37; hs-assets 1; *measured* by grep).
-> - Line counts (§2 table) — **stale.** Current `wc -l`: hs-core `sim.rs` 3087,
->   `save.rs` 658, `data_generated.rs` 242, `monster_masks.rs` 104, `data.rs` 61,
->   `lib.rs` 91; hs-assets 390; hs-render 3316; hs-app `lib.rs` 826 + `main.rs` 5;
->   hs-web 568; hs-mobile 3. Total Rust ≈ **9,351 lines**.
+>   `crates/hs-app/src/main.rs` is a 5-line wrapper over `lib.rs` (1,129 lines post-cont934).
+> - Test count — **now 104** (hs-core 63, hs-render 39, hs-assets 2; cont924 adds
+>   3 pure-helper tests). Line counts (§2 table, updated cont917/922): hs-app
+>   `lib.rs` 1,159 + `main.rs` 5; hs-core `sim.rs` 4,632, `save.rs` 1,199,
+>   `data_generated.rs` 4,734 (generated), `lib.rs` 128, `data.rs` 194,
+>   `entities.rs` 306, `monster_masks.rs` 145; hs-assets 499; hs-render
+>   `lib.rs` 6,541 + `framebuffer.rs` 1,180; hs-web 718; hs-mobile 3.
+>   Hand-written Rust ≈ 17,240 lines excl. generated data (wc cont928).
 > - Release profile opt-level 2 (§10) — **now opt3 + ThinLTO + codegen-units=1**
 >   (`Cargo.toml` `[profile.release]`, cont686), plus `[profile.profiling]`
 >   (line-tables-only) for Android simpleperf.
@@ -60,7 +61,7 @@ Workspace root: `/Users/jia/MapleFlash/hunterstory`.
 - Practical consequence: an optimization is valid only if emitted framebuffer
   bytes and `Sim` state evolution stay **bit-identical**, unless the owner
   explicitly gates a non-bit-exact variant (§8 items R2–R4). The ledger
-  (`docs/FINDING_LEDGER.md`, 5,210 lines) is the canonical decision record;
+  (`docs/FINDING_LEDGER.md`, 7,509 lines at cont934) is the canonical decision record;
   skim its cont686–789 tail before proposing anything in §8.
 
 ## 2. Architecture (current, *measured*)
@@ -73,7 +74,7 @@ Six workspace crates (`Cargo.toml`, resolver 2, edition 2021;
 | `hs-core` | Deterministic 30 Hz `Sim`, `Save`, data tables, monster masks | `Sim` `crates/hs-core/src/sim.rs:24`, `tick()` `sim.rs:951`, `Save` `crates/hs-core/src/save.rs:23` |
 | `hs-assets` | `AssetPack`: atlas/manifest/frames/fonts; dense `SpriteId` table | `rects_by_id` `crates/hs-assets/src/lib.rs:34`, `sprite_id()` `:312`, embedded `include_bytes!` `:402-405` |
 | `hs-render` | CPU renderer `Sim` → 640×300 RGBA + click `Zone`s; `ab_glyph` text | `Framebuffer` `framebuffer.rs:9`, `Renderer` `lib.rs:126`, `render_into()` `:893`, `render()` wrapper `:930` |
-| `hs-app` | winit+wgpu shell (desktop/macOS/Windows/Linux/iOS/Android) | `lib.rs` 1,158 lines (merged shells cont686, fmt cont916); `main.rs` 5-line wrapper |
+| `hs-app` | winit+wgpu shell (desktop/macOS/Windows/Linux/iOS/Android) | `lib.rs` 1,129 lines (merged shells cont686; PointerState extracted cont934); `main.rs` 5-line wrapper |
 | `hs-web` | wasm-bindgen + canvas2d shell | dirty-band `putImageData` `crates/hs-web/src/lib.rs:221-246`, cached `put_fn` `:33` |
 | `hs-mobile` | 3-line cdylib shim `pub use hs_app::*` (exports `android_main`) | `crates/hs-mobile/src/lib.rs` |
 
@@ -150,7 +151,7 @@ panel/phase change, or popup-hover latch flip; otherwise `WaitUntil` sleeps
 ## 5. Verification protocol (use exactly this for any change)
 
 ```bash
-cargo test --release                      # 99 tests: 61 core + 37 render + 1 assets
+cargo test --release                      # 105 tests: 63 core + 40 render + 2 assets
 cargo run --release -p hs-render --example profile_bench -- <label> /tmp/<label>.json 30
 # HS_PROFILE=1 (or =<path> for 1 JSON line/sec) in hs-app / hs-web shells;
 # HS_PROFILE_OVERLAY=1 draws the last timing window on screen.
@@ -349,7 +350,7 @@ cargo check -p hs-app --target aarch64-apple-ios                  # link blocked
 ```
 
 Artifacts are gitignored (`.gitignore`: `HunterStory.app/`, `dist/`, `*.apk`,
-`hs-app.exe`, `target/`). Verified state at handoff: macOS binary 9.0 MB
+`hs-app.exe`, `target/`). Verified state at handoff (cont928): macOS binary 8.2 MB
 (2026-12-11 16:42), codesign valid; Windows exe 11.27 MB (16:42), PNG icon
 resource present; both builds were incremental over HEAD `2eb6a03`.
 

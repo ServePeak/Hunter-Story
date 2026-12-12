@@ -28,9 +28,8 @@ struct State {
     page: i32,
     zones: Vec<Zone>,
     mouse: (f64, f64),
-    charging: bool,
-    active_pointer: Option<i32>, // single-pointer like Flash (cont544)
-    pending_action: Option<UiAction>,
+    // Shared pointer state machine (cont934).
+    ptr: hs_render::PointerState<i32>,
     cursor_pointer: bool,             // hover-cursor latch (cont641 #9)
     hover_fp: Option<UiAction>,       // cont789 NEW-29a: last hover fingerprint
     put_fn: Option<js_sys::Function>, // cont789 LOOP7: cached putImageData (was Reflect per band upload)
@@ -154,69 +153,43 @@ impl State {
     }
     fn press_at_id(&mut self, gx: f64, gy: f64, pid: i32) {
         self.scene_dirty = true; // cont686 H1
-        if self.active_pointer.is_some() {
-            return;
-        } // second contact: Flash has no such event (cont544)
-        self.active_pointer = Some(pid);
-        self.renderer.mouse_down = true;
         self.mouse = (gx, gy);
         self.renderer.mouse = (gx as f32, gy as f32);
-        self.sim.cursor_x = gx;
-        self.sim.cursor_y = gy;
-        if self.sim.phase == Phase::Combat {
-            self.charging = true;
-            self.sim.press_fire();
-        } else {
-            // Menu + Results buttons fire on release (SWF btn1453 on(release)); press only records.
-            self.pending_action = None; // stale release (lost pointerup) must not linger
-            if let Some(a) = hit_test(&self.zones, gx as f32, gy as f32) {
-                self.pending_action = Some(a);
-            }
-        }
+        self.ptr.press(
+            &mut self.sim,
+            &self.zones,
+            &mut self.renderer.mouse_down,
+            pid,
+            gx,
+            gy,
+        );
     }
     fn release_at(&mut self, gx: f64, gy: f64) {
         self.release_at_id(gx, gy, -1);
     }
     fn release_at_id(&mut self, gx: f64, gy: f64, pid: i32) {
         self.scene_dirty = true; // cont686 H1
-        if self.active_pointer.map(|a| a != pid).unwrap_or(false) {
-            return;
-        } // non-active pointer release: ignore (cont544)
-        self.active_pointer = None;
-        self.renderer.mouse_down = false;
         self.mouse = (gx, gy);
-        self.sim.cursor_x = gx;
-        self.sim.cursor_y = gy;
-        if self.charging && self.sim.phase == Phase::Combat {
-            self.sim.release_fire(gx, gy);
-        }
-        self.charging = false;
-        if self.sim.phase == Phase::Menu || self.sim.phase == Phase::Results {
-            if let Some(pa) = self.pending_action.take() {
-                match hit_test(&self.zones, gx as f32, gy as f32) {
-                    Some(a) if a == pa => {
-                        if self.sim.phase == Phase::Results {
-                            self.sim.phase = Phase::Menu;
-                            self.dirty = true;
-                        }
-                        self.apply(a);
-                    }
-                    _ => {
-                        hs_render::pending_cancel(&mut self.sim, &pa); // cont913 dedupe
-                    }
-                }
+        self.renderer.mouse = (gx as f32, gy as f32);
+        let was_results = self.sim.phase == Phase::Results;
+        if let Some(a) = self.ptr.release(
+            &mut self.sim,
+            &self.zones,
+            &mut self.renderer.mouse_down,
+            pid,
+            gx,
+            gy,
+        ) {
+            if was_results {
+                self.dirty = true; // web superset: Results->Menu latch marks save dirty
             }
+            self.apply(a);
         }
     }
     /// Tab hidden (visibilitychange): Flash delivers releaseOutside (NOT release).
     /// Combat charge cancels silently; menu pending runs only 1194/1460 setups.
     fn blur_release(&mut self) {
-        self.active_pointer = None;
-        self.renderer.mouse_down = false;
-        self.charging = false;
-        if let Some(pa) = self.pending_action.take() {
-            hs_render::pending_cancel(&mut self.sim, &pa); // cont913 dedupe
-        }
+        self.ptr.blur(&mut self.sim, &mut self.renderer.mouse_down);
         store_save(&self.sim);
         self.dirty = false;
     }
@@ -339,9 +312,11 @@ pub fn start() {
         page: 0,
         zones: Vec::new(),
         mouse: (320.0, 150.0),
-        charging: false,
-        active_pointer: None,
-        pending_action: None,
+        ptr: hs_render::PointerState {
+            active: None,
+            charging: false,
+            pending: None,
+        },
         cursor_pointer: false,
         hover_fp: None,
         put_fn: None,
@@ -390,10 +365,7 @@ pub fn start() {
                 b.to_game_cached(e.client_x() as f64, e.client_y() as f64)
             };
             let mut s = st.borrow_mut();
-            if s.active_pointer
-                .map(|a| a != e.pointer_id())
-                .unwrap_or(false)
-            {
+            if s.ptr.active.map(|a| a != e.pointer_id()).unwrap_or(false) {
                 return;
             }
             s.mouse = (gx, gy);
@@ -409,7 +381,7 @@ pub fn start() {
                 || s.sim.save.dynascoretype;
             // While dragging (active pointer held), mouse-down states poll in
             // render (options digits) - options is exempt above; combat too.
-            if exempt || s.active_pointer.is_some() {
+            if exempt || s.ptr.active.is_some() {
                 s.scene_dirty = true;
             } else {
                 let fp = hit_test(&s.zones, gx as f32, gy as f32);
@@ -457,7 +429,7 @@ pub fn start() {
         let st = state.clone();
         let f = Closure::wrap(Box::new(move |e: PointerEvent| {
             let mut s = st.borrow_mut();
-            if s.charging || s.pending_action.is_some() {
+            if s.ptr.charging || s.ptr.pending.is_some() {
                 let (gx, gy) = s.to_game_cached(e.client_x() as f64, e.client_y() as f64);
                 s.scene_dirty = true;
                 s.release_at(gx, gy);
@@ -475,7 +447,7 @@ pub fn start() {
         let st = state.clone();
         let f = Closure::wrap(Box::new(move |_e: PointerEvent| {
             let mut s = st.borrow_mut();
-            if s.charging || s.pending_action.is_some() {
+            if s.ptr.charging || s.ptr.pending.is_some() {
                 s.blur_release();
             }
         }) as Box<dyn FnMut(PointerEvent)>);

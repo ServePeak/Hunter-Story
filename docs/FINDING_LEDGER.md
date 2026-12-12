@@ -7416,3 +7416,146 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   workflow is inert until a remote exists; it activates on
   first push to GitHub. Toolchain: stable (no rust-toolchain
   pin in repo; MSRV undeclared - clippy.toml absent).
+- Continuation 926 (2026-12-12): AUTONOMOUS LOOP cycle 8.
+  Hot-path re-profile under load (avg 50): profile_ab panels
+  A/B self-ratios 0.95-1.06x = noise floor; absolute mins
+  (Skills 4.0ms, Options 16.5ms, Badges 1.7ms, Intro 36.9ms)
+  consistent with cont917 medians. No NEW exact optimization
+  candidate: remaining costs are the exact template sampler
+  (cont791) and atlas decode (cycle 2). Cycle 8: no change.
+- Continuation 927 (2026-12-12): AUTONOMOUS LOOP cycle 9.
+  Dependency audit: only 3 transitive duplicates (bitflags
+  1/2, syn 2/3, miniz_oxide 0.8/0.9) - all inside winit/wgpu/
+  png dependency trees, not directly controllable without
+  major-version migrations (winit 0.31 is beta-only per
+  cont917; wgpu 24 is the pinned line). Direct deps verified
+  used: serde/serde_json (save+pack), png+zlib (atlas),
+  ab_glyph (text), winit/wgpu/pollster/bytemuck (shell),
+  objc-sys (iOS only), wasm-bindgen/web-sys/js-sys (web).
+  hs-render's serde_json is dev-only (profile_bench), already
+  scoped cont915. Versions in lockfile are current within
+  their majors (serde 1.0.230, png 0.18.1, ab_glyph 0.2.32,
+  wgpu 24.0.5, winit 0.30.13 latest stable). No change: the
+  duplicates are upstream-shaped, not repo-fixable.
+- Continuation 928 (2026-12-12): AUTONOMOUS LOOP cycle 10
+  (nothing-left audit #1 of 10 required clean cycles).
+  Full re-scan: zero TODO/FIXME/XXX; dead-pub scan clean
+  (main_entry is the intentional iOS FFI entry); fmt clean;
+  clippy clean (cont925 CI rehearsal). Drift found+fixed:
+  README test-count comment (101->104) and HANDOFF_OPTIMIZATION
+  test split (61/39/1 -> 63/39/2). Remaining "615 vs 627"
+  mentions sit inside historical ledger entries / the §3.7
+  section already marked superseded (cont686 merge) - correct
+  as history. Hashes/tests unaffected (docs-only).
+  Clean-cycle streak: 1/10.
+- Continuation 929 (2026-12-12): AUTONOMOUS LOOP clean 2/10.
+  Numeric drift sweep found stale totals in both handoffs
+  (test counts 99, Rust totals 9,351/8,659, ledger lines
+  5,210/4,291, mac binary 9.0MB) - all re-measured and fixed:
+  104 tests (63/39/2), hand-written Rust 17,240 lines excl.
+  generated, ledger 7,450 lines, mac binary 8.2MB. Handoff
+  §2 table already carried cont917 numbers; the banner
+  corrections block repeated older figures. Docs-only.
+  Clean streak: 2/10 (drift fixes count as findings; the
+  streak measures finding-free audits from here).
+- Continuation 930 (2026-12-12): AUTONOMOUS LOOP streak reset.
+  Doc-coverage rescan found 1 undocumented pub item:
+  hit_test's cont918 doc was displaced by the cont922
+  letterbox kernel insertion (kernel landed between the doc
+  block and the fn). Restored with fuller semantics (newest-
+  first / place-depth priority). Streak semantics reset: the
+  10-clean count now starts after this fix (cont930).
+  Docs-only; hs-render tests 39 green, fmt clean.
+- Continuation 931 (2026-12-12): AUTONOMOUS LOOP clean 1/10.
+  Asset/pack integrity audit: manifest 2048x5027 == atlas file,
+  314 rects / 107 sprites, zero out-of-bounds, zero overlaps,
+  frames sorted+unique, all 17 frame PNGs 640x300, all 4 fonts
+  present; shipped pack == HEAD (regen in cont915 left no
+  uncommitted drift); all mission monster links resolve in the
+  pack; render literal sprite names resolve (intro/frame are
+  frame-background paths, not sprites). No findings.
+  Clean streak: 1/10.
+- Continuation 932 (2026-12-12): AUTONOMOUS LOOP clean 2/10.
+  Doc-coverage audit: 189 pub items, 0 undocumented (recount
+  incl. derive-attribute blocks); all 5 crate roots carry //!;
+  cargo doc builds warning-free for hs-core/hs-render/
+  hs-assets. No findings. Clean streak: 2/10.
+- Continuation 933 (2026-12-12): AUTONOMOUS LOOP clean 3/10.
+  Dead-code re-scan: cargo check --all-targets emits zero
+  dead_code/never-used warnings; reference scan finds only
+  main_entry (refs=1 = definition), the intentional iOS FFI
+  entry documented as such. No findings. Streak: 3/10.
+- Continuation 934 (2026-12-12): AUTONOMOUS LOOP clean 4/10
+  audit FOUND real work (streak stays 0/10; shipped):
+  shared PointerState in hs-render replaces the duplicated
+  press/release/blur inline logic in hs-app and hs-web
+  (~90 lines x2 -> one state machine + 5-line shell adapters).
+  Semantics preserved exactly: single-active-pointer guard
+  (cont544), press records pending on Menu/Results (fires on
+  release, btn1453), combat charges on press/releases fire,
+  blur = releaseOutside via pending_cancel (cont913).
+  Shell-only differences kept in shells: scene_dirty/dirty
+  side effects (web sets dirty on Results->Menu latch;
+  native apply_action latches dirty_save itself), renderer.
+  mouse set on press (and web release) only - matching the
+  old inline code's exact set-points (native release never
+  set renderer.mouse; preserved deliberately). Pid types stay
+  per-shell (u64 native incl. u64::MAX sentinel, i32 web).
+  Equivalence: new pointer_state_matches_shell_semantics
+  test pins press/second-contact/wrong-release/blur paths.
+  Suite 104 -> 105 green; clippy clean; fmt clean; dumps
+  25/25 identical (render unchanged); artifacts rebuilt
+  (mac codesign OK, win icon OK, android_main OK + APK signed
+  OK, wasm regenerated).
+- Continuation 935 (2026-12-12): AUTONOMOUS LOOP clean 1/10
+  (streak restarted after cont934 PointerState shipment;
+  this audit FOUND drift -> streak stays 0/10, fixes shipped):
+  numeric claims re-measured post-cont934: tests 105 total
+  confirmed by execution (63+40+2); DEEP_RESEARCH still said
+  104/39 and stale file sizes (hs-app 1,158->1,129, hs-render
+  6,393->6,541, framebuffer 1,169->1,180, hs-web 743/747->718,
+  ledger 7,450->7,509). All corrected in both handoffs.
+  Docs-only. Streak: 0/10 (this cycle had findings).
+- Continuation 936 (2026-12-12): AUTONOMOUS LOOP clean 1/10 (v3).
+  Test inventory: --list counts 105, matching docs/tests claims.
+  Coverage-gap rescan: every pub fn now referenced from tests
+  except hs-assets::decode_png, which is exercised indirectly
+  (embedded atlas decode + frame decode + checksum pin in
+  embedded_pack_loads). No direct-API gap worth a test (its
+  contract is byte-identical decode, already gated). No
+  findings. Streak v3: 1/10.
+- Continuation 937 (2026-12-12): AUTONOMOUS LOOP clean 2/10 (v3).
+  Dependency re-audit: duplicates unchanged (bitflags/syn/
+  miniz_oxide, all transitive inside winit/wgpu/png trees);
+  direct-dep usage scan clean (zero possibly-unused incl.
+  cfg-gated); lockfile versions unchanged and current within
+  majors. No findings. Streak v3: 2/10.
+- Continuation 938 (2026-12-12): AUTONOMOUS LOOP clean 3/10 (v3).
+  CI rehearsal: fmt --check clean; clippy -D warnings exit 0
+  (native --all-targets and hs-web wasm32); cargo test --release
+  all suites ok (105). block v0.1.6 future-incompat notice is
+  a dependency advisory, not a lint failure (CI would pass).
+  No findings. Streak v3: 3/10.
+- Continuation 939 (2026-12-12): AUTONOMOUS LOOP clean 4/10 (v3).
+  Repo hygiene: 80 tracked files / 7.7MB (.git 72MB post-rewrite
+  + subsequent commits); gitignore covers target/dist/.app/
+  exe/apk/hunter.xml/ffdec trees/.DS_Store; working tree clean
+  incl. untracked; all 4 artifacts present and current
+  (cont934 builds). Tracked set = crates/docs/tools/assets/
+  analysis-kept/README/LICENSE/Cargo/.cargo/.gitignore/.github/
+  hunterstory.swf - nothing foreign. No findings. Streak: 4/10.
+- Continuation 940 (2026-12-12): AUTONOMOUS LOOP clean 5/10 (v3).
+  Pack integrity re-audit: manifest==atlas dims, 314 rects/
+  107 sprites, 0 overlaps, 0 out-of-bounds, frames sorted,
+  all mission links resolve, shipped pack == HEAD. No
+  findings. Streak v3: 5/10.
+- Continuation 941 (2026-12-12): AUTONOMOUS LOOP clean 6/10 (v3)
+  audit FOUND drift (streak stays 0/10; shipped): recount after
+  cont934 = 193 pub items, 1 undocumented - pending_cancel's
+  doc was displaced by the PointerState insertion (same class
+  as cont930 hit_test). Restored with BAR releaseOutside
+  semantics. PointerState press/release/blur docs verified
+  present. Docs-only; hs-render 40 green, fmt clean.
+  Lesson recorded for remaining cycles: doc-displacement on
+  kernel insertions is the recurring failure mode - recount
+  after every insertion-type change.

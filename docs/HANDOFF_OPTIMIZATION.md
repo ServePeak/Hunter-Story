@@ -18,8 +18,8 @@ relative to it.
 > atlas is **2048×5027** with **314 rects under 107 sprite names** (8 dead sprites dropped cont915)
 > (`assets/pack/manifest.json` keys `w`/`h`/`sprites`), not 2048×4997/~329.
 > `hs-app` shells were merged in cont686: `src/main.rs` is a 5-line wrapper
-> over `src/lib.rs` (1,158 lines post-fmt). §3.7 below is historical.
-> Test count is **101 tests** (cargo test: hs-core 61, hs-render 39, hs-assets 1).
+> over `src/lib.rs` (1,129 lines post-cont934). §3.7 below is historical.
+> Test count is **105 tests** (cargo test: hs-core 63, hs-render 40, hs-assets 2).
 
 ---
 
@@ -56,7 +56,7 @@ relative to it.
   encoded and *not* to be "fixed" while optimizing: AS2 `atan(y/x)` quadrant
   bug on firing, `ascends` (never-written key → NaN X1 scaling for fresh
   saves), digit-key `dy` drift quirk, unclamped `_xscale` bars. These are
-  documented in `docs/FINDING_LEDGER.md` (4,291 lines, *measured*; numbered
+  documented in `docs/FINDING_LEDGER.md` (7,509 lines at cont934, *measured*; numbered
   "continuations" cont1…cont681+ record every parity decision — skim its
   structure at `docs/FINDING_LEDGER.md:9-66`, do not copy it wholesale).
   The practical consequence for optimization: **an optimization is only valid
@@ -73,11 +73,11 @@ Six workspace crates (`Cargo.toml:2-16`, resolver 2, edition 2021,
 | `hs-core` | game logic: `Sim`, `Save`, data tables, monster masks | `sim.rs` 4,556; `save.rs` 1,198; `data_generated.rs` 4,734 (generated); `monster_masks.rs` 144; `data.rs` 193; `entities.rs` 305; `lib.rs` 127 (post-fmt cont916) |
 | `hs-assets` | `AssetPack`: atlas + manifest + frame backgrounds + fonts | `lib.rs` 498 |
 | `hs-render` | CPU renderer: `Sim` → 640×300 RGBA framebuffer + clickable zones; text via `ab_glyph` | `lib.rs` 6,345 + `framebuffer.rs` 1,168; examples: dump_frames 101, dump_panels 87, profile_ab 119, profile_bench 214 |
-| `hs-app` | winit+wgpu shell (desktop/macOS/Windows/Linux/iOS/Android) | `lib.rs` 1,158; `main.rs` 5-line wrapper (shells merged cont686) |
-| `hs-web` | wasm-bindgen + canvas2d shell | `lib.rs` 743 |
+| `hs-app` | winit+wgpu shell (desktop/macOS/Windows/Linux/iOS/Android) | `lib.rs` 1,129; `main.rs` 5-line wrapper (shells merged cont686) |
+| `hs-web` | wasm-bindgen + canvas2d shell | `lib.rs` 718 |
 | `hs-mobile` | Android/iOS cdylib shim re-exporting `hs-app` | `lib.rs` 3 |
 
-Total Rust ≈ 8,659 lines (*measured*). The whole renderer is one file and the
+Hand-written Rust ≈ 17,240 lines excl. generated `data_generated.rs` (wc cont928). The whole renderer is one file and the
 whole sim is essentially one file; there is no module tree to speak of.
 
 ```mermaid

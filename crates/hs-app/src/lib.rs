@@ -191,9 +191,8 @@ struct App {
     bind_group: Option<wgpu::BindGroup>,
     uni_buf: Option<wgpu::Buffer>,
     sampler: Option<wgpu::Sampler>,
-    charging: bool,
-    active_pointer: Option<u64>, // single-pointer like Flash (cont544); mouse = u64::MAX sentinel
-    pending_action: Option<UiAction>,
+    // Shared pointer state machine (cont934); mouse pid = u64::MAX sentinel.
+    ptr: hs_render::PointerState<u64>,
     cursor_pointer: bool, // hover-cursor latch: only call set_cursor_icon on change (cont641 #9)
     // cont789 NEW-29a: last hover fingerprint; CursorMoved dirties only on change.
     hover_fp: Option<UiAction>,
@@ -228,69 +227,39 @@ impl App {
         self.press_at_id(gx, gy, u64::MAX);
     }
     fn press_at_id(&mut self, gx: f64, gy: f64, pid: u64) {
-        if self.active_pointer.is_some() {
-            return;
-        } // second contact: Flash has no such event (cont544)
-        self.active_pointer = Some(pid);
-        self.renderer.mouse_down = true;
         self.mouse = (gx, gy);
         self.renderer.mouse = (gx as f32, gy as f32);
-        self.sim.cursor_x = gx;
-        self.sim.cursor_y = gy;
-        if self.sim.phase == Phase::Combat {
-            self.charging = true;
-            self.sim.press_fire();
-        } else {
-            // Menu + Results buttons fire on release (SWF btn1453 on(release)); press only records.
-            self.pending_action = None; // stale release (lost pointerup) must not linger
-            if let Some(a) = hit_test(&self.zones, gx as f32, gy as f32) {
-                self.pending_action = Some(a);
-            }
-        }
+        self.ptr.press(
+            &mut self.sim,
+            &self.zones,
+            &mut self.renderer.mouse_down,
+            pid,
+            gx,
+            gy,
+        );
     }
 
     fn release_at(&mut self, gx: f64, gy: f64) {
         self.release_at_id(gx, gy, u64::MAX);
     }
     fn release_at_id(&mut self, gx: f64, gy: f64, pid: u64) {
-        if self.active_pointer.map(|a| a != pid).unwrap_or(false) {
-            return;
-        } // non-active pointer release: ignore (cont544)
-        self.active_pointer = None;
-        self.renderer.mouse_down = false;
         self.mouse = (gx, gy);
-        self.sim.cursor_x = gx;
-        self.sim.cursor_y = gy;
-        if self.charging && self.sim.phase == Phase::Combat {
-            self.sim.release_fire(gx, gy);
-        }
-        self.charging = false;
-        if self.sim.phase == Phase::Menu || self.sim.phase == Phase::Results {
-            if let Some(pa) = self.pending_action.take() {
-                match hit_test(&self.zones, gx as f32, gy as f32) {
-                    Some(a) if a == pa => {
-                        if self.sim.phase == Phase::Results {
-                            self.sim.phase = Phase::Menu;
-                        }
-                        self.apply(a);
-                    }
-                    _ => {
-                        hs_render::pending_cancel(&mut self.sim, &pa); // cont913 dedupe
-                    }
-                }
-            }
+        if let Some(a) = self.ptr.release(
+            &mut self.sim,
+            &self.zones,
+            &mut self.renderer.mouse_down,
+            pid,
+            gx,
+            gy,
+        ) {
+            self.apply(a);
         }
     }
     /// Focus loss: Flash delivers releaseOutside (NOT release) to the pressed button.
     /// Combat: charge cancels silently (1443 has no releaseOutside handler - shot never fires).
     /// Menu/Results: only releaseOutside badge setups (1194/1460) run; button action does not fire.
     fn blur_release(&mut self) {
-        self.active_pointer = None;
-        self.renderer.mouse_down = false;
-        self.charging = false;
-        if let Some(pa) = self.pending_action.take() {
-            hs_render::pending_cancel(&mut self.sim, &pa); // cont913 dedupe
-        }
+        self.ptr.blur(&mut self.sim, &mut self.renderer.mouse_down);
         store_save(&self.sim);
         self.dirty_save = false;
     }
@@ -932,12 +901,12 @@ impl ApplicationHandler for App {
                     winit::event::TouchPhase::Started => self.press_at_id(gx, gy, pid),
                     winit::event::TouchPhase::Ended => self.release_at_id(gx, gy, pid),
                     winit::event::TouchPhase::Cancelled => {
-                        if self.active_pointer == Some(pid) {
+                        if self.ptr.active == Some(pid) {
                             self.blur_release()
                         }
                     } // gesture taken over: releaseOutside, no fire
                     _ => {
-                        if self.active_pointer.map(|a| a != pid).unwrap_or(false) { /* second contact move: cursor stays with active pointer (cont544) */
+                        if self.ptr.active.map(|a| a != pid).unwrap_or(false) { /* second contact move: cursor stays with active pointer (cont544) */
                         } else {
                             self.mouse = (gx, gy);
                             self.renderer.mouse = (gx as f32, gy as f32);
@@ -1120,9 +1089,11 @@ fn default_app() -> App {
         bind_group: None,
         uni_buf: None,
         sampler: None,
-        charging: false,
-        active_pointer: None,
-        pending_action: None,
+        ptr: hs_render::PointerState {
+            active: None,
+            charging: false,
+            pending: None,
+        },
         dirty_save: false,
         cursor_pointer: false,
         hover_fp: None,

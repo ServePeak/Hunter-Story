@@ -146,6 +146,9 @@ pub fn letterbox_to_game(
     ((px - extra_x - ox) / scale, (py - extra_y - oy) / scale)
 }
 
+/// Action of the topmost zone containing (x, y), if any.
+/// Zones are tested newest-first so later-drawn (higher-priority)
+/// controls win overlaps (SWF place-depth order).
 pub fn hit_test(zones: &[Zone], x: f32, y: f32) -> Option<UiAction> {
     for z in zones.iter().rev() {
         if z.hit(x, y) {
@@ -4624,6 +4627,110 @@ pub fn apply_action(
 
 /// releaseOutside / blur pending-action cancellation (btns 1194/1460
 /// indecisive setups; cont913 dedupe of the 4 shell sites).
+/// Shared shell pointer state machine (cont934): press/release/
+/// blur semantics identical across shells; shells differ only in
+/// `dirty`/`scene_dirty` side effects and pointer-id types, which
+/// stay in the shells. Pointer-id guards (single active pointer,
+/// cont544) are also supplied here so the decision logic lives once.
+pub struct PointerState<Id: Copy + PartialEq> {
+    pub active: Option<Id>,
+    pub charging: bool,
+    pub pending: Option<UiAction>,
+}
+
+impl<Id: Copy + PartialEq> PointerState<Id> {
+    /// Pointer down at stage (gx, gy). Returns false if another
+    /// pointer is already active (second contact ignored, cont544).
+    pub fn press(
+        &mut self,
+        sim: &mut Sim,
+        zones: &[Zone],
+        renderer_mouse_down: &mut bool,
+        pid: Id,
+        gx: f64,
+        gy: f64,
+    ) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
+        self.active = Some(pid);
+        *renderer_mouse_down = true;
+        sim.cursor_x = gx;
+        sim.cursor_y = gy;
+        if sim.phase == Phase::Combat {
+            self.charging = true;
+            sim.press_fire();
+        } else {
+            // Menu + Results buttons fire on release (SWF btn1453
+            // on(release)); press only records the pending action.
+            self.pending = None; // stale release must not linger
+            if let Some(a) = hit_test(zones, gx as f32, gy as f32) {
+                self.pending = Some(a);
+            }
+        }
+        true
+    }
+
+    /// Pointer up. Returns the action to apply, if the release
+    /// matched the press-time pending action on Menu/Results.
+    /// `results_to_menu` reports that transition happened so the
+    /// shell can mark its save dirty (web does; native latches
+    /// via apply_action's dirty flag).
+    pub fn release(
+        &mut self,
+        sim: &mut Sim,
+        zones: &[Zone],
+        renderer_mouse_down: &mut bool,
+        pid: Id,
+        gx: f64,
+        gy: f64,
+    ) -> Option<UiAction> {
+        if self.active.map(|a| a != pid).unwrap_or(false) {
+            return None; // non-active pointer release: ignore (cont544)
+        }
+        self.active = None;
+        *renderer_mouse_down = false;
+        sim.cursor_x = gx;
+        sim.cursor_y = gy;
+        if self.charging && sim.phase == Phase::Combat {
+            sim.release_fire(gx, gy);
+        }
+        self.charging = false;
+        if sim.phase == Phase::Menu || sim.phase == Phase::Results {
+            if let Some(pa) = self.pending.take() {
+                return match hit_test(zones, gx as f32, gy as f32) {
+                    Some(a) if a == pa => {
+                        if sim.phase == Phase::Results {
+                            sim.phase = Phase::Menu;
+                        }
+                        Some(a)
+                    }
+                    _ => {
+                        pending_cancel(sim, &pa);
+                        None
+                    }
+                };
+            }
+        }
+        None
+    }
+
+    /// Focus loss: Flash delivers releaseOutside (NOT release).
+    /// Combat charge cancels silently; menu pending runs only the
+    /// releaseOutside setups via pending_cancel.
+    pub fn blur(&mut self, sim: &mut Sim, renderer_mouse_down: &mut bool) {
+        self.active = None;
+        *renderer_mouse_down = false;
+        self.charging = false;
+        if let Some(pa) = self.pending.take() {
+            pending_cancel(sim, &pa);
+        }
+    }
+}
+
+/// Run a pending press's BAR releaseOutside setups without firing
+/// its action (mission-click indecisive / buy-bow indecisive).
+/// Used by shell blur paths and mismatched releases (cont313/934).
 pub fn pending_cancel(sim: &mut Sim, pa: &UiAction) {
     match pa {
         UiAction::StartMission(k) => {
@@ -6388,5 +6495,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pointer_state_matches_shell_semantics() {
+        // cont934: PointerState press/release/blur must reproduce the
+        // shells' old inline logic (cont544 single-pointer + cont313
+        // release semantics) exactly.
+        let pack = hs_assets::AssetPack::load();
+        let mut sim = hs_core::Sim::new(hs_core::Save::default());
+        let mut ptr: PointerState<u64> = PointerState {
+            active: None,
+            charging: false,
+            pending: None,
+        };
+        let mut down = false;
+        let zones: Vec<Zone> = vec![Zone {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+            action: UiAction::CycleQuality,
+            label: "t".into(),
+        }];
+        // press records pending on Menu; second contact ignored.
+        assert!(ptr.press(&mut sim, &zones, &mut down, 7, 10.0, 10.0));
+        assert!(down);
+        assert_eq!(ptr.pending, Some(UiAction::CycleQuality));
+        assert!(!ptr.press(&mut sim, &zones, &mut down, 8, 20.0, 20.0)); // second contact
+                                                                         // release by wrong pointer ignored; by owner fires.
+        assert_eq!(
+            ptr.release(&mut sim, &zones, &mut down, 8, 10.0, 10.0),
+            None
+        );
+        assert!(ptr.pending.is_some());
+        assert_eq!(
+            ptr.release(&mut sim, &zones, &mut down, 7, 10.0, 10.0),
+            Some(UiAction::CycleQuality)
+        );
+        assert!(!down);
+        assert!(ptr.pending.is_none());
+        // press+blur cancels pending without firing.
+        assert!(ptr.press(&mut sim, &zones, &mut down, 9, 10.0, 10.0));
+        ptr.blur(&mut sim, &mut down);
+        assert!(!down && ptr.pending.is_none() && ptr.active.is_none());
+        let _ = pack;
     }
 }

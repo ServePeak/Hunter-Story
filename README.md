@@ -7,7 +7,7 @@ winit/wgpu + wasm + Android shells over the shared core.
 
 ## Status
 
-- **104 tests green**, 25 reference frame hashes byte-identical
+- **105 tests green**, 25 reference frame hashes byte-identical
   through every optimization round (see `docs/FINDING_LEDGER.md`,
   cont1–924 — the canonical decision record).
 - Ships for macOS (Intel), Windows, Android, and Web. iOS compiles
@@ -21,7 +21,7 @@ winit/wgpu + wasm + Android shells over the shared core.
 
 ```bash
 cargo build --release            # macOS/Linux desktop (hs-app)
-cargo test --release             # 101 tests
+cargo test --release             # 105 tests
 cargo run --release -p hs-render --example profile_bench   # benchmarks
 cargo run --release -p hs-render --example profile_ab -- panels  # paired A/B
 ```
