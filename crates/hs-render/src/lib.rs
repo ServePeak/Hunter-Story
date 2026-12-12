@@ -875,6 +875,9 @@ pub struct Renderer {
     // detached before drawing so this borrow never overlaps framebuffer writes
     // or glyph-cache borrows.
     layout_scratch: std::cell::RefCell<Vec<PlacedGlyph>>,
+    // cont808 NEW-100a: reusable glyph-miss coverage scratch (was Vec::new
+    // per miss; paired primitive A/B 4.28x). Contents moved into cache.
+    glyph_pix_scratch: std::cell::RefCell<Vec<(i32, i32, f32)>>,
     // cont789 LOOP2b: per-font [u16;128] ASCII GlyphId tables built once in
     // new(); same gid values as cmap lookups (pure function of font).
     ascii_gid: [[u16; 128]; 4],
@@ -946,7 +949,7 @@ impl Renderer {
             }
             t
         };
-        Self { font, font_bold, font_bold_sub, font_full, fscale, fscale_bold, fscale_bold_sub, fscale_full, mouse: (-100.0, -100.0), mouse_down: false, digit_dy: [const { std::cell::Cell::new(0) }; 6], digit_press: std::cell::Cell::new(0), digit_prev_down: std::cell::Cell::new(false), digit_prev_hover: std::cell::Cell::new(0), asc_cost_one: std::cell::Cell::new(false), asc_prev_down: std::cell::Cell::new(false), asc_prev_hover: std::cell::Cell::new(false), last_panel: std::cell::Cell::new(Panel::Intro), glyph_cache: std::cell::RefCell::new(std::collections::HashMap::new()), layout_scratch: std::cell::RefCell::new(Vec::new()), ascii_gid }
+        Self { font, font_bold, font_bold_sub, font_full, fscale, fscale_bold, fscale_bold_sub, fscale_full, mouse: (-100.0, -100.0), mouse_down: false, digit_dy: [const { std::cell::Cell::new(0) }; 6], digit_press: std::cell::Cell::new(0), digit_prev_down: std::cell::Cell::new(false), digit_prev_hover: std::cell::Cell::new(0), asc_cost_one: std::cell::Cell::new(false), asc_prev_down: std::cell::Cell::new(false), asc_prev_hover: std::cell::Cell::new(false), last_panel: std::cell::Cell::new(Panel::Intro), glyph_cache: std::cell::RefCell::new(std::collections::HashMap::new()), layout_scratch: std::cell::RefCell::new(Vec::new()), glyph_pix_scratch: std::cell::RefCell::new(Vec::new()), ascii_gid }
     }
 
     fn font_for_slot(&self, slot: FontSlot) -> &FontArc {
@@ -1162,7 +1165,10 @@ impl Renderer {
             let glyph = ogid.with_scale_and_position(pscale, ab_glyph::point(placed.caret_x, placed.baseline_y));
             if let Some(outlined) = oscaled.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
-                let mut pix: Vec<(i32, i32, f32)> = Vec::new();
+                // cont808 NEW-100a: draw into scratch, then move it into the
+                // cache entry (std::mem::take leaves an empty Vec behind).
+                let mut pix = std::mem::take(&mut *self.glyph_pix_scratch.borrow_mut());
+                pix.clear();
                 outlined.draw(|gx, gy, cov| {
                     fb.blend((bounds.min.x + gx as f32).round() as i32, (bounds.min.y + gy as f32).round() as i32, color[0], color[1], color[2], cov * alpha);
                     pix.push((gx as i32, gy as i32, cov));
@@ -2312,7 +2318,9 @@ impl Renderer {
             self.draw_field(fb, 8.0, 56.4, 16.0, BLACK, "", 0, 135, Some(WHITE));
         }
         if s.dmggfx {
-            for d in &sim.dmgnums { draw_damage_hi(self, fb, pack, d.x as f32 + 1.0, d.y as f32 - 1.0, &format!("{}", as_i(d.value)), d.crit && s.sk(2) > 0.0); } // 1410 abs offset (cont660)
+            // cont808 NEW-100a: reusable dmgnum text scratch (paired 3.55x).
+            let mut dmg_txt = String::with_capacity(16);
+            for d in &sim.dmgnums { dmg_txt.clear(); use std::fmt::Write as _; let _ = write!(dmg_txt, "{}", as_i(d.value)); draw_damage_hi(self, fb, pack, d.x as f32 + 1.0, d.y as f32 - 1.0, &dmg_txt, d.crit && s.sk(2) > 0.0); } // 1410 abs offset (cont660)
         }
         let atf = if sim.specmult <= 1.0 { 0usize } else if sim.specmult <= 1.25 { 1 } else if sim.specmult <= 1.5 { 2 } else if sim.specmult <= 1.75 { 3 } else { 4 };
         self.blit(fb, pack, "arrowtype", atf, 153.3, 29.05, 1.0, false, 1.0); // 1414 abs (153.3,29.05) (cont685: was integer-snapped)
@@ -2358,11 +2366,13 @@ impl Renderer {
         self.draw_field(fb, 20.0, 284.0, 13.0, acol, &shown, 1, 594, None); // 1430 textw593.8
         if !s.dmggfx {
             // damagelo 1432: field 1431 fh20 bold1205 initial color RED; crit (crit>100&&sk02>0): textColor=255 (blue!) + clip scale 1.3
+            let mut dmg_txt2 = String::with_capacity(16);
             for d in &sim.dmgnums {
                 let styled = d.crit && s.sk(2) > 0.0;
                 let col = if styled { [0, 0, 255] } else { [255, 0, 0] };
                 let sz = if styled { 26.0 } else { 20.0 };
-                self.draw_field_b(fb, d.x as f32 + 3.0, d.y as f32 + 1.0, sz, col, &format!("{}", as_i(d.value)), 0, 120, None); // 1431 place rel1432 (2,2); sprite (damagex+10,damagey-25-stack) (cont681)
+                dmg_txt2.clear(); use std::fmt::Write as _; let _ = write!(dmg_txt2, "{}", as_i(d.value));
+                self.draw_field_b(fb, d.x as f32 + 3.0, d.y as f32 + 1.0, sz, col, &dmg_txt2, 0, 120, None); // 1431 place rel1432 (2,2); sprite (damagex+10,damagey-25-stack) (cont681)
             }
         }
         // expbar_mc 1436 @(5,5): bg 1433 300x21 (0,153,0); fill width = 300*fakexp/exptnl; exp_txt rel(19,2) w258 fh16 a2

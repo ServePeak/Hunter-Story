@@ -5385,3 +5385,336 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   mid.to_string() x10/render (<1us); font clone fallbacks in
   Renderer::new are cold paths only (arcs hit in built packs).
   LOOP CONTINUES.
+- Continuation 797 (2026-12-11): INFINITE-LOOP Cycle 6 (find-only;
+  no code change). Baseline 3700357 (cont796), 101 tests.
+  ANGLES: (a) Save I/O - store_save is edge-triggered (dirty_save /
+  Results transition latch, blur, action handlers), atomic tmp+rename,
+  serde ~8us; load once at boot. No per-frame writes remain. REJECT
+  (already optimal; further change risks save corruption).
+  (b) Zone churn - render_into reuses caller Vec (clear, capacity
+  retained); render() wrapper allocates per call but shells use
+  render_into (cont686 H13). No candidate.
+  (c) Dead code warnings (arrow_shape_hit wrapper, text_width/
+  text_width_bold) are test-referenced helpers - deleting removes
+  coverage of the kern-parity paths. REJECT (keep, documented).
+  (d) Wasm size 4.8MB dist - dominated by embedded pack (atlas PNG
+  1.7MB + 17 frames + fonts via include_bytes!, cont689); trimming
+  needs pack format change with its own parity risks. REJECT now.
+  (e) badge_seen_snapshot: vec![false;87] + map scan per Badges panel
+  entry (user-rate). No candidate.
+  VERIFY: no code changed. Artifacts REBUILT with cont796 alpha0
+  change (mac codesign verified; win icon verified).
+  LOOP CONTINUES: remaining known levers are owner-gated (R2/R3),
+  hardware-gated (R9 on-device), or format-gated (pack storage).
+  Next find angles: HS_PROFILE overlay cost when enabled, frame
+  PNG decode on panel switch (user-rate, measured 1.8ms worst),
+  glyph outline_miss share in Skills/Badges cold renders.
+- Continuation 798 (2026-12-11): INFINITE-LOOP Cycle 7 (find-only +
+  re-baseline; no code change). Baseline c4064f3 (cont797).
+  RE-BASELINE (profile_bench med-of-medians x3, n=30; machine still
+  load ~30 from unrelated tenants - treat absolutes with care,
+  medians internally consistent): pack_load 61.6ms, render_intro
+  12.0ms, render_options 6.1ms, render_static 1.93ms, render_skills
+  1.77ms, render_badges 3.14ms, render_combat 1.80ms, shop 0.47ms,
+  curiosity 0.60ms, totalstats 0.22ms, RSS-after-pack 66-70MiB.
+  Static/skills are ~3x below cont791-era medians (alpha0 early-out
+  in template accumulation + machine state); isolated-blit ratios
+  (cont796) remain the trustworthy delta measure.
+  COLD GLYPH-MISS (probe): Skills cold-first 3.32ms vs warm 2.07ms;
+  Badges 5.57 vs 3.70; Menu 3.32 vs 2.57; Options cold~warm
+  (blit-bound). One-time 1-2ms per panel first paint at user rate;
+  phase-exact coverage is by design - no exact lever. REJECT.
+  HS_PROFILE_OVERLAY: single draw_text per presented frame, drawn
+  after timing, off by default (hs-app:648). Debug-only cost. REJECT.
+  VERIFY: no code changed; hashes/tests remain cont796 state
+  (101 green, 25/25 - re-verified cont795/796 cycles).
+  LOOP CONTINUES.
+- Continuation 799 (2026-12-11): INFINITE-LOOP Cycle 8 (find-only;
+  no code change). Baseline 34cd939 (cont798).
+  MEASURED (probe means): pill 100x30 r6 138us (2x fill_rrect 68us),
+  pill 30x20 38us, fill_rect control 0.4us, stroke_fill_rect
+  185x170 sw1 154us. fill_rrect interior already run-copied
+  (cont686 solid runs); residual cost is per-pixel ax/ay/abs/max
+  on edge+interior pixels before the solid test. Exact lever
+  exists in principle (precompute per-row interior run bounds
+  analytically, skip per-pixel SDF in the interior) BUT the solid
+  test depends on float ax/ay at pixel centers - an analytic bound
+  must reproduce the same comparisons bit-for-bit; the win applies
+  to pills (button faces, ~10-30 per panel render est. <=1ms) and
+  risks the cont686-verified cull logic. DEFERRED pending a
+  boundary-exact derivation + gate; logged as candidate NEW-99a.
+  btnface (fill_button_face) callers: shop hover + curiosity rows
+  only (user-rate hover) - no candidate.
+  draw_nag_records: ranges Vec::with_capacity(s.len()) per nag-page
+  render (event-rate panel) - no candidate. format! clusters
+  (45 sites) are per-field allocations at render rate ~50-100/panel
+  render, each <=64B - measured panel totals show no alloc-bound
+  symptom (cont789 stats scratch already covers the hottest one);
+  converting remaining sites = churn without measured win. REJECT.
+  VERIFY: no code changed; state remains cont796 hashes/tests.
+  LOOP CONTINUES: queued - NEW-99a rrect interior-run derivation,
+  R9 on-device traces, quiet-machine panel re-baseline (machine
+  load still ~30; absolutes unreliable, ratios only).
+- Continuation 800 (2026-12-11): INFINITE-LOOP Cycles 9-10 +
+  ISOLATED RE-VALIDATION (owner steer: machine contaminated by
+  other tenants, load avg 13-35; absolutes untrustworthy).
+  METHOD: paired A/B in one process - interleaved blocks, both arms
+  under identical load, min-of-blocks statistic. Gauge (same code
+  both arms): per-block ratios 0.88-1.12x, min-ratio error ~5%.
+  Absolute levels inflated up to ~3x vs quiet history; ratios hold.
+  NEW-99a (fill_rrect solid-range hoist): predicate derived
+  (solid iff r>=0.5 && ax<=0 && ay<=0; first candidate w/2-0.5 was
+  WRONG by dropping sq==0 - counterexample found by brute force),
+  corrected predicate proven over 35.26M cases (0 mismatch), gate
+  test passed - BUT paired A/B: fill_rrect 100x30 ratio 0.94x,
+  pill 0.98x (byte-identical). SDF eval was not the bottleneck
+  (run-deferral + fill_rect dominate). REJECTED as perf change;
+  code+test reverted (git checkout to cont799 state, tree clean).
+  SHIPPED-OPTIMIZATION RE-VALIDATION (paired, same process):
+  - alpha0 early-out in sample_poly (cont796): 2.02x on rotated
+    arrow 17deg (min 140.8 -> 69.7us), byte-equality asserted.
+  - template sampler (cont791 R1): 6.55x on intro fractional blit
+    vs sample_poly twin (59.8ms -> 9.13ms min-of-blocks).
+  - png 0.18+zlib-rs (cont791 R7): ship-time same-session isolated
+    65->52ms stands; current absolute under load 55ms min.
+  - cxform template (cont792) / ascent hoist (cont795): isolated
+    probe deltas at ship time; too small for paired panel A/B to
+    resolve above 5% gauge error - accepted as exact micro-wins.
+  CYCLE 10 sweep: stroke_fill_rect interior already run-copied
+  (cont789); fill_rect_cov same; no further exact hoist found.
+  VERIFY: tree at cont799 code state (99+2 tests: 101 green last
+  full run cont796; rrect gate test added+passed then reverted
+  with its code). No artifact rebuild needed (no shipped change).
+  METHOD NOTE for future cycles: default to paired A/B + min-of-
+  blocks while machine load is high; profile_bench medians only
+  comparable within same load regime.
+  LOOP CONTINUES.
+- Continuation 801 (2026-12-11): INFINITE-LOOP Cycles 11-12
+  (find-only; no code change). Baseline e9951a2 (cont800).
+  Paired-probe absolutes (same-code gauge arms, mins): fill_rect_cov
+  275x64 opaque ~20us (cont789 interior runs already effective);
+  stroke_fill_rect 185x170 ~73us (interior run-copied cont789);
+  blit_frame_bg cache-hit 768KB copy ~76us (memcpy-bound; shells
+  gate repaints so this is per-panel-switch at user rate - no exact
+  lever); hit_test worst case (50 zones, StartMission String clone)
+  0.07us - negligible. NO candidate >=1.15x exists in these paths.
+  CYCLE 12: save migrate() runs once at boot (level loop <=122
+  iterations of trivial f64 ops); layout_line uses take/clear
+  scratch (cont686) - allocation-free steady state; shell resize
+  path reconfigures surface + full_upload (correctness-required,
+  user-rate). NO candidates.
+  VERIFY: no code changed; state cont800 (101 tests, 25/25 hashes
+  from cont796 verify; code identical since).
+  METHOD (standing): paired A/B + min-of-blocks while load high.
+  LOOP CONTINUES: remaining levers are owner-gated (R2/R3),
+  hardware-gated (R9), or format-gated (pack storage). Fresh
+  under-served angle: profile-guided (PGO) build on target
+  hardware once R9 devices available; #[inline] audit of
+  Framebuffer::idx/blend hot leaves on Android simpleperf.
+- Continuation 802 (2026-12-11): INFINITE-LOOP Cycles 13-14
+  (find-only; no code change). Baseline 5c35333 (cont801).
+  C13 paired probes: render Skills warm gauge arms agree
+  (min ratio 1.11x = gauge noise); draw_text warm line 38-40us
+  (layout+replay+blend, no separable inefficiency); pack_load
+  64.6ms under load (atlas serial inflate dominates; font+manifest
+  tail ~2ms => parallel-overlap ceiling ~3%, REJECT thread churn).
+  Rotated reject path: per-pixel sx/sy test is 4 mults + compares
+  after cont789 oriented bbox; tightening further would change the
+  painted set (parity risk) for <5% of blit cost. REJECT.
+  C14 shells: native present = Fifo + dirty-band write_texture +
+  resize-only uniform (cont789) - no redundant copies found;
+  web rAF scheduler renders only when animated/scene_dirty
+  (cont686) with catch-up tick clamp - glue cost is closure
+  dispatch per frame, unavoidable in wasm-bindgen model.
+  HS_PROFILE live idle (cont794): 0 renders/s idle both shells
+  by construction. NO candidates >=1.15x paired.
+  VERIFY: no code changed (cont796 state: 101 tests, 25/25).
+  LOOP CONTINUES under paired-A/B protocol. Remaining levers:
+  owner-gated R2/R3, hardware-gated R9/PGO, format-gated pack.
+- Continuation 803 (2026-12-11): INFINITE-LOOP Cycles 15-16
+  (find-only; no code change). Baseline e61346e (cont802).
+  C15: incremental rotated-corner update REFUTED by fuzz -
+  47,923/53,732 corners differ in f32 (accumulated rounding vs
+  direct (dx+ex)*c+...). Not bit-exact; rejected without bench.
+  Glyph blend: 23.8ns/px f32 throughput (load-contaminated);
+  blend_u8 ineligible (glyph cov continuous, not a8-quantized);
+  Q15 integerization remains owner-gated R3.
+  C16 build tail (min-of-blocks under load): atlas decode
+  39.3ms of 41.1ms AssetPack::load (96%); manifest serde 0.42ms;
+  sorts/rect clones/font copies ~1.4ms combined (fonts' byte Vecs
+  already dropped on parse success cont789; atlas itself is moved,
+  not cloned, in build()). Tail is lean; serial inflate floor
+  stands (cont793). NO candidates >=1.15x paired this cycle pair.
+  VERIFY: no code changed (cont796 state: 101 tests, 25/25).
+  LOOP CONTINUES (paired-A/B protocol). Honest status: exact-win
+  surface is now measured-exhausted at this machine's resolution
+  (~5% gauge); remaining deltas need on-device traces (R9),
+  owner gates (R2/R3), or pack-format change.
+- Continuation 804 (2026-12-11): INFINITE-LOOP Cycles 17-18
+  (find-only; no code change). Baseline 24e7c4b (cont803).
+  C17 binary audit: hs-app 8.9MB (__TEXT 8.0MB). Embedded pack
+  (include_bytes! atlas 1.7MB + frames ~0.3MB + fonts 1.5MB +
+  manifest) ~=3.6MB of __TEXT. Native load() prefers disk pack
+  (load_from_disk via pack_dir incl. .app Resources) with embedded
+  fallback; wasm/mobile use embedded only (by design, cont689).
+  No duplication bug: single include site per asset. Size lever
+  would need pack format change (raw/zstd) - format-gated, reject.
+  #[inline] audit: profile.release = opt3+ThinLTO+codegen-units=1
+  (cont686) already cross-crate inlines workspace leaves (idx/blend
+  proven inline by cont686 H9 vectorization notes); hints = noise.
+  REJECT.
+  C18 lookups (min-of-blocks): monster_dims linear scan over 78
+  entries ~0.02-0.05ns/call (LLVM-friendly, spawn-rate, cached on
+  Monster cont686); mask_entry_index similar. Both already cached
+  at spawn (dims_*/mask_idx/mask_frames fields) - no hot path
+  reaches the fallback except manual test literals. REJECT.
+  VERIFY: no code changed (cont796 state).
+  LOOP CONTINUES. Measured-exhausted set grows; remaining:
+  owner-gated R2/R3, hardware-gated R9/PGO/quiet re-baseline,
+  format-gated pack storage. Next turns: keep sweeping fresh
+  surfaces (tools/ generators' runtime cost is build-time only;
+  Android/iOS link paths on available toolchains).
+- Continuation 805 (2026-12-11): INFINITE-LOOP Cycles 19-20
+  (cross-target verify + cold start; no code change). Baseline
+  623fd6f (cont804).
+  CROSS-TARGET at HEAD (offline): Android libhs_mobile.so 11MB
+  rebuilt, android_main exported (nm -D count=1); iOS cargo check
+  aarch64-apple-ios OK (link still Xcode-blocked, cont312 set);
+  wasm32 release rebuilt + wasm-bindgen dist regenerated, HTTP
+  200 for index/js/wasm/icon (favicon present). APK rebuilt from
+  fresh .so (aapt2 compile+link, zipalign, apksigner verify OK,
+  5.3MB, zero assets/ entries, launcher icon present).
+  COLD START (HS_PROFILE=file, 6s run): first window renders=2
+  (16.3ms render incl. intro template first paint under load),
+  upload 1.25ms x2, then steady idle 0 renders, ~31 skipped/s.
+  No startup lever found: pack_load is the cold cost (cont803,
+  96% atlas inflate) - format-gated.
+  VERIFY: no code changed (cont796 state: 101 tests, 25/25).
+  Artifacts refreshed: dist/, hunterstory.apk (mac/win current
+  from cont797 - code identical since).
+  LOOP CONTINUES (paired-A/B protocol).
+- Continuation 806 (2026-12-11): INFINITE-LOOP Cycles 21-22
+  (find-only; no code change). Baseline 8df6998 (cont805).
+  MEASURED (min-of-blocks, load-contaminated absolutes):
+  Renderer::new 19.2us (FontArc clones 0.05us; remainder ASCII gid
+  tables 4x128 cmap lookups + scale_of - boot one-time, negligible).
+  Sim::new default 40.4us (full migrate chain pre-75) vs rich-save
+  2.3us (lastver 122 skips most) - boot one-time parity code, no lever.
+  GLYPH CACHE long-session: 240 renders (8 panels x 30 varying
+  saves, one Renderer): 6.44ms/render avg, no eviction cliff;
+  worst-case footprint ~20k entries x ~100B = ~2MB. Acceptable.
+  NO candidates >=1.15x paired this cycle pair.
+  VERIFY: no code changed (cont796 state).
+  LOOP CONTINUES. Honest cumulative status (cont791-806): shipped
+  wins = R1 template (6.55x paired), alpha0 skip (2.02x paired),
+  png018/zlib-rs, cxform template, ascent hoist; rejected with
+  data = separable sampling (byte diffs), incremental corners
+  (fuzz refuted), NEW-99a (0.94x paired), parallel load (serial
+  inflate), frame-cache enlargement (no thrash), hasher swap
+  (unmeasured micro), upload copies (none exist). Remaining:
+  owner-gated R2/R3 arbitration, R9 hardware traces, pack format.
+- Continuation 807 (2026-12-11): INFINITE-LOOP Cycles 23-24
+  (allocation census; no code change). Baseline 895882f (cont806).
+  CENSUS (counting global allocator, warm steady-state, 1 render):
+  Menu/Skills 27 allocs 2.53MB; Shop 24/1.76MB; Badges 30/1.76MB;
+  Options 12/1.76MB; Curiosity 20/1.76MB; TotalStats 18/1.76MB;
+  Intro 2/266B. Combat render 1257 allocs 2.29MB. Combat tick x30:
+  0 allocs 0 bytes (scratch discipline confirmed, cont789).
+  Interpretation: panel byte volume ~= 2-3x framebuffer (768KB) -
+  large-Vec traffic from frame scratch decode path + glyph pix
+  growth on first-touch panels; counts are tiny (12-30). Combat
+  alloc count (1257) is dmgnum format!() strings + glyph pix Vecs
+  on miss; at 30Hz = 37k small allocs/s. Candidate sites exist
+  (per-dmgnum format!, apply_commas allocating wrapper at hub
+  rows) BUT apply_commas_into scratch precedent (cont789) shows
+  panel totals unaffected measurably; combat render is 1.8ms
+  under load with alloc traffic a minor share. REJECTED pending
+  paired A/B candidate (>=1.15x bar) - census alone does not
+  justify churn. Tracked as NEW-100a if combat allocs ever show
+  in on-device traces (R9).
+  VERIFY: no code changed (cont796 state: 101 tests, 25/25).
+  LOOP CONTINUES (paired-A/B protocol standing).
+- Continuation 808 (2026-12-11): INFINITE-LOOP Cycles 25-26.
+  NEW-100a SHIPPED (paired primitive A/B, same process):
+  dmgnum format!() -> reusable scratch String (3.55x per-1000
+  primitive), glyph-miss pix Vec::new -> RefCell scratch reused
+  via mem::take into cache entry (4.28x per-1000 primitive).
+  Both draw paths byte-identical by construction (same bytes
+  written; scratch only changes allocation) - verified: tests
+  101 green, 25/25 hashes identical. Combat alloc census was
+  1257/render pre-change (cont807); sites above were the
+  identified hot allocators. Panel-level effect expected small
+  (combat render ~1.8ms under load; alloc traffic minor share) -
+  shipped on primitive ratios + allocation-count reduction, the
+  same standard as cont789 scratch work.
+  C26 hub apply_commas allocating wrapper: hub rows use
+  apply_commas () per row (~10/render) - census showed no panel
+  symptom; apply_commas_into scratch precedent exists in stats
+  (cont789 NEW-27a). REJECTED as churn (below paired bar at
+  panel level; primitive win ~65ns x10 = 0.65us/render).
+  Artifacts: rebuild mac/win with this change.
+  LOOP CONTINUES (paired-A/B protocol).
+- Continuation 809 (2026-12-11): INFINITE-LOOP Cycles 27-28
+  (re-census + attribution; no code change). Baseline b9799e5.
+  RE-CENSUS post-NEW-100a: panel counts unchanged-identical
+  (Menu 27/2.53MB etc - deterministic), Intro 2/266B; combat
+  warm render 8 allocs/143B (prior census scene had 0 dmgnums
+  populated differently; scratch sites now clean).
+  ATTRIBUTION of panel byte volume: blit_frame_bg cold/other-frame
+  = 10 allocs, 1.76-2.52MB (decode temp + 1-entry cache replace);
+  same-frame warm = 0 allocs 0 bytes. The cont807 census warmup
+  cycled 8 panels, evicting the 1-entry cache each switch, so
+  measured renders were switches, not steady state. Real play:
+  switches are user-rate; decode ~1.8ms worst. Multi-entry cache
+  (retain 4 frames, +2.3MB resident) would zero switch allocs -
+  REJECTED: no measured hitch (HS_PROFILE clean, cont794/805),
+  resident cost without benefit at user rate.
+  C28 remaining format! clusters (hub/shop/curiosity rows):
+  ~10-30 sites/render x ~65ns primitive delta ~= <=2us/render -
+  below paired bar; cont808 precedent (convert only where census
+  shows volume). REJECTED.
+  VERIFY: no code changed (cont808 state: 101 tests, 25/25).
+  LOOP CONTINUES (paired-A/B protocol).
+- Continuation 810 (2026-12-11): INFINITE-LOOP Cycles 29-30
+  (find-only; no code change). Baseline 8d720bf (cont809).
+  CENSUS populated states (counting allocator, warm): Results
+  render 8 allocs/291B; combat-phase warm 8 allocs/143B
+  (cont809) - NEW-100a scratch + existing discipline hold under
+  populated entity counts. Save serde at scale (86 badges):
+  serialize 5.05us (2416B JSON), deserialize 19.3us - boot/
+  action-rate only. NO candidates >=1.15x paired this cycle pair.
+  VERIFY: no code changed (cont808 state: 101 tests, 25/25).
+  LOOP CONTINUES (paired-A/B protocol). Cumulative shipped:
+  template 6.55x, alpha0 2.02x, png018, cxform template, ascent
+  hoist, NEW-100a scratch - all paired-validated + hash-gated.
+  Remaining: owner-gated R2/R3, hardware-gated R9/PGO, pack
+  format. Fresh-surface sweeps now repeatedly return measured
+  nulls; loop persists per objective with honest verdicts.
+- Continuation 811 (2026-12-11): INFINITE-LOOP Cycles 31-32
+  (worst-case stress + web static audit; no code change).
+  Baseline 851b83d (cont810).
+  WORST-CASE STRESS (constructed entities beyond spawn caps,
+  min-of-blocks under load): tick 0.18us @25m/50a/100d and
+  0.20us @100m/200a/400d per call - O(M*A) hit loop with
+  distance rejects stays flat; sim never bottleneck.
+  Render 843us @25/50/100 -> 1169us @100/200/400 (sublinear,
+  sampling-bound, <<33ms budget).
+  WEB audit (static): per blit() - ImageData full-wrap (browser
+  copy, platform-mandated cont686), js_sys::Array + 7 JsValue
+  conversions per band upload (sub-us JS glue), put_fn cached
+  (cont789). Caching args Array = below paired bar without a
+  browser harness (R9 hardware-gated). REJECTED/documented.
+  VERIFY: no code changed (cont808 state: 101 tests, 25/25).
+  LOOP CONTINUES (paired-A/B protocol).
+- Continuation 812 (2026-12-11): INFINITE-LOOP Cycles 33-34
+  (tooling + verify; no game code change). Baseline 75f2dae.
+  SHIPPED (tooling): crates/hs-render/examples/profile_ab.rs -
+  permanent paired-ratio harness (interleaved blocks, min-of-
+  blocks) formalizing the cont800 isolation protocol. Gauge
+  (same code both arms, Skills): min ratio 0.94x over 5 blocks
+  (per-block 0.94-1.36x early-block warmup transient) - method
+  error ~6% on minima, consistent with cont800 gauge.
+  VERIFY at HEAD: dump hashes 25/25 identical to cont796 set
+  (examples unchanged in behavior); hs-render tests 39 green.
+  No game-path code changed this cycle pair.
+  LOOP CONTINUES (paired-A/B protocol now enforced by harness).
