@@ -36,7 +36,7 @@ echo ">> cargo build hs-app ($TARGET)"
 export IPHONEOS_DEPLOYMENT_TARGET="$DEPLOY"
 CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-false}" \
   cargo build --release -p hs-app --target "$TARGET"
-BIN="target/$TARGET/release/hs-app"
+BIN="target/$TARGET/release/HunterStory"
 [[ -f "$BIN" ]] || { echo "error: $BIN missing after build" >&2; exit 1; }
 
 TMP=$(mktemp -d)

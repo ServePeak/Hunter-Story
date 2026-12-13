@@ -3,7 +3,7 @@ HunterStory.app/
 dist/
 *.apk
 *.apk.idsig
-hs-app.exe
+HunterStory.exe
 hunterstory-unsigned.apk
 hunterstory-aligned.apk
 hunterstory-signed.apk
@@ -21,3 +21,7 @@ analysis/scripts/
 analysis/decompressed.bin
 analysis/hunter.xml
 analysis/svg_frames/
+
+# Owner docs are local-only (removed from tracking 2026-12-13)
+docs/
+AGENTS.md
