@@ -20,13 +20,13 @@ esac
 echo ">> cargo build hs-app ($TARGET)"
 CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-false}" \
   cargo build --release -p hs-app --target "$TARGET"
-BIN="target/$TARGET/release/hs-app"
+BIN="target/$TARGET/release/HunterStory"
 [[ -f "$BIN" ]] || { echo "error: $BIN missing after build" >&2; exit 1; }
 
 echo ">> assemble $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/hs-app"
+cp "$BIN" "$APP/Contents/MacOS/HunterStory"
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
 cp packaging/macos/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 

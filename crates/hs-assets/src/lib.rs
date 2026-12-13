@@ -464,7 +464,7 @@ fn pack_dir() -> Option<std::path::PathBuf> {
             candidates.push(dir.join("../assets/pack"));
             candidates.push(dir.join("../../assets/pack"));
         }
-        // macOS .app: Contents/MacOS/hs-app -> Contents/Resources/assets/pack
+        // macOS .app: Contents/MacOS/HunterStory -> Contents/Resources/assets/pack
         if let Some(mac_os) = exe.parent() {
             if mac_os.file_name().map(|n| n == "MacOS").unwrap_or(false) {
                 candidates.push(mac_os.join("../Resources/assets/pack"));

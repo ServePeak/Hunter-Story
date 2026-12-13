@@ -58,15 +58,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-      - name: Build hs-app.exe (self-contained, pack embedded)
+      - name: Build HunterStory.exe (self-contained, pack embedded)
         shell: pwsh
         run: |
           cargo build --release -p hs-app --target x86_64-pc-windows-msvc
-          Copy-Item target/x86_64-pc-windows-msvc/release/hs-app.exe hs-app.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/HunterStory.exe HunterStory.exe
       - uses: actions/upload-artifact@v4
         with:
           name: windows-msvc
-          path: hs-app.exe
+          path: HunterStory.exe
           if-no-files-found: error
 
   android:
