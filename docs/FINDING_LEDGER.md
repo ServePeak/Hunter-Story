@@ -7904,3 +7904,10 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   to save code; desktop harness PASS + web owner-verified cover
   the shared codec/panel path). On-device surface handling is a
   follow-up, not a v1.1.0 blocker for save transfer logic.
+- Continuation 976 (2026-12-13): v1.1.0 release CI iOS jobs failed:
+  unresolved import rfd + cannot find arboard on iOS (dep gating
+  from cont975: arboard/rfd desktop-only, but cfg(not(android))
+  bodies still compiled on iOS). Fixed all clipboard/file-dialog
+  cfg gates to any(macos,windows,linux) real impls, stubs
+  otherwise. mac+android checks green; iOS compile verified by
+  release CI on a fix branch (no local Xcode).

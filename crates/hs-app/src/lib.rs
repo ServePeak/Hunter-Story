@@ -697,30 +697,30 @@ fn drive_cloud_download(cfg: &mut CloudConfig) -> Result<String, String> {
 }
 
 fn clipboard_set(text: &str) -> Result<(), String> {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
         cb.set_text(text.to_string()).map_err(|e| e.to_string())
     }
-    #[cfg(target_os = "android")]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        Err("clipboard unavailable on Android shell; use file/cloud export".into())
+        Err("clipboard unavailable in this shell; use file/cloud export".into())
     }
 }
 
 fn clipboard_get() -> Result<String, String> {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
         cb.get_text().map_err(|e| e.to_string())
     }
-    #[cfg(target_os = "android")]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        Err("clipboard unavailable on Android shell; use file/cloud import".into())
+        Err("clipboard unavailable in this shell; use file/cloud import".into())
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn export_file_dialog(json: &str) -> Result<String, String> {
     use rfd::FileDialog;
     let path = FileDialog::new()
@@ -732,7 +732,7 @@ fn export_file_dialog(json: &str) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn import_file_dialog() -> Result<String, String> {
     use rfd::FileDialog;
     let path = FileDialog::new()
@@ -742,14 +742,14 @@ fn import_file_dialog() -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
-#[cfg(target_os = "android")]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn export_file_dialog(_json: &str) -> Result<String, String> {
-    Err("file export via shell storage on Android; use code/cloud transfer".into())
+    Err("file export via shell storage in this shell; use code/cloud transfer".into())
 }
 
-#[cfg(target_os = "android")]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn import_file_dialog() -> Result<String, String> {
-    Err("file import via shell storage on Android; use code/cloud transfer".into())
+    Err("file import via shell storage in this shell; use code/cloud transfer".into())
 }
 
 impl App {
