@@ -45,7 +45,7 @@ tools/build_macos.sh [x86_64|aarch64-apple-darwin]   # HunterStory.app
 tools/build_windows.sh                               # single self-contained .exe (GNU)
 tools/build_apk.sh                                   # debug-signed .apk (aarch64)
 tools/build_web.sh                                   # dist/ wasm bundle
-tools/build_ios.sh [device|sim]                      # unsigned Payload zip (needs Xcode)
+tools/build_ios.sh                               # unsigned iOS device Payload zip (needs Xcode)
 ```
 
 ## Releases (CI autobuild)
@@ -65,7 +65,7 @@ compiled into each binary via `include_bytes!`):
 | `HunterStory-macOS-intel.zip` / `-arm.zip` | `macos-15-intel` / `macos-latest` | ad-hoc codesigned `.app` (zip = the bundle folder) |
 | `HunterStory.exe` | `windows-latest` (MSVC) | single exe, no assets folder |
 | `HunterStory.apk` | `ubuntu-latest` | debug-signed sideload APK (aarch64) |
-| `HunterStory-ios-device.zip` / `-sim.zip` | `macos-latest` | unsigned Payload zip; re-sign with your team for a device |
+| `HunterStory-ios.zip` | `macos-latest` | unsigned device Payload zip; re-sign with your team for a device |
 | `HunterStory-web.zip` | `ubuntu-latest` | the one multi-file bundle (html+js+wasm); unzip and serve |
 
 macOS/iOS zips are unavoidable: those platforms' apps are *folders*
