@@ -17,7 +17,7 @@ pub use data::{
     howmany_bows, recompute_stats, BadgeInfo, MissionInfo, SpawnSlot, WeaponInfo, SLOTS,
 };
 pub use data_generated::{BADGES, MISSIONS, WEAPONS};
-pub use save::{Save, Val};
+pub use save::{decode_save_code, encode_save_code, wall_now_ms, Save, Val};
 pub use sim::{
     as_round, Arrow, DmgNum, Monster, Phase, PickIcon, Results, Sim, GRAVITY, GROUND_Y, HUNTER_X,
     HUNTER_Y, STAGE_H, STAGE_W,
@@ -130,5 +130,83 @@ mod tests {
         let mut sim = fresh();
         sim.tick();
         assert_eq!(sim.phase, Phase::Menu);
+    }
+    #[test]
+    fn save_code_roundtrip_preserves_fields() {
+        let mut s = Save {
+            level: 42.0,
+            mesos: 123456.0,
+            yourbow: 7.0,
+            ..Save::default()
+        };
+        s.sk[3] = 5.0;
+        s.badges.insert("12".to_string(), true);
+        s.missiongrade.insert("3".to_string(), 2.0);
+        let code = save::encode_save_code(&s).expect("encode");
+        assert!(code.starts_with("HS1."), "prefix: {code}");
+        assert!(
+            !code.contains('\n') && !code.contains(' '),
+            "single-line pasteable"
+        );
+        assert!(code.len() < 1200, "copy-paste sized: {} chars", code.len());
+        let back = save::decode_save_code(&code).expect("decode");
+        assert_eq!(back.level, 42.0);
+        assert_eq!(back.mesos, 123456.0);
+        assert_eq!(back.yourbow, 7.0);
+        assert_eq!(back.sk[3], 5.0);
+        assert!(back.badge("12"));
+        assert_eq!(back.missiongrade.get("3"), Some(&2.0));
+        assert_eq!(back.lastver, s.lastver);
+    }
+    #[test]
+    fn save_code_corruption_is_detected() {
+        let s = Save {
+            level: 9.0,
+            mesos: 999.0,
+            ..Save::default()
+        };
+        let code = save::encode_save_code(&s).expect("encode");
+        // flip one payload char (keep alphabet valid)
+        let mut bytes: Vec<char> = code.chars().collect();
+        let i = bytes.len() / 2;
+        bytes[i] = if bytes[i] == 'A' { 'B' } else { 'A' };
+        let corrupt: String = bytes.into_iter().collect();
+        assert!(
+            save::decode_save_code(&corrupt).is_err(),
+            "flipped char must fail"
+        );
+        assert!(save::decode_save_code("HS1.").is_err(), "empty payload");
+        assert!(save::decode_save_code("XX1.abc").is_err(), "bad prefix");
+        assert!(save::decode_save_code("").is_err(), "empty input");
+        assert!(
+            save::decode_save_code("HS1.!!!not-base64!!!").is_err(),
+            "bad alphabet"
+        );
+        // truncated paste (common copy accident) must fail, not half-load
+        let half = &code[..code.len() / 2];
+        assert!(save::decode_save_code(half).is_err(), "truncated code");
+    }
+    #[test]
+    fn save_code_accepts_paste_noise() {
+        let s = Save::default();
+        let code = save::encode_save_code(&s).expect("encode");
+        // surrounding whitespace / line wraps from chat/mail clients
+        let wrapped = format!("  {}\n", code);
+        assert!(save::decode_save_code(&wrapped).is_ok(), "trimmed decode");
+        let with_newlines: String = code
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i > 0 && i % 64 == 0 {
+                    format!("\n{c}")
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect();
+        assert!(
+            save::decode_save_code(&with_newlines).is_ok(),
+            "wrapped decode"
+        );
     }
 }

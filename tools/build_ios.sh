@@ -23,7 +23,7 @@ case "$MODE" in
   *) echo "error: mode must be device|sim" >&2; exit 1 ;;
 esac
 DEPLOY="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
-BUNDLE_ID="${PRODUCT_BUNDLE_IDENTIFIER:-io.hunterstory.game}"
+BUNDLE_ID="${PRODUCT_BUNDLE_IDENTIFIER:-com.servepeak.hunterstory}"
 VERSION="${MARKETING_VERSION:-1.0.0}"
 BUILD="${CURRENT_PROJECT_VERSION:-1}"
 

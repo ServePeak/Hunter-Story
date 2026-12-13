@@ -123,14 +123,25 @@ pub struct Sim {
     pub pick_cursor_st: i32,
     pub pick_icons: Vec<PickIcon>,
     pub results: Option<Results>,
+    /// Shell-owned transfer feedback (export/import/cloud status line shown
+    /// by the Transfer panel). Core never sets this except via
+    /// apply_imported_save's confirmation; shells clear/set it freely.
+    pub transfer_msg: String,
 }
 
 impl Sim {
     /// Fresh state from save `s` (runs frame-1 migration on first entry).
     pub fn new(save: Save) -> Self {
+        Self::new_with_now(save, crate::save::wall_now_ms())
+    }
+
+    /// Like [`Sim::new`] with an explicit boot clock (ms since epoch, the
+    /// SWF `Date.getTime()`): wasm shells pass `performance`/`Date.now()`
+    /// because std has no clock on wasm32-unknown-unknown.
+    pub fn new_with_now(save: Save, now_ms: u64) -> Self {
         let mut rng = || 0.5f64;
         let mut save = save;
-        save.migrate(&mut rng);
+        save.migrate_with_now(&mut rng, now_ms);
         save.quality = 2; // SWF _quality is runtime-only, boots HIGH every session (cont459)
         let expmulti = 1.0 + save.expbonus * 0.07;
         let mesomulti = 1.0 + save.mesobonus * 0.15;
@@ -226,6 +237,7 @@ impl Sim {
             pick_cursor_st: 1,
             pick_icons: Vec::new(),
             results: None,
+            transfer_msg: String::new(),
         }
     }
 
@@ -2320,6 +2332,12 @@ impl Sim {
         {
             let r = |s: &mut Sim| s.rng();
             let mut save = std::mem::take(&mut self.save);
+            // Imported saves must never hit the pre-75 wipe-all branch
+            // (desktop smoke-test find): treat unversioned/ancient
+            // saves as current-version, then run the upgrade chain.
+            if save.lastver < 75.0 {
+                save.lastver = 122.0;
+            }
             save.migrate(&mut || r(self));
             self.save = save;
         }
@@ -2516,6 +2534,43 @@ impl Sim {
         self.phase = Phase::Menu;
     }
     /// Refresh menu derived values (GP/mission gating display).
+    /// Replace the live save with an imported one (file/code/cloud).
+    /// Runs the frame-1 migration on the incoming save (same as boot:
+    /// old-version saves upgrade in place) then refreshes menu-derived
+    /// state exactly like delete_save's reset tail. Combat entities are
+    /// cleared and phase returns to Menu - importing mid-combat would
+    /// otherwise leave mission/arrows bound to the old save.
+    pub fn apply_imported_save(&mut self, incoming: Save) {
+        self.save = incoming;
+        {
+            let r = |s: &mut Sim| s.rng();
+            let mut save = std::mem::take(&mut self.save);
+            save.migrate(&mut || r(self));
+            self.save = save;
+        }
+        self.save.quality = 2; // runtime-only, boots HIGH (cont459)
+        self.phase = Phase::Menu;
+        self.results = None;
+        self.mission = None;
+        self.monsters.clear();
+        self.arrows.clear();
+        self.dmgnums.clear();
+        self.points = 0.0;
+        self.killcount = 0.0;
+        self.bowpower = 0.0;
+        self.arrowsout = 0;
+        self.charging = false;
+        self.wantshot = 0;
+        self.now_picking = false;
+        self.pick_icons.clear();
+        self.expmulti = 1.0 + self.save.expbonus * 0.07;
+        self.mesomulti = 1.0 + self.save.mesobonus * 0.15;
+        self.recompute_menu();
+        let lv = self.save.level;
+        let me = self.save.mesos;
+        self.transfer_msg = format!("Imported save: level {lv}, {me} mesos. Saved.");
+    }
+
     pub fn recompute_menu(&mut self) {
         recompute_stats(&mut self.save);
         self.expmulti = 1.0 + self.save.expbonus * 0.07;

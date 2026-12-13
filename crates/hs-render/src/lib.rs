@@ -53,6 +53,13 @@ pub enum UiAction {
     UnlockZakum,
     BuyTotalStats,
     DeleteSave,
+    // Save transfer (shell-executed; render only routes intent + feedback).
+    ExportCode,
+    ExportFile,
+    ImportCode,
+    ImportFile,
+    CloudUpload,
+    CloudDownload,
     SecretBadges,
     Credits,
     KeyPickDigit(i32),
@@ -79,6 +86,7 @@ pub enum Panel {
     SecretBadges,
     DeleteConfirm,
     Credits,
+    Transfer,
 }
 
 // SWF truth (hunter.xml): 1375@(18,-46) rel frame2; 1224@(217.1,-8) rel 1375
@@ -1122,6 +1130,10 @@ impl Renderer {
             } // btn1537 place scale .25 hit1535; btn1539 scale 2.0 hit1521 (cont303)
             Panel::Credits => {
                 fb.blit_frame_bg(pack, 16);
+            }
+            Panel::Transfer => {
+                fb.blit_frame_bg(pack, 6);
+                self.render_transfer(sim, fb, zones);
             }
             Panel::AscendNag => {
                 fb.blit_frame_bg(pack, 13);
@@ -2725,6 +2737,18 @@ impl Renderer {
             UiAction::OpenPanel(Panel::Menu),
             "back",
         ); // btn1482 hit 90x33 @-1,-1, place abs (458.95,238.25)
+           // Save-transfer entry (shell feature; panel bg is plain white here).
+        fb.fill_rect(33, 250, 300, 22, WHITE);
+        self.draw_text(fb, 36, 252, 16.0, BLACK, "Save transfer >");
+        Self::zone(
+            zones,
+            33.0,
+            248.0,
+            300.0,
+            26.0,
+            UiAction::OpenPanel(Panel::Transfer),
+            "transfer-open",
+        );
         for (d, gx, gy) in [
             (1, 33.85, 129.35),
             (2, 97.85, 129.35),
@@ -2759,6 +2783,53 @@ impl Renderer {
             }
         }
         let _ = pack;
+    }
+
+    /// Save-transfer panel (shell feature, Options sub-view): button rows
+    /// for local/clipboard/cloud routes + wrapped feedback/code text.
+    /// All actions are shell-executed (clipboard/files/network live in
+    /// hs-app/hs-web); this painter only routes intent and paints the
+    /// sim.transfer_msg status the shell last set.
+    fn render_transfer(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        fb.fill_rect(0, 0, 640, 300, WHITE);
+        self.draw_text(fb, 24, 14, 20.0, BLACK, "Save transfer");
+        let rows: [(&str, UiAction); 6] = [
+            ("Export code (copy)", UiAction::ExportCode),
+            ("Export file (.json)", UiAction::ExportFile),
+            ("Import code (paste, replaces save)", UiAction::ImportCode),
+            ("Import file (replaces save)", UiAction::ImportFile),
+            ("Cloud upload (Google Drive)", UiAction::CloudUpload),
+            ("Cloud download (Google Drive)", UiAction::CloudDownload),
+        ];
+        for (i, (label, action)) in rows.iter().enumerate() {
+            let y = 48 + (i as i32) * 30;
+            fb.fill_rect(23, y - 3, 560, 24, WHITE);
+            self.draw_text(fb, 26, y, 16.0, BLACK, label);
+            Self::zone(
+                zones,
+                24.0,
+                (y - 4) as f32,
+                560.0,
+                26.0,
+                action.clone(),
+                "transfer",
+            );
+        }
+        // Feedback / exported code (wrapped). Message may be a full code.
+        let msg_y = 48 + 6 * 30 + 8;
+        if !sim.transfer_msg.is_empty() {
+            self.draw_text_wrapped(fb, 24, msg_y, 14.0, BLACK, &sim.transfer_msg, 592);
+        }
+        Self::zone(
+            zones,
+            457.95,
+            237.25,
+            90.0,
+            33.0,
+            UiAction::OpenPanel(Panel::Options),
+            "transfer-back",
+        );
+        self.draw_text(fb, 460, 262, 14.0, BLACK, "< Options");
     }
 
     fn render_ascend_nag(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
@@ -4497,6 +4568,17 @@ pub fn apply_action(
             *page = 0;
             *dirty = true;
         }
+        UiAction::ExportCode
+        | UiAction::ExportFile
+        | UiAction::ImportCode
+        | UiAction::ImportFile
+        | UiAction::CloudUpload
+        | UiAction::CloudDownload => {
+            // Shell-executed transfer routes (clipboard/files/network);
+            // hs-app/hs-web intercept these before apply_action. Reaching
+            // here means the shell declined - show a neutral status.
+            sim.transfer_msg = "Transfer unavailable on this platform.".to_string();
+        }
         UiAction::SecretBadges => {
             *panel = Panel::SecretBadges;
             sim.badge_seen_snap = sim.badge_seen_snapshot();
@@ -5343,6 +5425,51 @@ mod tests {
             (raw - w - 0.82).abs() < 0.15,
             "kern delta ~0.82px expected, got {}",
             raw - w
+        );
+    }
+    #[test]
+    fn transfer_panel_zones_and_text() {
+        // Save-transfer panel: six route rows hit-test to transfer actions,
+        // feedback text paints ink, Options exposes the entry row.
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut sim = Sim::new(hs_core::Save::default());
+        sim.transfer_msg = "Imported save: level 1, 0 mesos. Saved.".to_string();
+        let mut fb = Framebuffer::new();
+        let zones = r.render(&sim, &pack, Panel::Transfer, 0, &mut fb);
+        for (label, want) in [
+            ("ExportCode", UiAction::ExportCode),
+            ("ExportFile", UiAction::ExportFile),
+            ("ImportCode", UiAction::ImportCode),
+            ("ImportFile", UiAction::ImportFile),
+            ("CloudUpload", UiAction::CloudUpload),
+            ("CloudDownload", UiAction::CloudDownload),
+        ] {
+            assert!(
+                zones.iter().any(|z| z.action == want),
+                "transfer zone {label} missing"
+            );
+        }
+        // Feedback text ink present below the button rows.
+        let mut ink = 0u64;
+        for y in 230u32..285u32 {
+            for x in 24u32..620u32 {
+                let i = ((y * fb.w + x) * 4) as usize;
+                if fb.pixels[i] < 200 {
+                    ink += 1;
+                }
+            }
+        }
+        assert!(ink > 50, "transfer feedback ink too sparse: {ink}");
+        // Options entry row routes to the Transfer panel.
+        let mut fb2 = Framebuffer::new();
+        let sim2 = Sim::new(hs_core::Save::default());
+        let zones2 = r.render(&sim2, &pack, Panel::Options, 0, &mut fb2);
+        assert!(
+            zones2
+                .iter()
+                .any(|z| z.action == UiAction::OpenPanel(Panel::Transfer)),
+            "options transfer entry missing"
         );
     }
     #[test]

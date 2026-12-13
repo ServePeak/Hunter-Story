@@ -17,6 +17,13 @@
   <canvas id="game" width="640" height="300"></canvas>
   <p class="note">HunterStory (SWF &rarr; Rust, same hs-core sim). Hold mouse to draw, release to fire. Keys Q W E A S D select skills, Shift+P quits to results, Space toggles 5-SP spends, ! deletes save.</p>
 </div>
+<script>
+  // Google OAuth Web client id, stamped at build time by tools/build_web.sh
+  // from HS_GOOGLE_CLIENT_ID (empty = Drive cloud needs GOOGLE_CLIENT setup
+  // line pasted in-game). The id itself is not a secret.
+  window["__HS_GOOGLE_CLIENT_ID__"] = "__HS_GOOGLE_CLIENT_ID_VALUE__";
+</script>
+<script src="https://accounts.google.com/gsi/client" async defer></script>
 <script type="module">
   import init from "./hs_web.js";
   init();

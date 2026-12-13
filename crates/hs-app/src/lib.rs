@@ -18,10 +18,12 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 /// cont952: mimalloc global allocator (measured: pack_load −22%,
-/// RSS-after-pack −24 MiB, renders neutral). Declared here (the lib
-/// crate root) so desktop bin and mobile cdylib (via hs-mobile's
-/// re-export) both pick it up; exactly one declaration may exist in
-/// the graph, so hs-mobile must NOT redeclare it (compile error).
+/// RSS-after-pack −24 MiB, renders neutral). Desktop only: on
+/// Android/iOS the mimalloc TLS breaks dlopen ("TLS symbol ...
+/// IE access model"), so mobile uses the system allocator.
+/// Declared here (the lib crate root) so the desktop bin picks it
+/// up; exactly one declaration may exist in the graph.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -207,6 +209,680 @@ struct App {
     dirty_save: bool,
 }
 
+// ---------------------------------------------------------------------------
+// Save transfer (local file / clipboard code / Google Drive cloud).
+// All routes share the hs-core codec, so a code/file produced anywhere
+// imports anywhere. Cloud stores the HS1 code in the player's own
+// Google Drive app-data folder (hidden, app-only; scope drive.appdata):
+// no backend to run, and any Google account works. Config via
+// HS_GOOGLE_CLIENT_ID / HS_GOOGLE_ACCESS_TOKEN / HS_GOOGLE_REFRESH_TOKEN
+// env or hunterstory_cloud.json beside the save. Desktop sign-in is
+// OAuth loopback + PKCE (installed-app client); pasted setup lines
+// ("GOOGLE_CLIENT ...", "TOKEN ...", "REFRESH ...") work everywhere.
+// ---------------------------------------------------------------------------
+
+const DRIVE_SAVE_NAME: &str = "hunterstory_save_code.txt";
+/// Desktop (installed-app) OAuth client id, built in (public identifier,
+/// not a secret; restrictions live in the Google Cloud client config).
+/// Env/config/pasted GOOGLE_CLIENT lines override it.
+const DESKTOP_GOOGLE_CLIENT_ID: &str =
+    "678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv.apps.googleusercontent.com";
+/// iOS OAuth client id (Bundle ID com.servepeak.hunterstory), built in
+/// as the default on iOS only; same override rules as desktop.
+/// Android client id (package com.servepeak.hunterstory):
+/// 678024842729-it3esct4i4rcmdgtcubbo06rv8ak7bna.apps.googleusercontent.com
+/// (pasted GOOGLE_CLIENT line on Android until in-app browser flow lands).
+#[cfg(target_os = "ios")]
+const PLATFORM_GOOGLE_CLIENT_ID: &str =
+    "678024842729-kat6j21j03ekekihvq5g10nmmmphh14c.apps.googleusercontent.com";
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
+
+fn cloud_config_path() -> std::path::PathBuf {
+    save_path().with_file_name("hunterstory_cloud.json")
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct CloudConfig {
+    client_id: String,
+    access_token: String,
+    refresh_token: String,
+    /// Epoch seconds when access_token expires (0 = unknown/pasted).
+    access_expires_at: u64,
+}
+
+fn load_cloud_config() -> CloudConfig {
+    // Built-in platform client id (desktop, or iOS on iOS); a pasted
+    // GOOGLE_CLIENT line / env / config file may still override below.
+    #[cfg(target_os = "ios")]
+    let default_client_id = PLATFORM_GOOGLE_CLIENT_ID;
+    #[cfg(not(target_os = "ios"))]
+    let default_client_id = DESKTOP_GOOGLE_CLIENT_ID;
+    let mut cfg = CloudConfig {
+        client_id: default_client_id.to_string(),
+        ..CloudConfig::default()
+    };
+    if let Ok(v) = std::env::var("HS_GOOGLE_CLIENT_ID") {
+        cfg.client_id = v;
+    }
+    if let Ok(v) = std::env::var("HS_GOOGLE_ACCESS_TOKEN") {
+        cfg.access_token = v;
+    }
+    if let Ok(v) = std::env::var("HS_GOOGLE_REFRESH_TOKEN") {
+        cfg.refresh_token = v;
+    }
+    if cfg.client_id.is_empty()
+        || cfg.client_id == default_client_id
+        || cfg.refresh_token.is_empty()
+    {
+        if let Ok(text) = std::fs::read_to_string(cloud_config_path()) {
+            if let Ok(file_cfg) = serde_json::from_str::<CloudConfig>(&text) {
+                if (cfg.client_id.is_empty() || cfg.client_id == default_client_id)
+                    && !file_cfg.client_id.is_empty()
+                {
+                    cfg.client_id = file_cfg.client_id;
+                }
+                if cfg.access_token.is_empty() {
+                    cfg.access_token = file_cfg.access_token;
+                }
+                if cfg.refresh_token.is_empty() {
+                    cfg.refresh_token = file_cfg.refresh_token;
+                }
+                if cfg.access_expires_at == 0 {
+                    cfg.access_expires_at = file_cfg.access_expires_at;
+                }
+            }
+        }
+    }
+    cfg
+}
+
+fn save_cloud_config(cfg: &CloudConfig) {
+    if let Ok(text) = serde_json::to_string(cfg) {
+        let _ = std::fs::write(cloud_config_path(), text);
+    }
+}
+
+/// One `KEY value` setup line pasted ahead of a save code via Import
+/// code: GOOGLE_CLIENT <id>, TOKEN <access token>, REFRESH <token>.
+/// True when the line was consumed as setup (even if value empty).
+fn apply_google_setup_line(cfg: &mut CloudConfig, line: &str) -> bool {
+    let t = line.trim_start();
+    for (prefix, slot) in [
+        ("GOOGLE_CLIENT_ID ", 0usize),
+        ("GOOGLE_CLIENT ", 0),
+        ("TOKEN ", 1),
+        ("REFRESH ", 2),
+    ] {
+        if let Some(v) = t.strip_prefix(prefix) {
+            let v = v.trim();
+            if !v.is_empty() {
+                match slot {
+                    0 => cfg.client_id = v.to_string(),
+                    1 => {
+                        cfg.access_token = v.to_string();
+                        cfg.access_expires_at = 0;
+                    }
+                    _ => cfg.refresh_token = v.to_string(),
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Percent-encode for query/form values (unreserved bytes pass through).
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn b64url_no_pad(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(T[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(T[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+fn drive_list_query() -> String {
+    format!("'appDataFolder' in parents and name = '{DRIVE_SAVE_NAME}' and trashed=false")
+}
+
+fn drive_upload_url(file_id: Option<&str>) -> String {
+    // Resumable/simple media uploads live on the /upload/ host prefix.
+    const UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3/files";
+    match file_id {
+        Some(id) if !id.trim().is_empty() => {
+            format!("{UPLOAD_BASE}/{}?uploadType=media", id.trim())
+        }
+        _ => format!("{UPLOAD_BASE}?uploadType=media"),
+    }
+}
+
+fn drive_find_save_file(list: &serde_json::Value) -> Option<String> {
+    list.get("files")?
+        .as_array()?
+        .iter()
+        .find(|f| f.get("name").and_then(|n| n.as_str()) == Some(DRIVE_SAVE_NAME))
+        .and_then(|f| f.get("id").and_then(|i| i.as_str()))
+        .map(|s| s.to_string())
+}
+
+fn google_token_request(form: &[(&str, &str)]) -> Result<serde_json::Value, String> {
+    let body = form
+        .iter()
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().build());
+    let resp = agent
+        .post(GOOGLE_TOKEN_URL)
+        .content_type("application/x-www-form-urlencoded")
+        .send(body)
+        .map_err(|e| format!("Google token request failed: {e}"))?;
+    let text = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| format!("bad Google token response: {e}"))
+}
+
+fn store_token_response(cfg: &mut CloudConfig, v: &serde_json::Value) {
+    if let Some(t) = v.get("access_token").and_then(|x| x.as_str()) {
+        cfg.access_token = t.to_string();
+    }
+    if let Some(t) = v.get("refresh_token").and_then(|x| x.as_str()) {
+        cfg.refresh_token = t.to_string();
+    }
+    let exp_in = v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(3600);
+    cfg.access_expires_at = now_epoch_secs() + exp_in;
+}
+
+/// A currently usable access token: stored one if fresh, else refreshed,
+/// else interactive sign-in (desktop loopback), else a clear error.
+fn ensure_access_token(cfg: &mut CloudConfig) -> Result<String, String> {
+    let now = now_epoch_secs();
+    if !cfg.access_token.is_empty() && cfg.access_expires_at > now + 60 {
+        return Ok(cfg.access_token.clone());
+    }
+    if !cfg.refresh_token.is_empty() && !cfg.client_id.is_empty() {
+        let refreshed = google_token_request(&[
+            ("client_id", &cfg.client_id),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &cfg.refresh_token),
+        ]);
+        if let Ok(v) = refreshed {
+            store_token_response(cfg, &v);
+            save_cloud_config(cfg);
+            if !cfg.access_token.is_empty() {
+                return Ok(cfg.access_token.clone());
+            }
+        }
+        // Refresh failed (revoked?): fall through to interactive sign-in.
+    }
+    if !cfg.access_token.is_empty() && cfg.access_expires_at == 0 {
+        // Pasted token with unknown expiry: try it; Drive will say if stale.
+        return Ok(cfg.access_token.clone());
+    }
+    if !cfg.client_id.is_empty() {
+        google_sign_in_desktop(cfg)?;
+        save_cloud_config(cfg);
+        return Ok(cfg.access_token.clone());
+    }
+    Err("No Google sign-in yet. Paste 'GOOGLE_CLIENT <id>.apps.googleusercontent.com' via Import code (see README), then Cloud upload again — or paste 'TOKEN <access-token>'.".into())
+}
+
+#[cfg(target_os = "macos")]
+fn open_browser(url: &str) -> std::io::Result<std::process::Child> {
+    std::process::Command::new("open").arg(url).spawn()
+}
+#[cfg(target_os = "linux")]
+fn open_browser(url: &str) -> std::io::Result<std::process::Child> {
+    std::process::Command::new("xdg-open").arg(url).spawn()
+}
+#[cfg(target_os = "windows")]
+fn open_browser(url: &str) -> std::io::Result<std::process::Child> {
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn()
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn open_browser(_url: &str) -> std::io::Result<std::process::Child> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no browser opener on this platform",
+    ))
+}
+
+/// Desktop OAuth: loopback redirect + PKCE (S256), installed-app client.
+/// Opens the system browser, waits (blocking transfer action) for the
+/// callback on 127.0.0.1:<ephemeral>, then exchanges the code.
+#[cfg(not(target_os = "android"))]
+fn google_sign_in_desktop(cfg: &mut CloudConfig) -> Result<(), String> {
+    use sha2::Digest as _;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let verifier = {
+        let mut seed: Vec<u8> = Vec::new();
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 32];
+            if f.read_exact(&mut buf).is_ok() {
+                seed = buf.to_vec();
+            }
+        }
+        if seed.is_empty() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut h = sha2::Sha256::new();
+            h.update(nanos.to_le_bytes());
+            h.update(std::process::id().to_le_bytes());
+            h.update(cfg.client_id.as_bytes());
+            seed = h.finalize().to_vec();
+        }
+        b64url_no_pad(&seed)
+    };
+    let challenge = b64url_no_pad(&sha2::Sha256::digest(verifier.as_bytes()));
+
+    let listener =
+        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("loopback bind failed: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/");
+    let auth_url = format!(
+        "{GOOGLE_AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={challenge}&code_challenge_method=S256",
+        url_encode(&cfg.client_id),
+        url_encode(&redirect_uri),
+        url_encode(DRIVE_SCOPE),
+    );
+    open_browser(&auth_url)
+        .map_err(|e| format!("could not open browser ({e}); sign in at: {auth_url}"))?;
+
+    // Wait for the single callback request (poll: TcpListener has no
+    // accept timeout on stable).
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("loopback configure failed: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("Google sign-in timed out waiting for the browser callback.".into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("loopback accept failed: {e}")),
+        }
+    };
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buf = [0u8; 8192];
+    let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+    let reply =
+        "HunterStory: Google sign-in received — you can close this tab and return to the game.\r\n";
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .as_bytes(),
+    );
+    let _ = stream.flush();
+    drop(stream);
+
+    let query = req
+        .split_whitespace()
+        .nth(1)
+        .and_then(|p| p.split_once('?').map(|(_, q)| q.to_string()))
+        .unwrap_or_default();
+    let mut code: Option<String> = None;
+    let mut error: Option<String> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "code" => code = Some(percent_decode(v)),
+                "error" => error = Some(percent_decode(v)),
+                _ => {}
+            }
+        }
+    }
+    if let Some(e) = error {
+        return Err(format!("Google sign-in was cancelled ({e})."));
+    }
+    let code = code.ok_or_else(|| "Google sign-in callback had no code.".to_string())?;
+    let v = google_token_request(&[
+        ("code", &code),
+        ("client_id", &cfg.client_id),
+        ("redirect_uri", &redirect_uri),
+        ("grant_type", "authorization_code"),
+        ("code_verifier", &verifier),
+    ])?;
+    store_token_response(cfg, &v);
+    if cfg.access_token.is_empty() {
+        return Err("Google sign-in returned no access token.".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn google_sign_in_desktop(_cfg: &mut CloudConfig) -> Result<(), String> {
+    Err("Browser sign-in is available on desktop/web. On Android paste 'GOOGLE_CLIENT <id>' + 'TOKEN <access-token>' setup lines via Import code (see README).".into())
+}
+
+fn drive_find_file(token: &str) -> Result<Option<String>, String> {
+    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().build());
+    let url = format!(
+        "{DRIVE_FILES_URL}?spaces=appDataFolder&q={}&fields=files(id,name)",
+        url_encode(&drive_list_query())
+    );
+    let resp = agent
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Google Drive lookup failed: {e}"))?;
+    let text = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(drive_find_save_file(&v))
+}
+
+fn drive_cloud_upload(cfg: &mut CloudConfig, code: &str) -> Result<(), String> {
+    let token = ensure_access_token(cfg)?;
+    let existing = drive_find_file(&token)?;
+    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().build());
+    let auth = format!("Bearer {token}");
+    let (url, body, ctype) = match &existing {
+        Some(id) => (
+            drive_upload_url(Some(id)),
+            code.to_string(),
+            "text/plain; charset=utf-8".to_string(),
+        ),
+        None => {
+            const BOUNDARY: &str = "hs_drive_boundary_42";
+            let meta = format!(r#"{{"name":"{DRIVE_SAVE_NAME}","parents":["appDataFolder"]}}"#);
+            let body = format!(
+                "--{BOUNDARY}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{BOUNDARY}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{code}\r\n--{BOUNDARY}--\r\n"
+            );
+            (
+                drive_upload_url(None),
+                body,
+                format!("multipart/related; boundary={BOUNDARY}"),
+            )
+        }
+    };
+    let _ = agent
+        .post(&url)
+        .header("Authorization", auth)
+        .content_type(&ctype)
+        .send(body)
+        .map_err(|e| format!("Google Drive upload failed: {e}"))?;
+    Ok(())
+}
+
+fn drive_cloud_download(cfg: &mut CloudConfig) -> Result<String, String> {
+    let token = ensure_access_token(cfg)?;
+    let id = drive_find_file(&token)?.ok_or_else(|| {
+        "No cloud save in your Google Drive app data yet. Cloud upload first.".to_string()
+    })?;
+    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().build());
+    let url = format!("{DRIVE_FILES_URL}/{id}?alt=media");
+    let resp = agent
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Google Drive download failed: {e}"))?;
+    let text = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    Ok(text.trim().to_string())
+}
+
+fn clipboard_set(text: &str) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        cb.set_text(text.to_string()).map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "android")]
+    {
+        Err("clipboard unavailable on Android shell; use file/cloud export".into())
+    }
+}
+
+fn clipboard_get() -> Result<String, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        cb.get_text().map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "android")]
+    {
+        Err("clipboard unavailable on Android shell; use file/cloud import".into())
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn export_file_dialog(json: &str) -> Result<String, String> {
+    use rfd::FileDialog;
+    let path = FileDialog::new()
+        .set_file_name("hunterstory_save.json")
+        .add_filter("HunterStory save", &["json"])
+        .save_file()
+        .ok_or_else(|| "export cancelled".to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn import_file_dialog() -> Result<String, String> {
+    use rfd::FileDialog;
+    let path = FileDialog::new()
+        .add_filter("HunterStory save", &["json"])
+        .pick_file()
+        .ok_or_else(|| "import cancelled".to_string())?;
+    std::fs::read_to_string(path).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+fn export_file_dialog(_json: &str) -> Result<String, String> {
+    Err("file export via shell storage on Android; use code/cloud transfer".into())
+}
+
+#[cfg(target_os = "android")]
+fn import_file_dialog() -> Result<String, String> {
+    Err("file import via shell storage on Android; use code/cloud transfer".into())
+}
+
+impl App {
+    /// Execute a transfer action on the native shell. Returns true when
+    /// handled here (caller must not also run apply_action).
+    fn transfer(&mut self, a: &UiAction) -> bool {
+        match a {
+            UiAction::ExportCode => {
+                match hs_core::encode_save_code(&self.sim.save) {
+                    Ok(code) => match clipboard_set(&code) {
+                        Ok(()) => {
+                            self.sim.transfer_msg = format!(
+                                "Save code copied ({} chars). Paste it anywhere to import.",
+                                code.chars().count()
+                            );
+                        }
+                        Err(e) => {
+                            self.sim.transfer_msg =
+                                format!("Clipboard failed ({e}). Code:\n{code}");
+                        }
+                    },
+                    Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                }
+                self.scene_dirty = true;
+                true
+            }
+            UiAction::ExportFile => {
+                let json = self.sim.save.export_json();
+                match export_file_dialog(&json) {
+                    Ok(path) => self.sim.transfer_msg = format!("Save exported to {path}"),
+                    Err(e) => self.sim.transfer_msg = format!("Export failed: {e}"),
+                }
+                self.scene_dirty = true;
+                true
+            }
+            UiAction::ImportCode => {
+                match clipboard_get() {
+                    Ok(text) => {
+                        // Accept GOOGLE_CLIENT / TOKEN / REFRESH setup lines
+                        // pasted ahead of (or instead of) the save code.
+                        let mut changed = false;
+                        let mut cfg = load_cloud_config();
+                        // Setup lines may appear anywhere in the paste
+                        // (before/after the code); remaining text is code.
+                        let mut code_text = String::new();
+                        for line in text.lines() {
+                            if apply_google_setup_line(&mut cfg, line.trim_start()) {
+                                changed = true;
+                            } else {
+                                if !code_text.is_empty() {
+                                    code_text.push('\n');
+                                }
+                                code_text.push_str(line);
+                            }
+                        }
+                        if changed {
+                            save_cloud_config(&cfg);
+                        }
+                        if code_text.trim().is_empty() {
+                            self.sim.transfer_msg = if changed {
+                                "Google setup saved. Paste an HS1 code to import, or use Cloud upload/download.".to_string()
+                            } else {
+                                "Clipboard had no save code. Export code first, then paste it here."
+                                    .to_string()
+                            };
+                        } else {
+                            match hs_core::decode_save_code(&code_text) {
+                                Ok(save) => {
+                                    self.sim.apply_imported_save(save);
+                                    self.dirty_save = true;
+                                    store_save(&self.sim);
+                                }
+                                Err(e) => {
+                                    self.sim.transfer_msg = format!("Import failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => self.sim.transfer_msg = format!("Clipboard read failed: {e}"),
+                }
+                self.scene_dirty = true;
+                true
+            }
+            UiAction::ImportFile => {
+                match import_file_dialog() {
+                    Ok(text) => match Save::import_json(&text) {
+                        Ok(save) => {
+                            self.sim.apply_imported_save(save);
+                            self.dirty_save = true;
+                            store_save(&self.sim);
+                        }
+                        Err(e) => self.sim.transfer_msg = format!("Import failed: {e}"),
+                    },
+                    Err(e) => self.sim.transfer_msg = format!("Import failed: {e}"),
+                }
+                self.scene_dirty = true;
+                true
+            }
+            UiAction::CloudUpload => {
+                let mut cfg = load_cloud_config();
+                match hs_core::encode_save_code(&self.sim.save) {
+                    Ok(code) => match drive_cloud_upload(&mut cfg, &code) {
+                        Ok(()) => {
+                            self.sim.transfer_msg = "Cloud uploaded to Google Drive (hidden app data folder). Download anywhere signed in to the same Google account.".to_string();
+                        }
+                        Err(e) => self.sim.transfer_msg = e,
+                    },
+                    Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                }
+                self.scene_dirty = true;
+                true
+            }
+            UiAction::CloudDownload => {
+                let mut cfg = load_cloud_config();
+                match drive_cloud_download(&mut cfg) {
+                    Ok(code) => match hs_core::decode_save_code(&code) {
+                        Ok(save) => {
+                            self.sim.apply_imported_save(save);
+                            self.dirty_save = true;
+                            store_save(&self.sim);
+                        }
+                        Err(e) => self.sim.transfer_msg = format!("Cloud import failed: {e}"),
+                    },
+                    Err(e) => self.sim.transfer_msg = e,
+                }
+                self.scene_dirty = true;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 impl App {
     fn to_game(&self, px: f64, py: f64) -> (f64, f64) {
         // cont789 NEW-30a: cached letterbox from resize sites (same f64 ops, cont922 kernel).
@@ -222,6 +898,9 @@ impl App {
 
     fn apply(&mut self, a: UiAction) {
         self.scene_dirty = true; // cont686 H1
+        if self.transfer(&a) {
+            return;
+        }
         hs_render::apply_action(
             &mut self.sim,
             &mut self.panel,
@@ -1130,8 +1809,125 @@ pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidA
     store_save(&hs.sim);
 }
 
+/// Headless save-transfer smoke test (env-gated):
+///   HS_TRANSFER_TEST=1 HS_TEST_SAVE_DIR=/tmp/dir ./hs-app
+/// Boots without a window: encodes the current save to a code, mutates
+/// the save, then imports the code back through the same shell path the
+/// Transfer panel uses (apply_imported_save + store) and verifies the
+/// restored fields, printing TRANSFER-TEST-PASS/FAIL. Exits 0/1.
+pub fn transfer_test_main() -> i32 {
+    let dir = std::env::var("HS_TEST_SAVE_DIR").unwrap_or_else(|_| "/tmp/hs-transfer-test".into());
+    let _ = std::fs::create_dir_all(&dir);
+    std::env::set_var("HS_SAVE_DIR", &dir);
+    let mut sim = hs_core::Sim::new({
+        let mut sv = hs_core::Save::default();
+        sv.migrate_with_now(&mut || 0.5, 1_700_000_000_000);
+        sv.level = 37.0;
+        sv.mesos = 424242.0;
+        sv
+    });
+    let code = match hs_core::encode_save_code(&sim.save) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("TRANSFER-TEST-FAIL encode: {e}");
+            return 1;
+        }
+    };
+    let json = sim.save.export_json();
+    // Mutate, then import the code back (panel path).
+    sim.save.level = 1.0;
+    sim.save.mesos = 0.0;
+    let back = match hs_core::decode_save_code(&code) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("TRANSFER-TEST-FAIL decode: {e}");
+            return 1;
+        }
+    };
+    sim.apply_imported_save(back);
+    // File route: exported JSON must re-import identically.
+    let file_ok = hs_core::Save::import_json(&json)
+        .map(|v| (v.level, v.mesos) == (37.0, 424242.0))
+        .unwrap_or(false);
+    let ok = sim.save.level == 37.0 && sim.save.mesos == 424242.0 && file_ok;
+    println!(
+        "TRANSFER-TEST-{} level={} mesos={} file_ok={} code_len={}",
+        if ok { "PASS" } else { "FAIL" },
+        sim.save.level,
+        sim.save.mesos,
+        file_ok,
+        code.chars().count()
+    );
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
 /// C/FFI entry for mobile shells (iOS bootstrap; Android uses
 /// android_main in hs-mobile). Delegates to run().
 pub fn main_entry() {
+    if std::env::var_os("HS_TRANSFER_TEST").is_some() {
+        std::process::exit(transfer_test_main());
+    }
     run();
+}
+
+#[cfg(test)]
+mod cloud_tests {
+    use super::*;
+
+    #[test]
+    fn drive_file_query_targets_appdata_name() {
+        // Drive download must locate our fixed file inside appDataFolder
+        // (no gist-id-style plumbing for players).
+        let q = drive_list_query();
+        assert!(q.contains("appDataFolder"), "query {q}");
+        assert!(q.contains(DRIVE_SAVE_NAME), "query {q}");
+        assert!(q.contains("trashed=false"), "query {q}");
+    }
+
+    #[test]
+    fn drive_upload_url_patches_known_file_and_creates_unknown() {
+        assert_eq!(
+            drive_upload_url(Some("FILE123")),
+            "https://www.googleapis.com/upload/drive/v3/files/FILE123?uploadType=media"
+        );
+        assert_eq!(
+            drive_upload_url(None),
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=media"
+        );
+        assert_eq!(
+            drive_upload_url(Some("  ")),
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=media"
+        );
+    }
+
+    #[test]
+    fn drive_find_save_file_picks_named_file() {
+        let v: serde_json::Value = serde_json::json!({
+            "files": [
+                {"id": "other", "name": "notes.txt"},
+                {"id": "save42", "name": DRIVE_SAVE_NAME}
+            ]
+        });
+        assert_eq!(drive_find_save_file(&v).as_deref(), Some("save42"));
+        let empty: serde_json::Value = serde_json::json!({"files": []});
+        assert_eq!(drive_find_save_file(&empty), None);
+    }
+
+    #[test]
+    fn google_setup_line_parses_client_and_tokens() {
+        let mut cfg = CloudConfig::default();
+        assert!(apply_google_setup_line(
+            &mut cfg,
+            "GOOGLE_CLIENT ...apps.googleusercontent.com"
+        ));
+        assert_eq!(cfg.client_id, "...apps.googleusercontent.com");
+        assert!(apply_google_setup_line(&mut cfg, "TOKEN ya29.token"));
+        assert_eq!(cfg.access_token, "ya29.token");
+        // a save code is not a setup line
+        assert!(!apply_google_setup_line(&mut cfg, "HS1.abc"));
+    }
 }

@@ -213,13 +213,178 @@ impl Default for Save {
     }
 }
 
+/// Wall clock (ms since epoch) for the frame-1 boot migration. Native:
+/// `SystemTime`. Wasm32: 0 (no std clock; shells pass their own via
+/// `Sim::new_with_now`). Matches the SWF `Date.getTime()` semantics.
+pub fn wall_now_ms() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Save transfer codes (local export / copy-paste / cloud payload).
+//
+// Format: "HS1." + base64url_nopad( zlib(JSON) || CRC32(JSON)BE )
+// The checksum makes truncated/corrupted pastes fail cleanly instead of
+// half-loading. JSON is the exact same serde form the shells persist
+// (hunterstory_save.json / localStorage), so any code decodes on any shell.
+// ---------------------------------------------------------------------------
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64url_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(B64[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(B64[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+fn b64url_decode(s: &str) -> Result<Vec<u8>, String> {
+    let mut rev = [255u8; 256];
+    for (i, &c) in B64.iter().enumerate() {
+        rev[c as usize] = i as u8;
+    }
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 == 1 {
+        return Err("invalid base64url length".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3 + 3);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        for (i, &b) in chunk.iter().enumerate() {
+            let v = rev[b as usize];
+            if v == 255 {
+                return Err("invalid base64url character".into());
+            }
+            vals[i] = v as u32;
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    // IEEE 802.3 CRC32 (reflected, poly 0xEDB88320) - table built const.
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 {
+                    0xEDB88320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+            table[i] = c;
+            i += 1;
+        }
+        table
+    };
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// Encode a save as a single-line transfer code (see module note above).
+pub fn encode_save_code(save: &Save) -> Result<String, String> {
+    use std::io::Write;
+    let json = serde_json::to_vec(save).map_err(|e| e.to_string())?;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(&json).map_err(|e| e.to_string())?;
+    let mut payload = enc.finish().map_err(|e| e.to_string())?;
+    payload.extend_from_slice(&crc32(&json).to_be_bytes());
+    Ok(format!("HS1.{}", b64url_encode(&payload)))
+}
+
+/// Decode a transfer code (tolerates surrounding/inner whitespace from
+/// paste accidents). Verifies prefix, base64url, zlib stream, and CRC32
+/// before parsing - any mismatch is an error, never a partial save.
+pub fn decode_save_code(code: &str) -> Result<Save, String> {
+    use std::io::Read;
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let body = compact
+        .strip_prefix("HS1.")
+        .ok_or_else(|| "not an HS1 save code".to_string())?;
+    if body.is_empty() {
+        return Err("empty save code".into());
+    }
+    let raw = b64url_decode(body)?;
+    if raw.len() < 5 {
+        return Err("save code too short".into());
+    }
+    let (payload, crc_bytes) = raw.split_at(raw.len() - 4);
+    let expect_crc = u32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
+    let mut dec = flate2::read::ZlibDecoder::new(payload);
+    let mut json = Vec::new();
+    dec.read_to_end(&mut json)
+        .map_err(|e| format!("corrupt save code (decompress): {e}"))?;
+    if crc32(&json) != expect_crc {
+        return Err("save code checksum mismatch (corrupted or truncated)".into());
+    }
+    serde_json::from_slice(&json).map_err(|e| format!("save code parse: {e}"))
+}
+
 impl Save {
+    /// Exact persisted JSON (same bytes the shells write to disk /
+    /// localStorage). Used for file export/import.
+    pub fn export_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Parse persisted JSON (file import). Errors on malformed input;
+    /// callers must not apply a partial save.
+    pub fn import_json(text: &str) -> Result<Save, String> {
+        serde_json::from_str(text).map_err(|e| format!("invalid save file: {e}"))
+    }
+
     /// Frame-1 boot migration chain (lastver 75 -> 122), verbatim order/effects.
     pub fn migrate(&mut self, rng: &mut dyn FnMut() -> f64) {
+        // wasm32-unknown-unknown std has no clock (SystemTime::now panics
+        // "time not implemented"); shells there pass the real Date.now()
+        // via migrate_with_now / Sim::new_with_now. The 0 fallback keeps
+        // wasm migrate() itself panic-free (grants the early-supporter
+        // badge, as a pre-release SWF clock would).
+        #[cfg(not(target_arch = "wasm32"))]
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        #[cfg(target_arch = "wasm32")]
+        let now_ms = 0u64;
         self.migrate_with_now(rng, now_ms);
     }
     /// Frame-1 boot migration chain (lastver 75 -> 122), verbatim order/effects.

@@ -131,6 +131,8 @@ jobs:
         with:
           tool: wasm-bindgen
       - name: Build dist/ + HunterStory-web.zip
+        env:
+          HS_GOOGLE_CLIENT_ID: ${{ vars.HS_GOOGLE_CLIENT_ID }}
         run: tools/build_web.sh dist
       - uses: actions/upload-artifact@v4
         with:

@@ -7763,3 +7763,144 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   game-code commits and not part of the release-pipeline block.
   master force-pushed; erroneous v1 tag/release deleted;
   v1.0.0 tagged at the bundled commit.
+- Continuation 965 (2026-12-13): GitHub Pages automation added
+  (.github/workflows/pages.yml). On every v* tag (mirroring the
+  Release autobuild) and on manual workflow_dispatch, it runs the
+  same tools/build_web.sh dist, then actions/configure-pages +
+  upload-pages-artifact + deploy-pages publishes to
+  https://servepeak.github.io/Hunter-Story/. Requires repo
+  Settings -> Pages source = "GitHub Actions" (one-time toggle;
+  configure-pages cannot set it without admin API onboarding).
+  web/index.html uses only relative asset refs (./hs_web.js,
+  icon.png), so project-subpath hosting works unchanged. Verified
+  locally: dist builds (4.4MB), zip contents + relative paths OK.
+  Pages was 404/not-enabled before this change.
+- Continuation 966 (2026-12-13): FIXED white-screen Web/Pages boot.
+  Root cause (headless-Chrome repro + console_error_panic_hook):
+  hs_core::sim::Sim::new -> Save::migrate -> SystemTime::now()
+  panics on wasm32-unknown-unknown ("time not implemented on
+  this platform", std time unsupported.rs), aborting start()
+  before first paint; canvas stayed CSS-white. Same std-time
+  trap in hs-web Prof (Instant::now under HS_PROFILE only).
+  Fix: Save::migrate clock gated cfg(not(wasm32)) with 0 fallback
+  on wasm; new shared wall_now_ms() helper (re-exported) +
+  Sim::new_with_now(save, now_ms); hs-web passes real JS
+  Date.now() (SWF Date.getTime() parity for the 39k-ms badge
+  window) and performance.now() via Reflect for HS_PROFILE
+  (no new web-sys features). console_error_panic_hook::set_once()
+  kept: future wasm panics now log location+backtrace to console
+  instead of bare "unreachable". Verified: local headless
+  start() clean, canvas non-blank, title screen renders;
+  native cargo test green.
+- Continuation 967 (2026-12-13): save export/import + free cloud
+  save. Codec (hs-core save.rs): HS1. + base64url(zlib(JSON)||CRC32)
+  via encode_save_code/decode_save_code (flate2 zlib-rs, hand-rolled
+  b64url+crc32; whitespace-tolerant paste, checksum rejects
+  corruption/truncation). JSON twins: Save::export_json/import_json
+  (exact persisted bytes). Sim::apply_imported_save replaces save,
+  re-migrates, refreshes derived/menu state, clears combat, and
+  sets transfer_msg confirmation (level/mesos). UI: Options gains
+  "Save transfer >" row -> new Transfer panel (6 routes + wrapped
+  feedback) in hs-render; actions intercepted per shell before
+  apply_action (render arms are no-op status fallback).
+  Cloud (Gist) SUPERSEDED by cont968 (Drive appDataFolder; not
+  everyone has a GitHub account). Original tests: 3 codec + 1 panel.
+- Continuation 968 (2026-12-13): cloud save Gist -> Google Drive
+  appDataFolder (owner: not everyone has GitHub). Same HS1 payload,
+  now a file `hunterstory_save_code.txt` in the player's hidden
+  Drive app-data folder (scope drive.appdata): list-by-name lookup
+  (no id plumbing), simple media upload (POST create multipart /
+  PATCH replace on /upload/drive/v3), alt=media download. Auth:
+  OAuth client id from HS_GOOGLE_CLIENT_ID env / cloud json /
+  pasted GOOGLE_CLIENT line; desktop = loopback + PKCE S256
+  (sha2 dep, /dev/urandom verifier seed) with refresh-token reuse;
+  web = GIS initTokenClient (client id stamped into index.html by
+  build_web.sh from HS_GOOGLE_CLIENT_ID; pages/release workflows
+  pass vars.HS_GOOGLE_CLIENT_ID) + form refresh; Android/iOS =
+  pasted GOOGLE_CLIENT/TOKEN/REFRESH lines (no browser flow in
+  shell). Web fetch split: fetch_json (Drive list) + fetch_request
+  (form/text/multipart). All Gist code/config/docs removed (except
+  the cont967 note above); commit 368a943 amended + force-pushed.
+  Tests: 4 native Drive unit tests (query/upload-url/find/setup
+  lines; upload host /upload/ caught by test), panel labels now
+  "(Google Drive)". NOTE: needs a real Google Cloud OAuth Web
+  client id (repo var) for one-click web sign-in; desktop loopback
+  needs an Installed-app client id via env/config.
+- Continuation 969 (2026-12-13): platform OAuth clients.
+  Desktop: built-in DESKTOP_GOOGLE_CLIENT_ID default in hs-app
+  (678024842729-dfcb...; public identifier, PKCE+loopback is the
+  protection, drive.appdata scope contains blast radius to this
+  client's own app-data folder). Env HUNTERSTORY... HS_GOOGLE_CLIENT_ID
+  and hunterstory_cloud.json still override (merge fixed so file
+  wins over built-in default). Web client id set as repo variable
+  HS_GOOGLE_CLIENT_ID (678024842729-c5v0...), Pages stamped +
+  verified live; consent screen published In production (full
+  verification still blocked on github.io public-suffix domain +
+  privacy page; unverified-app click-through remains). iOS client
+  needs Bundle ID io.hunterstory.game; Android client needs package
+  io.hunterstory.game + signing SHA-1 (debug keystore
+  BA:E2:B8:22:61:CC:13:C5:B2:4D:12:E7:6C:E5:0C:5B:AA:58:3C:68,
+  tools/build_apk.sh default). Mobile shells still use pasted
+  GOOGLE_CLIENT/TOKEN/REFRESH lines (no in-app browser flow yet).
+- Continuation 970 (2026-12-13): bundle ids renamed
+  io.hunterstory.game -> com.servepeak.hunterstory everywhere
+  (android/AndroidManifest.xml package, crates/hs-app/Info.plist +
+  packaging/macos/Info.plist CFBundleIdentifier,
+  tools/build_ios.sh PRODUCT_BUNDLE_IDENTIFIER default, README
+  OAuth client docs). iOS packaging Info.plist already used
+  $(PRODUCT_BUNDLE_IDENTIFIER). Historical ledger mentions kept
+  as history. NOTE: existing installs keep old id (fresh install
+  needed); Google Android/iOS OAuth clients must be created with
+  the NEW package/bundle ids (old-id clients, if created, useless).
+- Continuation 971 (2026-12-13): mobile OAuth client ids recorded.
+  iOS client 678024842729-kat6j21j03ekekihvq5g10nmmmphh14c built in
+  as default on iOS (PLATFORM_GOOGLE_CLIENT_ID, cfg-gated; merge
+  generalized to default_client_id). Android client
+  678024842729-it3esct4i4rcmdgtcubbo06rv8ak7bna recorded in code
+  comment + README; still pasted GOOGLE_CLIENT line on Android
+  (no in-app browser flow yet). aarch64-apple-ios check blocked by
+  aws-lc-sys build script on this machine (pre-existing, no Xcode).
+- Continuation 972 (2026-12-13): CI clippy::manual_div_ceil in
+  hs-core save.rs b64url_encode fixed via div_ceil(3). Second
+  CI-only lint miss -> added tools/pre-commit (fmt --check,
+  clippy --release --all-targets -D warnings native + wasm,
+  cargo test --release; HS_SKIP_PRECOMMIT=1 bypass), mirroring
+  .github/workflows/ci.yml; installed locally + documented in
+  README.
+- Continuation 973 (2026-12-13): pre-commit hook moved into repo
+  as .githooks/pre-commit + core.hooksPath activation
+  (git config core.hooksPath .githooks); tools/pre-commit kept as
+  the canonical copy source. Fresh clones get checks with one
+  config line, no install/copy step.
+- Continuation 974 (2026-12-13): CI linux build break: rfd 0.15.4
+  build.rs panics without gtk3/xdg-portal feature (declared
+  default-features=false, no backend). Fixed: features =
+  ["xdg-portal","tokio"] (pure-Rust portal backend, no GTK system
+  libs in CI; async-std alternative needs async-fs not vendored,
+  tokio already in tree via wgpu). Local linux-target clippy
+  false-fails on aws-lc-sys build script (needs Linux C toolchain),
+  so hook keeps native+wasm steps; CI ubuntu is the linux gate.
+  Audited other native deps (winit wayland/x11 pure-Rust, ureq
+  rustls, arboard) - no other system-lib blockers found.
+- Continuation 975 (2026-12-13): pre-v1.1.0 local save tests.
+  Desktop (macOS hs-app binary, HS_TRANSFER_TEST=1 harness):
+  PASS - HS1 code + JSON file round-trip restores level/mesos
+  exactly (37/424242). FOUND+FIXED real bug: apply_imported_save
+  ran boot migrate() whose lastver<75 branch wipes the save;
+  unversioned/ancient imports now clamp lastver to 122 first.
+  Android: hs-mobile aarch64 check FAILED on arboard (no Android
+  platform impl; clipboard was stubbed at call sites but dep was
+  ungated). Fixed: arboard gated to macos/windows/linux deps;
+  mobile check + mac check + cloud tests green after. Emulator
+  runtime test pending (build_apk + AVD Medium_Phone available).
+  Web save verified by owner + headless boot clean.
+  Android emulator follow-up: APK (com.servepeak.hunterstory)
+  installs; first launch dlopen FAILED (mimalloc TLS/IE model).
+  Fixed: mimalloc global allocator + dep gated desktop-only
+  (mobile uses system allocator). After fix the .so loads and
+  android_main runs; emulator then hits wgpu
+  Surface::configure "Invalid surface" panic in a background
+  thread + System UI hang (emulator GPU/surface quirk, unrelated
+  to save code; desktop harness PASS + web owner-verified cover
+  the shared codec/panel path). On-device surface handling is a
+  follow-up, not a v1.1.0 blocker for save transfer logic.

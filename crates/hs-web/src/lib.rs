@@ -48,6 +48,25 @@ struct State {
     ctx: CanvasRenderingContext2d,
 }
 
+/// Monotonic ms clock for HS_PROFILE timing. std::time::Instant panics on
+/// wasm32-unknown-unknown (unsupported time), so use performance.now().
+fn perf_now_ms() -> f64 {
+    // performance.now() via Reflect (avoids a web-sys "Performance" feature).
+    let perf = js_sys::Reflect::get(
+        &js_sys::global(),
+        &wasm_bindgen::JsValue::from_str("performance"),
+    )
+    .ok();
+    perf.and_then(|p| {
+        js_sys::Reflect::get(&p, &wasm_bindgen::JsValue::from_str("now"))
+            .ok()
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| f.call0(&p).ok())
+            .and_then(|v| v.as_f64())
+    })
+    .unwrap_or(0.0)
+}
+
 /// HS_PROFILE=1 timing (cont686): rolling 1s log; wasm Instant has ms grain.
 #[derive(Default)]
 struct Prof {
@@ -61,7 +80,7 @@ struct Prof {
     uploads: u64,
     saves: u64,
     skipped: u64,
-    window_start: Option<std::time::Instant>,
+    window_start: Option<f64>,
 }
 impl Prof {
     fn new() -> Self {
@@ -84,7 +103,7 @@ impl Prof {
         if !self.on {
             return;
         }
-        let now = std::time::Instant::now();
+        let now = perf_now_ms();
         let start = match self.window_start {
             Some(s) => s,
             None => {
@@ -92,7 +111,7 @@ impl Prof {
                 return;
             }
         };
-        if (now - start).as_secs_f64() < 1.0 {
+        if now - start < 1000.0 {
             return;
         }
         let msg = format!("HS_PROFILE tick {:.2}ms x{} | render {:.2}ms x{} | upload {:.2}ms x{} | save {:.2}ms x{} | skipped {}",
@@ -120,6 +139,1050 @@ impl Prof {
     }
 }
 
+/// Boot clock for the frame-1 migration: JS `Date.now()` ms (the SWF
+/// `Date.getTime()`). wasm32 std has no SystemTime (panics), so the web
+/// shell supplies the browser clock explicitly via Sim::new_with_now.
+fn wall_now_ms_js() -> u64 {
+    let d = js_sys::Date::new_0();
+    let ms = d.get_time();
+    if ms.is_finite() && ms > 0.0 {
+        ms as u64
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Save transfer (web): clipboard code, file download/upload, Google
+// Drive app-data cloud via fetch() + Google Identity Services sign-in.
+// Tokens live in localStorage beside the save.
+// ---------------------------------------------------------------------------
+
+fn ls_get(key: &str) -> Option<String> {
+    let win = web_sys::window()?;
+    let storage = win.local_storage().ok().flatten()?;
+    storage.get_item(key).ok().flatten()
+}
+fn ls_set(key: &str, val: &str) {
+    if let Some(win) = web_sys::window() {
+        if let Some(storage) = win.local_storage().ok().flatten() {
+            let _ = storage.set_item(key, val);
+        }
+    }
+}
+
+const DRIVE_SAVE_NAME: &str = "hunterstory_save_code.txt";
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
+const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3/files";
+
+fn drive_list_query() -> String {
+    format!("'appDataFolder' in parents and name = '{DRIVE_SAVE_NAME}' and trashed=false")
+}
+
+fn drive_upload_url(file_id: Option<&str>) -> String {
+    match file_id {
+        Some(id) if !id.trim().is_empty() => {
+            format!("{DRIVE_UPLOAD_BASE}/{}?uploadType=media", id.trim())
+        }
+        _ => format!("{DRIVE_UPLOAD_BASE}?uploadType=media"),
+    }
+}
+
+fn drive_find_save_file(list: &serde_json::Value) -> Option<String> {
+    list.get("files")?
+        .as_array()?
+        .iter()
+        .find(|f| f.get("name").and_then(|n| n.as_str()) == Some(DRIVE_SAVE_NAME))
+        .and_then(|f| f.get("id").and_then(|i| i.as_str()))
+        .map(|s2| s2.to_string())
+}
+
+fn google_client_id() -> String {
+    let stored = ls_get("hunterstory_google_client_id").unwrap_or_default();
+    if !stored.trim().is_empty() {
+        return stored;
+    }
+    // Build-stamped window.__HS_GOOGLE_CLIENT_ID__ (web/index.html).
+    let global = js_sys::global();
+    js_sys::Reflect::get(
+        &global,
+        &wasm_bindgen::JsValue::from_str("__HS_GOOGLE_CLIENT_ID__"),
+    )
+    .ok()
+    .and_then(|v| v.as_string())
+    .unwrap_or_default()
+}
+
+fn google_access_token() -> String {
+    ls_get("hunterstory_google_access_token").unwrap_or_default()
+}
+fn google_refresh_token() -> String {
+    ls_get("hunterstory_google_refresh_token").unwrap_or_default()
+}
+fn google_expires_at() -> u64 {
+    ls_get("hunterstory_google_expires_at")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+fn store_drive_tokens(access: &str, refresh: &str, expires_in: u64) {
+    if !access.is_empty() {
+        ls_set("hunterstory_google_access_token", access);
+    }
+    if !refresh.is_empty() {
+        ls_set("hunterstory_google_refresh_token", refresh);
+    }
+    if expires_in > 0 {
+        ls_set(
+            "hunterstory_google_expires_at",
+            &(wall_now_ms_js() / 1000 + expires_in).to_string(),
+        );
+    }
+}
+fn store_token_value(v: &serde_json::Value) {
+    let access = v
+        .get("access_token")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let refresh = v
+        .get("refresh_token")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let expires_in = v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(0);
+    store_drive_tokens(&access, &refresh, expires_in);
+}
+
+fn apply_google_setup_line(line: &str) -> bool {
+    let t = line.trim_start();
+    for (prefix, key) in [
+        ("GOOGLE_CLIENT_ID ", "hunterstory_google_client_id"),
+        ("GOOGLE_CLIENT ", "hunterstory_google_client_id"),
+        ("TOKEN ", "hunterstory_google_access_token"),
+        ("REFRESH ", "hunterstory_google_refresh_token"),
+    ] {
+        if let Some(v) = t.strip_prefix(prefix) {
+            let v = v.trim();
+            if !v.is_empty() {
+                ls_set(key, v);
+                if key == "hunterstory_google_access_token" {
+                    ls_set("hunterstory_google_expires_at", "0");
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// navigator.clipboard.writeText (async; fire-and-forget with fallback msg).
+fn clipboard_write(text: &str) -> Result<(), String> {
+    let global = js_sys::global();
+    let nav = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("navigator"))
+        .map_err(|_| "no navigator".to_string())?;
+    let clip = js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("clipboard"))
+        .map_err(|_| "clipboard API unavailable (needs secure context)".to_string())?;
+    let write = js_sys::Reflect::get(&clip, &wasm_bindgen::JsValue::from_str("writeText"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .ok_or_else(|| "clipboard.writeText unavailable".to_string())?;
+    let args = js_sys::Array::new();
+    args.push(&wasm_bindgen::JsValue::from_str(text));
+    let _ = write.call1(&clip, &args.get(0));
+    Ok(())
+}
+
+/// navigator.clipboard.readText (async). Returns None until resolved;
+/// caller polls via a one-shot promise then-import. For simplicity the
+/// web Import-code flow uses prompt() fallback in transfer() below.
+fn file_download(filename: &str, text: &str) -> Result<(), String> {
+    // Blob + URL.createObjectURL via Reflect (web-sys ctor names vary).
+    let global = js_sys::global();
+    let blob_ctor = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("Blob"))
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+        .ok_or_else(|| "Blob unavailable".to_string())?;
+    let parts = js_sys::Array::new();
+    parts.push(&wasm_bindgen::JsValue::from_str(text));
+    let opts = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &opts,
+        &wasm_bindgen::JsValue::from_str("type"),
+        &wasm_bindgen::JsValue::from_str("application/json"),
+    )
+    .ok();
+    let args = js_sys::Array::new();
+    args.push(&parts);
+    args.push(&opts);
+    let blob = js_sys::Reflect::construct(&blob_ctor, &args)
+        .map_err(|_| "Blob construct failed".to_string())?;
+    let url_ns = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("URL"))
+        .map_err(|_| "URL unavailable".to_string())?;
+    let create = js_sys::Reflect::get(&url_ns, &wasm_bindgen::JsValue::from_str("createObjectURL"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .ok_or_else(|| "createObjectURL unavailable".to_string())?;
+    let cargs = js_sys::Array::new();
+    cargs.push(&blob);
+    let urlv = create
+        .apply(&url_ns, &cargs)
+        .map_err(|_| "createObjectURL failed".to_string())?;
+    let url = urlv
+        .as_string()
+        .ok_or_else(|| "bad object URL".to_string())?;
+    let win = web_sys::window().ok_or_else(|| "no window".to_string())?;
+    let doc = win.document().ok_or_else(|| "no document".to_string())?;
+    let a: web_sys::HtmlElement = doc
+        .create_element("a")
+        .map_err(|_| "createElement a".to_string())?
+        .dyn_into()
+        .map_err(|_| "a cast".to_string())?;
+    a.set_attribute("href", &url)
+        .map_err(|_| "href".to_string())?;
+    a.set_attribute("download", filename)
+        .map_err(|_| "download".to_string())?;
+    a.click();
+    // Best-effort revoke.
+    if let Ok(revoke) =
+        js_sys::Reflect::get(&url_ns, &wasm_bindgen::JsValue::from_str("revokeObjectURL"))
+    {
+        if let Ok(f) = revoke.dyn_into::<js_sys::Function>() {
+            let rargs = js_sys::Array::new();
+            rargs.push(&wasm_bindgen::JsValue::from_str(&url));
+            let _ = f.apply(&url_ns, &rargs);
+        }
+    }
+    Ok(())
+}
+// Async transfer callbacks need a handle to the one game State (wasm is
+// single-threaded; start() registers it here right after construction).
+thread_local! {
+    static STATE_KEY: std::cell::RefCell<Option<Rc<RefCell<State>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn self_state_clone() -> Option<Rc<RefCell<State>>> {
+    STATE_KEY.with(|c| c.borrow().clone())
+}
+
+fn import_code_text(state: Rc<RefCell<State>>, text: &str) {
+    let mut s = state.borrow_mut();
+    s.apply_import_code_text(text);
+}
+
+fn drive_then_json(
+    resp: wasm_bindgen::JsValue,
+    on_text: impl FnOnce(String) + 'static,
+) -> Result<(), String> {
+    let json_fn = js_sys::Reflect::get(&resp, &wasm_bindgen::JsValue::from_str("json"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .ok_or_else(|| "response.json unavailable".to_string())?;
+    let promise_v = json_fn
+        .call0(&resp)
+        .map_err(|_| "response.json() failed".to_string())?;
+    let promise: js_sys::Promise = promise_v
+        .dyn_into()
+        .map_err(|_| "json promise cast".to_string())?;
+    let mut on_text = Some(on_text);
+    let cb = Closure::wrap(Box::new(move |v: wasm_bindgen::JsValue| {
+        let text = js_sys::JSON::stringify(&v)
+            .ok()
+            .and_then(|x| x.as_string())
+            .unwrap_or_default();
+        if let Some(f) = on_text.take() {
+            f(text);
+        }
+    }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
+    let _ = promise.then(&cb);
+    cb.forget(); // one-shot async; game-lifetime leak is intentional.
+    Ok(())
+}
+
+fn fetch_json<F>(url: &str, method: &str, token: &str, body: Option<String>, on_done: F)
+where
+    F: FnOnce(Result<String, String>) + 'static,
+{
+    let init = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &init,
+        &wasm_bindgen::JsValue::from_str("method"),
+        &wasm_bindgen::JsValue::from_str(method),
+    )
+    .ok();
+    let headers = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &headers,
+        &wasm_bindgen::JsValue::from_str("Accept"),
+        &wasm_bindgen::JsValue::from_str("application/json"),
+    )
+    .ok();
+    if !token.trim().is_empty() {
+        js_sys::Reflect::set(
+            &headers,
+            &wasm_bindgen::JsValue::from_str("Authorization"),
+            &wasm_bindgen::JsValue::from_str(&format!("Bearer {}", token.trim())),
+        )
+        .ok();
+    }
+    if body.is_some() {
+        js_sys::Reflect::set(
+            &headers,
+            &wasm_bindgen::JsValue::from_str("Content-Type"),
+            &wasm_bindgen::JsValue::from_str("application/json"),
+        )
+        .ok();
+    }
+    js_sys::Reflect::set(&init, &wasm_bindgen::JsValue::from_str("headers"), &headers).ok();
+    if let Some(b) = body {
+        js_sys::Reflect::set(
+            &init,
+            &wasm_bindgen::JsValue::from_str("body"),
+            &wasm_bindgen::JsValue::from_str(&b),
+        )
+        .ok();
+    }
+    let global = js_sys::global();
+    let fetch_fn = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("fetch"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+    let fetch_fn = match fetch_fn {
+        Some(f) => f,
+        None => {
+            on_done(Err("fetch unavailable".to_string()));
+            return;
+        }
+    };
+    let args = js_sys::Array::new();
+    args.push(&wasm_bindgen::JsValue::from_str(url));
+    args.push(&init);
+    let promise_v = match fetch_fn.apply(&global, &args) {
+        Ok(v) => v,
+        Err(_) => {
+            on_done(Err("fetch failed to start".to_string()));
+            return;
+        }
+    };
+    let promise: js_sys::Promise = match promise_v.dyn_into() {
+        Ok(pr) => pr,
+        Err(_) => {
+            on_done(Err("fetch promise cast".to_string()));
+            return;
+        }
+    };
+    let mut on_done = Some(on_done);
+    let cb = Closure::wrap(Box::new(move |v: wasm_bindgen::JsValue| {
+        let f = on_done.take();
+        // drive_then_json's inner closure needs its own owner of `f` on the
+        // Ok arm and the Err arm below; split via a RefCell<Option<F>>.
+        let cell = std::rc::Rc::new(std::cell::RefCell::new(f));
+        let cell_ok = cell.clone();
+        match drive_then_json(v, move |text| {
+            if let Some(f) = cell_ok.borrow_mut().take() {
+                f(Ok(text));
+            }
+        }) {
+            Ok(()) => {}
+            Err(e) => {
+                if let Some(f) = cell.borrow_mut().take() {
+                    f(Err(e));
+                }
+            }
+        }
+    }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
+    let _ = promise.then(&cb);
+    cb.forget();
+}
+
+fn url_encode_form(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// fetch with explicit Content-Type and text (non-JSON) response.
+fn fetch_request<F>(
+    url: &str,
+    method: &str,
+    token: &str,
+    content_type: Option<&str>,
+    body: Option<String>,
+    want_json: bool,
+    on_done: F,
+) where
+    F: FnOnce(Result<String, String>) + 'static,
+{
+    let init = js_sys::Object::new();
+    let set = |k: &str, v: &wasm_bindgen::JsValue| {
+        let _ = js_sys::Reflect::set(&init, &wasm_bindgen::JsValue::from_str(k), v);
+    };
+    set("method", &wasm_bindgen::JsValue::from_str(method));
+    let headers = js_sys::Object::new();
+    let hset = |k: &str, v: &str| {
+        let _ = js_sys::Reflect::set(
+            &headers,
+            &wasm_bindgen::JsValue::from_str(k),
+            &wasm_bindgen::JsValue::from_str(v),
+        );
+    };
+    hset("Accept", if want_json { "application/json" } else { "*/*" });
+    if !token.trim().is_empty() {
+        hset("Authorization", &format!("Bearer {}", token.trim()));
+    }
+    if let Some(ct) = content_type {
+        hset("Content-Type", ct);
+    }
+    set("headers", &headers);
+    if let Some(b) = body {
+        set("body", &wasm_bindgen::JsValue::from_str(&b));
+    }
+    let global = js_sys::global();
+    let fetch_fn = match js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("fetch"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+    {
+        Some(f) => f,
+        None => {
+            on_done(Err("fetch unavailable".to_string()));
+            return;
+        }
+    };
+    let args = js_sys::Array::new();
+    args.push(&wasm_bindgen::JsValue::from_str(url));
+    args.push(&init);
+    let promise_v = match fetch_fn.apply(&global, &args) {
+        Ok(v) => v,
+        Err(_) => {
+            on_done(Err("fetch failed to start".to_string()));
+            return;
+        }
+    };
+    let promise: js_sys::Promise = match promise_v.dyn_into() {
+        Ok(pr) => pr,
+        Err(_) => {
+            on_done(Err("fetch promise cast".to_string()));
+            return;
+        }
+    };
+    let mut on_done = Some(on_done);
+    let cb = Closure::wrap(Box::new(move |v: wasm_bindgen::JsValue| {
+        let f = on_done.take();
+        let cell = std::rc::Rc::new(std::cell::RefCell::new(f));
+        let cell_ok = cell.clone();
+        let read = |resp: wasm_bindgen::JsValue,
+                    on_text: Box<dyn FnOnce(String)>|
+         -> Result<(), String> {
+            let resolve_fn = js_sys::Reflect::get(
+                &resp,
+                &wasm_bindgen::JsValue::from_str(if want_json { "json" } else { "text" }),
+            )
+            .ok()
+            .and_then(|x| x.dyn_into::<js_sys::Function>().ok())
+            .ok_or_else(|| "response body reader unavailable".to_string())?;
+            let pv = resolve_fn
+                .call0(&resp)
+                .map_err(|_| "response body read failed".to_string())?;
+            let prom: js_sys::Promise =
+                pv.dyn_into().map_err(|_| "body promise cast".to_string())?;
+            let mut on_text = Some(on_text);
+            let cb2 = Closure::wrap(Box::new(move |bv: wasm_bindgen::JsValue| {
+                let text = if want_json {
+                    js_sys::JSON::stringify(&bv)
+                        .ok()
+                        .and_then(|x| x.as_string())
+                        .unwrap_or_default()
+                } else {
+                    bv.as_string().unwrap_or_default()
+                };
+                if let Some(g) = on_text.take() {
+                    g(text);
+                }
+            }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
+            let _ = prom.then(&cb2);
+            cb2.forget();
+            Ok(())
+        };
+        match read(
+            v,
+            Box::new(move |text| {
+                if let Some(g) = cell_ok.borrow_mut().take() {
+                    g(Ok(text));
+                }
+            }),
+        ) {
+            Ok(()) => {}
+            Err(e) => {
+                if let Some(g) = cell.borrow_mut().take() {
+                    g(Err(e));
+                }
+            }
+        }
+    }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
+    let _ = promise.then(&cb);
+    cb.forget();
+}
+
+fn fetch_raw<F>(url: &str, method: &str, token: &str, ctype: &str, body: String, on_done: F)
+where
+    F: FnOnce(Result<(), String>) + 'static,
+{
+    fetch_request(
+        url,
+        method,
+        token,
+        Some(ctype),
+        Some(body),
+        false,
+        move |r| {
+            on_done(r.map(|_| ()));
+        },
+    );
+}
+
+fn fetch_text<F>(url: &str, token: &str, on_done: F)
+where
+    F: FnOnce(Result<String, String>) + 'static,
+{
+    fetch_request(url, "GET", token, None, None, false, on_done);
+}
+
+fn read_selected_file(state: Rc<RefCell<State>>) {
+    let win = match web_sys::window() {
+        Some(w) => w,
+        None => return,
+    };
+    let doc = match win.document() {
+        Some(d) => d,
+        None => return,
+    };
+    let input = doc
+        .get_element_by_id("hs-import-file")
+        .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
+    let input = match input {
+        Some(i) => i,
+        None => return,
+    };
+    let files = match input.files() {
+        Some(f) => f,
+        None => return,
+    };
+    let file: web_sys::File = match files.item(0) {
+        Some(f) => f,
+        None => return,
+    };
+    let reader = match web_sys::FileReader::new() {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let reader2 = reader.clone();
+    let st3 = state.clone();
+    let onload = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+        if let Ok(res) = reader2.result() {
+            if let Some(text) = res.as_string() {
+                let mut s = st3.borrow_mut();
+                match Save::import_json(&text) {
+                    Ok(save) => {
+                        s.sim.apply_imported_save(save);
+                        store_save(&s.sim);
+                        s.dirty = true;
+                    }
+                    Err(e) => s.sim.transfer_msg = format!("Import failed: {e}"),
+                }
+                s.scene_dirty = true;
+            }
+        }
+    }) as Box<dyn FnMut(web_sys::Event)>);
+    let _ = reader.add_event_listener_with_callback("loadend", onload.as_ref().unchecked_ref());
+    onload.forget();
+    let _ = reader.read_as_text(&file);
+}
+
+impl State {
+    /// Execute a transfer action on the web shell. Returns true when
+    /// handled here (caller skips apply_action). Clipboard read, file
+    /// pick, and cloud fetch are async: they settle into transfer_msg.
+    fn transfer(&mut self, a: &UiAction) -> bool {
+        match a {
+            UiAction::ExportCode => {
+                match hs_core::encode_save_code(&self.sim.save) {
+                    Ok(code) => {
+                        self.sim.transfer_msg = match clipboard_write(&code) {
+                            Ok(()) => format!(
+                                "Save code copied ({} chars). Paste to import.",
+                                code.chars().count()
+                            ),
+                            Err(e) => format!("Copy failed ({e}). Code:\n{code}"),
+                        };
+                    }
+                    Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                }
+                self.scene_dirty = true;
+                true
+            }
+            UiAction::ExportFile => {
+                let json = self.sim.save.export_json();
+                self.sim.transfer_msg = match file_download("hunterstory_save.json", &json) {
+                    Ok(()) => "Save exported (hunterstory_save.json download).".to_string(),
+                    Err(e) => format!("Export failed: {e}"),
+                };
+                self.scene_dirty = true;
+                true
+            }
+            UiAction::ImportCode => {
+                self.sim.transfer_msg = "Reading clipboard...".to_string();
+                self.scene_dirty = true;
+                self.import_code_async();
+                true
+            }
+            UiAction::ImportFile => {
+                self.pick_file_and_import();
+                true
+            }
+            UiAction::CloudUpload => {
+                self.sim.transfer_msg = "Uploading to Google Drive...".to_string();
+                self.scene_dirty = true;
+                self.cloud_upload_async();
+                true
+            }
+            UiAction::CloudDownload => {
+                self.sim.transfer_msg = "Downloading from Google Drive...".to_string();
+                self.scene_dirty = true;
+                self.cloud_download_async();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn import_code_async(&mut self) {
+        let state = match self_state_clone() {
+            Some(st) => st,
+            None => {
+                self.prompt_import_code();
+                return;
+            }
+        };
+        let global = js_sys::global();
+        let nav = match js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("navigator"))
+        {
+            Ok(v) => v,
+            Err(_) => {
+                self.prompt_import_code();
+                return;
+            }
+        };
+        let clip = match js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("clipboard")) {
+            Ok(v) => v,
+            Err(_) => {
+                self.prompt_import_code();
+                return;
+            }
+        };
+        let read_fn =
+            match js_sys::Reflect::get(&clip, &wasm_bindgen::JsValue::from_str("readText"))
+                .ok()
+                .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+            {
+                Some(f) => f,
+                None => {
+                    self.prompt_import_code();
+                    return;
+                }
+            };
+        let promise_v = match read_fn.call0(&clip) {
+            Ok(v) => v,
+            Err(_) => {
+                self.prompt_import_code();
+                return;
+            }
+        };
+        let promise: js_sys::Promise = match promise_v.dyn_into() {
+            Ok(pr) => pr,
+            Err(_) => {
+                self.prompt_import_code();
+                return;
+            }
+        };
+        let cb = Closure::wrap(Box::new(move |v: wasm_bindgen::JsValue| {
+            let text = v.as_string().unwrap_or_default();
+            import_code_text(state.clone(), &text);
+        }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
+        let _ = promise.then(&cb);
+        cb.forget();
+    }
+
+    fn prompt_import_code(&mut self) {
+        if let Some(win) = web_sys::window() {
+            let v = win
+                .prompt_with_message("Paste HS1 save code")
+                .unwrap_or(None);
+            match v {
+                Some(text) => self.apply_import_code_text(&text),
+                None => self.sim.transfer_msg = "Import cancelled.".to_string(),
+            }
+        }
+    }
+
+    fn apply_import_code_text(&mut self, text: &str) {
+        // Accept GOOGLE_CLIENT / TOKEN / REFRESH setup lines pasted
+        // ahead of (or instead of) the save code.
+        let mut changed = false;
+        // Setup lines may appear anywhere in the paste; rest is code.
+        let mut code_text = String::new();
+        for line in text.lines() {
+            if apply_google_setup_line(line) {
+                changed = true;
+            } else {
+                if !code_text.is_empty() {
+                    code_text.push('\n');
+                }
+                code_text.push_str(line);
+            }
+        }
+        if code_text.trim().is_empty() {
+            self.sim.transfer_msg = if changed {
+                "Google setup saved. Paste an HS1 code to import, or use Cloud upload/download."
+                    .to_string()
+            } else {
+                "No save code in that text. Paste an HS1 code (Export code first), or a GOOGLE_CLIENT/TOKEN setup line."
+                    .to_string()
+            };
+        } else {
+            match hs_core::decode_save_code(&code_text) {
+                Ok(save) => {
+                    self.sim.apply_imported_save(save);
+                    store_save(&self.sim);
+                    self.dirty = true;
+                }
+                Err(e) => self.sim.transfer_msg = format!("Import failed: {e}"),
+            }
+        }
+        self.scene_dirty = true;
+    }
+
+    fn pick_file_and_import(&mut self) {
+        let win = match web_sys::window() {
+            Some(w) => w,
+            None => return,
+        };
+        let doc = match win.document() {
+            Some(d) => d,
+            None => return,
+        };
+        let input: web_sys::HtmlInputElement = match doc.create_element("input") {
+            Ok(el) => match el.dyn_into() {
+                Ok(i) => i,
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
+        let _ = input.set_attribute("type", "file");
+        let _ = input.set_attribute("id", "hs-import-file");
+        let _ = input.set_attribute("accept", ".json,application/json");
+        let state = match self_state_clone() {
+            Some(st) => st,
+            None => return,
+        };
+        let cb = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+            read_selected_file(state.clone());
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        let _ = input.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref());
+        cb.forget();
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(&input);
+        }
+        input.click();
+        self.sim.transfer_msg = "Choose hunterstory_save.json...".to_string();
+        self.scene_dirty = true;
+    }
+
+    /// Route a Drive action once we know a usable access token exists:
+    /// stored+fresh passes through; stale+refresh-token refreshes via
+    /// fetch; otherwise GIS one-click sign-in (needs a client id);
+    /// none of those -> guidance message.
+    fn drive_with_token(&mut self, upload: bool) {
+        let now = wall_now_ms_js() / 1000;
+        let access = google_access_token();
+        let expires = google_expires_at();
+        if !access.trim().is_empty() && expires > now + 60 {
+            self.drive_with_access_token(access, upload);
+            return;
+        }
+        let refresh = google_refresh_token();
+        let client_id = google_client_id();
+        if !refresh.trim().is_empty() && !client_id.trim().is_empty() {
+            let state = match self_state_clone() {
+                Some(st) => st,
+                None => return,
+            };
+            let form = format!(
+                "client_id={}&grant_type=refresh_token&refresh_token={}",
+                url_encode_form(&client_id),
+                url_encode_form(&refresh)
+            );
+            fetch_request(
+                "https://oauth2.googleapis.com/token",
+                "POST",
+                "",
+                Some("application/x-www-form-urlencoded"),
+                Some(form),
+                true,
+                move |result| {
+                    let mut s = state.borrow_mut();
+                    match result {
+                        Ok(text) => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                                store_token_value(&v);
+                            }
+                            let tok = google_access_token();
+                            if tok.trim().is_empty() {
+                                s.sim.transfer_msg =
+                                    "Google token refresh failed. Sign in again via Cloud upload."
+                                        .to_string();
+                                s.scene_dirty = true;
+                            } else {
+                                s.drive_with_access_token(tok, upload);
+                            }
+                        }
+                        Err(e) => {
+                            s.sim.transfer_msg = format!("Google token refresh failed: {e}");
+                            s.scene_dirty = true;
+                        }
+                    }
+                },
+            );
+            return;
+        }
+        if !client_id.trim().is_empty() {
+            self.drive_sign_in_gis(upload);
+            return;
+        }
+        self.sim.transfer_msg = "No Google sign-in yet. Paste 'GOOGLE_CLIENT <id>.apps.googleusercontent.com' via Import code (see README), then try again — or paste 'TOKEN <access-token>'.".to_string();
+        self.scene_dirty = true;
+    }
+
+    fn drive_sign_in_gis(&mut self, upload: bool) {
+        let client_id = google_client_id();
+        let state = match self_state_clone() {
+            Some(st) => st,
+            None => return,
+        };
+        let global = js_sys::global();
+        let google = match js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("google"))
+        {
+            Ok(v) => v,
+            Err(_) => {
+                self.sim.transfer_msg =
+                    "Google sign-in library not loaded yet — wait a moment and retry.".to_string();
+                self.scene_dirty = true;
+                return;
+            }
+        };
+        let accounts =
+            match js_sys::Reflect::get(&google, &wasm_bindgen::JsValue::from_str("accounts")) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+        let oauth2 =
+            match js_sys::Reflect::get(&accounts, &wasm_bindgen::JsValue::from_str("oauth2")) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+        let init_fn = match js_sys::Reflect::get(
+            &oauth2,
+            &wasm_bindgen::JsValue::from_str("initTokenClient"),
+        )
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        {
+            Some(f) => f,
+            None => {
+                self.sim.transfer_msg = "Google sign-in unavailable in this browser.".to_string();
+                self.scene_dirty = true;
+                return;
+            }
+        };
+        let cfg = js_sys::Object::new();
+        let set = |k: &str, v: &str| {
+            let _ = js_sys::Reflect::set(
+                &cfg,
+                &wasm_bindgen::JsValue::from_str(k),
+                &wasm_bindgen::JsValue::from_str(v),
+            );
+        };
+        set("client_id", &client_id);
+        set("scope", DRIVE_SCOPE);
+        // Ask for a refresh token document-side too (GIS returns one on
+        // first consent); callback stores tokens then continues the
+        // pending Drive action. `upload` rides the closure.
+        let cb = Closure::wrap(Box::new(move |resp: wasm_bindgen::JsValue| {
+            let access =
+                js_sys::Reflect::get(&resp, &wasm_bindgen::JsValue::from_str("access_token"))
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default();
+            let mut st = state.borrow_mut();
+            if access.trim().is_empty() {
+                st.sim.transfer_msg = "Google sign-in returned no token.".to_string();
+                st.scene_dirty = true;
+                return;
+            }
+            store_drive_tokens(&access, "", 3600);
+            st.sim.transfer_msg = "Signed in to Google. Continuing cloud transfer...".to_string();
+            st.scene_dirty = true;
+            st.drive_with_access_token(access, upload);
+        }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
+        let _ = js_sys::Reflect::set(
+            &cfg,
+            &wasm_bindgen::JsValue::from_str("callback"),
+            &cb.as_ref().clone(),
+        );
+        let client_v = match init_fn.call1(&oauth2, &cfg) {
+            Ok(v) => v,
+            Err(_) => {
+                self.sim.transfer_msg = "Google sign-in failed to start.".to_string();
+                self.scene_dirty = true;
+                return;
+            }
+        };
+        cb.forget(); // one-shot per click; game-lifetime leak intentional.
+        let req_fn = match js_sys::Reflect::get(
+            &client_v,
+            &wasm_bindgen::JsValue::from_str("requestAccessToken"),
+        )
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        {
+            Some(f) => f,
+            None => return,
+        };
+        let _ = req_fn.call1(&client_v, &js_sys::Object::new());
+    }
+
+    fn drive_with_access_token(&mut self, token: String, upload: bool) {
+        let state = match self_state_clone() {
+            Some(st) => st,
+            None => return,
+        };
+        let code = if upload {
+            match hs_core::encode_save_code(&self.sim.save) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.sim.transfer_msg = format!("Encode failed: {e}");
+                    self.scene_dirty = true;
+                    return;
+                }
+            }
+        } else {
+            String::new()
+        };
+        let list_url = format!(
+            "{DRIVE_FILES_URL}?spaces=appDataFolder&q={}&fields=files(id,name)",
+            url_encode_form(&drive_list_query())
+        );
+        let list_token = token.clone();
+        fetch_json(&list_url, "GET", list_token.trim(), None, move |result| {
+            let mut s = state.borrow_mut();
+            let found = match result {
+                Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| drive_find_save_file(&v)),
+                Err(e) => {
+                    s.sim.transfer_msg = format!("Google Drive lookup failed: {e}");
+                    s.scene_dirty = true;
+                    return;
+                }
+            };
+            if upload {
+                s.drive_upload_with_token(token, code, found);
+            } else {
+                match found {
+                    Some(id) => s.drive_download_with_token(token, id),
+                    None => {
+                        s.sim.transfer_msg =
+                            "No cloud save in your Google Drive app data yet. Cloud upload first."
+                                .to_string();
+                        s.scene_dirty = true;
+                    }
+                }
+            }
+        });
+    }
+
+    fn drive_upload_with_token(&mut self, token: String, code: String, existing: Option<String>) {
+        let state = match self_state_clone() {
+            Some(st) => st,
+            None => return,
+        };
+        let url = drive_upload_url(existing.as_deref());
+        let (method, ctype, body) = match &existing {
+            Some(_) => (
+                "PATCH",
+                "text/plain; charset=UTF-8".to_string(),
+                code.clone(),
+            ),
+            None => {
+                const BOUNDARY: &str = "hs_drive_boundary_42";
+                let meta = format!(r#"{{"name":"{DRIVE_SAVE_NAME}","parents":["appDataFolder"]}}"#);
+                let body = format!(
+                    "--{BOUNDARY}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{BOUNDARY}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{code}\r\n--{BOUNDARY}--\r\n"
+                );
+                (
+                    "POST",
+                    format!("multipart/related; boundary={BOUNDARY}"),
+                    body,
+                )
+            }
+        };
+        fetch_raw(&url, method, token.trim(), &ctype, body, move |result| {
+            let mut s = state.borrow_mut();
+            s.sim.transfer_msg = match result {
+                Ok(()) => "Cloud uploaded to Google Drive (hidden app data folder). Download anywhere signed in to the same Google account.".to_string(),
+                Err(e) => format!("Google Drive upload failed: {e}"),
+            };
+            s.scene_dirty = true;
+        });
+    }
+
+    fn drive_download_with_token(&mut self, token: String, file_id: String) {
+        let state = match self_state_clone() {
+            Some(st) => st,
+            None => return,
+        };
+        let url = format!("{DRIVE_FILES_URL}/{file_id}?alt=media");
+        fetch_text(&url, token.trim(), move |result| {
+            let mut s = state.borrow_mut();
+            match result {
+                Ok(text) => {
+                    let code = text.trim().to_string();
+                    drop(s);
+                    import_code_text(state, &code);
+                }
+                Err(e) => {
+                    s.sim.transfer_msg = format!("Google Drive download failed: {e}");
+                    s.scene_dirty = true;
+                }
+            }
+        });
+    }
+
+    fn cloud_upload_async(&mut self) {
+        self.drive_with_token(true);
+    }
+
+    fn cloud_download_async(&mut self) {
+        self.drive_with_token(false);
+    }
+}
+
 fn load_save() -> Save {
     let win = web_sys::window().unwrap();
     if let Some(storage) = win.local_storage().ok().flatten() {
@@ -143,6 +1206,9 @@ fn store_save(sim: &Sim) {
 impl State {
     fn apply(&mut self, a: UiAction) {
         self.scene_dirty = true; // cont686 H1
+        if self.transfer(&a) {
+            return;
+        }
         hs_render::apply_action(
             &mut self.sim,
             &mut self.panel,
@@ -199,7 +1265,7 @@ impl State {
         // with a plain putImageData fallback. ImageData construction still wraps
         // the full buffer - browsers copy it - so the win is compositing rows.)
         let t0 = if self.prof.on {
-            Some(std::time::Instant::now())
+            Some(perf_now_ms())
         } else {
             None
         };
@@ -248,7 +1314,7 @@ impl State {
         self.full_upload = false;
         self.fb.reset_dirty();
         if let Some(t) = t0 {
-            self.prof.upload_ms += t.elapsed().as_secs_f64() * 1000.0;
+            self.prof.upload_ms += perf_now_ms() - t;
             self.prof.uploads += 1;
         }
     }
@@ -289,6 +1355,7 @@ type RafClosure = Closure<dyn FnMut(f64)>;
 /// rAF loop and paint the first frame synchronously.
 #[wasm_bindgen(start)]
 pub fn start() {
+    console_error_panic_hook::set_once();
     let doc = web_sys::window().unwrap().document().unwrap();
     let canvas_el = doc.get_element_by_id("game").expect("#game canvas");
     let canvas: HtmlCanvasElement = canvas_el.dyn_into().unwrap();
@@ -304,7 +1371,7 @@ pub fn start() {
     let pack = AssetPack::load();
     let renderer = Renderer::new(&pack);
     let state = Rc::new(RefCell::new(State {
-        sim: Sim::new(load_save()),
+        sim: Sim::new_with_now(load_save(), wall_now_ms_js()),
         renderer,
         pack,
         fb: Framebuffer::new(),
@@ -332,6 +1399,7 @@ pub fn start() {
         canvas: canvas.clone(),
         ctx,
     }));
+    STATE_KEY.with(|c| *c.borrow_mut() = Some(state.clone()));
 
     // pointer events
     {
@@ -589,11 +1657,7 @@ pub fn start() {
                 let dt = ((ts - s.last) / 1000.0).min(0.25);
                 s.last = ts;
                 s.acc += dt;
-                let t0 = if s.prof.on {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
+                let t0 = if s.prof.on { Some(perf_now_ms()) } else { None };
                 let mut n = 0;
                 while s.acc >= STEP && n < 5 {
                     s.sim.tick();
@@ -601,7 +1665,7 @@ pub fn start() {
                     n += 1;
                 }
                 if let Some(t) = t0 {
-                    s.prof.tick_ms += t.elapsed().as_secs_f64() * 1000.0;
+                    s.prof.tick_ms += perf_now_ms() - t;
                     s.prof.ticks += n as u64;
                 }
                 if n >= 5 && s.acc >= STEP {
@@ -614,14 +1678,10 @@ pub fn start() {
                 }
                 s.prev_phase = s.sim.phase;
                 if s.dirty {
-                    let t0 = if s.prof.on {
-                        Some(std::time::Instant::now())
-                    } else {
-                        None
-                    };
+                    let t0 = if s.prof.on { Some(perf_now_ms()) } else { None };
                     store_save(&s.sim);
                     if let Some(t) = t0 {
-                        s.prof.save_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        s.prof.save_ms += perf_now_ms() - t;
                         s.prof.saves += 1;
                     }
                     s.dirty = false;
@@ -634,11 +1694,7 @@ pub fn start() {
                         s.full_upload = true;
                         s.rendered_panel = s.panel;
                     }
-                    let t0 = if s.prof.on {
-                        Some(std::time::Instant::now())
-                    } else {
-                        None
-                    };
+                    let t0 = if s.prof.on { Some(perf_now_ms()) } else { None };
                     let (panel, page) = (s.panel, s.page);
                     {
                         let State {
@@ -659,7 +1715,7 @@ pub fn start() {
                         s.scene_dirty = true;
                     } // cont472 parity + settling render
                     if let Some(t) = t0 {
-                        s.prof.render_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        s.prof.render_ms += perf_now_ms() - t;
                         s.prof.renders += 1;
                     }
                     // Hover cursor: pointer over any clickable zone (cont641 #9).

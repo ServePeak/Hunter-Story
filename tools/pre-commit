@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Pre-commit gate mirroring .github/workflows/ci.yml (fmt + clippy + tests),
+# so CI failures are caught locally before push. Install once:
+#   cp tools/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+# Bypass for a single commit: HS_SKIP_PRECOMMIT=1 git commit ...
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+[[ "${HS_SKIP_PRECOMMIT:-0}" == "1" ]] && { echo "pre-commit: skipped (HS_SKIP_PRECOMMIT=1)"; exit 0; }
+
+echo ">> pre-commit: cargo fmt --all --check"
+cargo fmt --all --check
+
+echo ">> pre-commit: clippy (native)"
+cargo clippy --release --all-targets -- -D warnings
+
+echo ">> pre-commit: clippy (wasm)"
+cargo clippy --release -p hs-web --target wasm32-unknown-unknown -- -D warnings
+
+echo ">> pre-commit: cargo test --release"
+cargo test --release
+
+echo "pre-commit: all checks passed"

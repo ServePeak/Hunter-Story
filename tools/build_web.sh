@@ -23,6 +23,15 @@ echo ">> wasm-bindgen -> $DIST"
 mkdir -p "$DIST"
 wasm-bindgen --target web --no-typescript --out-dir "$DIST" --out-name hs_web "$WASM"
 cp web/index.html "$DIST/index.html"
+# Stamp the Google OAuth Web client id (public identifier, not a secret)
+# into index.html; empty when HS_GOOGLE_CLIENT_ID is unset.
+python3 - "$DIST/index.html" <<'PYEOF'
+import os, sys
+path = sys.argv[1]
+cid = os.environ.get("HS_GOOGLE_CLIENT_ID", "").replace("\\", "").replace('"', "").strip()
+text = open(path).read()
+open(path, "w").write(text.replace("__HS_GOOGLE_CLIENT_ID_VALUE__", cid))
+PYEOF
 cp web/icon.png "$DIST/icon.png"
 echo "ok: $DIST ($(du -sh "$DIST" | cut -f1))"
 

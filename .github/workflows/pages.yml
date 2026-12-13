@@ -1,0 +1,53 @@
+name: Pages
+
+# Publishes the Web (wasm) build to GitHub Pages so the game is playable
+# in a browser at https://servepeak.github.io/Hunter-Story/
+#
+# Triggers:
+#   - every v* tag (same tags that autobuild the Release), so Pages
+#     always mirrors the latest tagged release
+#   - manual "Run workflow" from the Actions tab
+#
+# Uses the actions/deploy-pages action, which needs Pages source set to
+# "GitHub Actions" (Settings -> Pages). The build itself is the same
+# tools/build_web.sh used for the Release web zip.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build + deploy Web to GitHub Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-bindgen
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen
+      - name: Build dist/
+        env:
+          HS_GOOGLE_CLIENT_ID: ${{ vars.HS_GOOGLE_CLIENT_ID }}
+        run: tools/build_web.sh dist
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - id: deployment
+        uses: actions/deploy-pages@v4
