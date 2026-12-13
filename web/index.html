@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" type="image/png" href="icon.png">
+<title>HunterStory — Rust parity rebuild</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#14161c;color:#e8e8e2;font-family:system-ui,sans-serif}
+  .wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;box-sizing:border-box}
+  canvas{width:min(96vw,calc(96vh * 640 / 300));height:auto;image-rendering:pixelated;border:2px solid #dcb450;border-radius:4px;background:#fff;touch-action:none}
+  p.note{margin:0;font-size:13px;color:#9aa0ad;text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="game" width="640" height="300"></canvas>
+  <p class="note">HunterStory (SWF &rarr; Rust, same hs-core sim). Hold mouse to draw, release to fire. Keys Q W E A S D select skills, Shift+P quits to results, Space toggles 5-SP spends, ! deletes save.</p>
+</div>
+<script type="module">
+  import init from "./hs_web.js";
+  init();
+</script>
+</body>
+</html>

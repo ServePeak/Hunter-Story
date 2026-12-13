@@ -2114,9 +2114,9 @@ impl Sim {
         for i in 0..=self.save.sk.len().min(25) {
             self.save.sk[i] = 0.0;
         }
-        for i in 0..6 {
-            self.save.keyconfig[i] = 1.0;
-            self.save.keyconfigskno[i] = "00".to_string();
+        self.save.keyconfig.fill(1.0);
+        for name in &mut self.save.keyconfigskno {
+            *name = "00".to_string();
         }
         self.save.mprecov = 0.12;
         let mut i = 2.0;
@@ -2511,9 +2511,7 @@ impl Sim {
         self.save.lastmission83 = 0.0;
         self.save.valid83 = true;
         self.save.curmissions = self.save.alltotalmissions;
-        for i in 0..6 {
-            self.save.keyconfig[i] = 1.0;
-        }
+        self.save.keyconfig.fill(1.0);
         self.save.keyconfigskno[0] = "00".to_string(); // SWF verbatim: only slot1 name reset (cont413)
         self.phase = Phase::Menu;
     }
@@ -4249,8 +4247,8 @@ mod tests {
             lastver: 122.0,
             ..Default::default()
         };
-        for n in 1..=25 {
-            s.sk[n] = 7.0;
+        for v in s.sk.iter_mut().skip(1).take(25) {
+            *v = 7.0;
         }
         s.sk[1] = 7.0;
         assert_eq!(s.sk_damage(3), 7.0 * 16.0 + 115.0);

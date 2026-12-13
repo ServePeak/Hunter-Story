@@ -7675,3 +7675,91 @@ spec tag/AVM1 parsing, cross-checked against Ruffle `tag_code.rs`/`opcode.rs`.
   decode_probe. fill_probe/dirty_probe deleted (questions answered).
   Artifacts rebuilt: mac .app 7.9MB codesigned, win exe 9.7MB icon
   OK, apk 4.9MB signed/aligned (android_main T), web dist simd.
+- Continuation 953 (2026-12-12): MULTI-PLATFORM CI AUTOBUILD
+  (.github/workflows/release.yml + committed packaging templates).
+  Tag push v* -> six native-runner jobs (macOS Intel macos-13 +
+  ARM macos-latest, Windows MSVC windows-latest, Android
+  ubuntu+NDK27/aapt2, iOS device+sim macos-latest, Web wasm) ->
+  single GitHub Release; workflow_dispatch uploads artifacts only.
+  Packaging committed for the first time (previously /tmp-only):
+  android/AndroidManifest.xml + ic_launcher mipmaps (extracted from
+  hs-base.apk), packaging/macos/{Info.plist,AppIcon.icns} (from the
+  shipped .app), packaging/ios/{Info.plist,LaunchScreen.storyboard,
+  AppIcon.appiconset} (generated from the macOS 512px icon via
+  iconutil+Pillow), web/index.html. Scripts tools/build_{macos,
+  windows,apk,web,ios}.sh mirror exactly what CI runs.
+  VERIFIED LOCALLY (this Mac): build_macos.sh (8m28s cold, 12MB
+  .app, codesign OK), build_web.sh (4.4MB dist), build_apk.sh
+  (aapt2/badging identical to hs-base: io.hunterstory.game,
+  minSdk30/target35, icons+so present, apksigner OK),
+  build_windows.sh (MZ+PNG icon, assets staged). Four artifact
+  shapes byte-consistent with cont952 hand builds.
+  iOS: UNVERIFIED locally - no Xcode on this dev machine
+  (xcrun iphoneos SDK absent, cargo check for aarch64-apple-ios
+  fails in cc-rs on xcrun, cont77 standing). On GitHub macos
+  runners Xcode IS present so the full link runs there for the
+  first time; hs-app needs no main shim (winit 0.30 run_app()
+  calls UIApplicationMain itself). build_ios.sh is defensive:
+  fails loudly if the SDK is missing. Output is an unsigned
+  (ad-hoc) Payload zip - simulator-ready; device install needs
+  re-signing with a team, as documented in README.
+  Signing posture unchanged everywhere: macOS ad-hoc, Android
+  debug-key, Windows unsigned, iOS ad-hoc. No secrets required;
+  a Developer ID / Play keystore can be layered later via the
+  documented env vars.
+- Continuation 958 (2026-12-13): CI rust 1.100.0 fix (see commit
+  "fix clippy needless_range_loop"). keyconfig loops -> .fill(1.0).
+- Continuation 959 (2026-12-13): double-check audit (see commit
+  "audit fixes"). Second 1.100.0 loop fixed, workspace.package
+  inheritance, macos-15-intel runner, doc drift.
+- Continuation 960 (2026-12-13): release workflow first-run fixes
+  (run 49074256313: Windows OK, all other platform jobs failed fast,
+  Publish skipped => no Release). (1) tools/build_*.sh defaulted
+  CARGO_NET_OFFLINE=true - correct on the dev Mac (warm cache),
+  fatal on fresh runners ("no matching package named serde …
+  retry without --offline"). Default flipped to false (env still
+  overrides); build_pgo.sh keeps explicit true. (2) Android job:
+  android-actions/setup-android@v3 installs the removed "tools"
+  package on current cmdline-tools and exits 1 - replaced with
+  direct sdkmanager install (platforms;android-35, build-tools;
+  35.0.0, ndk;27.0.12077973) writing ANDROID_SDK_ROOT/ANDROID_NDK
+  to GITHUB_ENV for build_apk.sh. Windows job unaffected (inline
+  cargo build, already online) and was the sole success.
+- Continuation 961 (2026-12-13): release run follow-ups (run
+  49076001190: macOS intel+arm, Web, iOS-sim, Windows all SUCCESS
+  after the offline fix; Android + iOS-device still failed).
+  Android: sdkmanager not on PATH (exit 127) - workflow now resolves
+  $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager explicitly.
+  iOS-device: link fails on ___chkstk_darwin from mimalloc's C
+  object (built for iOS 26.5, linked at rustc's default 10.0);
+  iOS-sim links fine. build_ios.sh now exports
+  IPHONEOS_DEPLOYMENT_TARGET=$DEPLOY (15.0) before cargo so the
+  rustc link target matches actool/ibtool instead of rustc's 10.0
+  default. Publish still correctly skipped (needs all jobs).
+- Continuation 962 (2026-12-13): unified single-file packaging.
+  The pack is compiled into every binary (include_bytes!, embedded
+  fallback in AssetPack::load), so: Windows ships the bare
+  self-contained hs-app.exe (assets/ folder dropped - it was pure
+  duplication of embedded bytes); macOS .app drops the duplicated
+  Resources/assets/pack copy; Android artifact renamed
+  hunterstory.apk -> HunterStory.apk; Web (only multi-file
+  platform) zips dist/ into HunterStory-web.zip and ships only
+  the zip (loose html/js/wasm/icon files gone from the Release).
+  macOS/iOS zips remain unavoidable (apps are folders). Verified
+  locally: bare exe PE32+ w/ icon, web zip 2.7MB w/ 4 files,
+  embedded_pack_loads passes with no disk pack.
+- Continuation 963 (2026-12-13): corrected the release tag from
+  the erroneous `v1` to semver `v1.0.0`, including the README
+  release example. The previous `v1` release/tag were deleted
+  and `v1.0.0` was retagged at the same packaging commit; the
+  release workflow rebuilds and publishes the same seven assets.
+- Continuation 964 (2026-12-13): bundled all release-pipeline CI
+  commits (3a5d09f..fcb8b5e, 9 commits) into one commit
+  "CI, packaging, and release pipeline (bundled)" on 6b4f417 via
+  interactive-rebase squash. Tree verified byte-identical before
+  the push (2bb4a52a...); only this ledger note differs after.
+  The older ci.yml from 281ca11 ("shared shell kernels, helper
+  tests, GitHub CI") is unchanged - it is interleaved with
+  game-code commits and not part of the release-pipeline block.
+  master force-pushed; erroneous v1 tag/release deleted;
+  v1.0.0 tagged at the bundled commit.
