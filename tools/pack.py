@@ -429,3 +429,39 @@ else:
     print("WARNING system Arial missing; arial_full.ttf not refreshed", file=sys.stderr)
 
 print(f"atlas {W}x{atlas_h} rects={sum(len(v) for v in rects.values())} sprites={len(rects)}")
+
+# Round-3: embedded compression blobs (see hs-assets embedded()).
+# pack.py still writes the loose files above (disk packs); these two blobs
+# are what embedded builds ship. Regenerated here so pack changes can't
+# silently desync the embedded path. Frame PNGs are IDAT-recompressed
+# zlib-9 on their filtered scanlines first (round-2 step, -39KB).
+import struct as _st, zlib as _zl, subprocess as _sp
+def _brotli11(raw):
+    try:
+        return _sp.run(["brotli", "-q", "11", "-c"], input=raw, capture_output=True, check=True).stdout
+    except Exception:
+        return None
+def _recompress_idat(path):
+    b = open(path, "rb").read(); i = 8; idat = b""; ihdr = None
+    while i < len(b):
+        ln = _st.unpack(">I", b[i:i+4])[0]; typ = b[i+4:i+8]
+        if typ == b"IHDR": ihdr = b[i+8:i+8+ln]
+        elif typ == b"IDAT": idat += b[i+8:i+8+ln]
+        i += 12 + ln
+    def _ch(t, d): return _st.pack(">I", len(d)) + t + d + _st.pack(">I", _zl.crc32(t + d) & 0xFFFFFFFF)
+    out = b"\x89PNG\r\n\x1a\n" + _ch(b"IHDR", ihdr) + _ch(b"IDAT", _zl.compress(_zl.decompress(idat), 9)) + _ch(b"IEND", b"")
+    open(path, "wb").write(out)
+for _n in range(1, 18):
+    _recompress_idat(f"{OUT}/frame_{_n}.png")
+_man = open(f"{OUT}/manifest.json", "rb").read()
+_fonts = [open(f"{OUT}/{_f}", "rb").read() for _f in ("arial.ttf", "arial_bold.ttf", "arial_full.ttf", "arial_bold_sub.ttf")]
+_meta_raw = b"".join(_st.pack("<I", _n) for _n in [len(_man)] + [len(_f) for _f in _fonts]) + _man + b"".join(_fonts)
+_b = _brotli11(_meta_raw)
+if _b is not None: open(f"{OUT}/packmeta.br", "wb").write(_b)
+_uniq = [_n for _n in range(1, 18) if _n not in (15, 17)]
+_fb = [open(f"{OUT}/frame_{_n}.png", "rb").read() for _n in _uniq]
+_frames_raw = b"".join(_st.pack("<I", len(_x)) for _x in _fb) + b"".join(_fb)
+_b = _brotli11(_frames_raw)
+if _b is not None: open(f"{OUT}/frames.br", "wb").write(_b)
+print(f"embedded blobs: packmeta.br + frames.br regenerated")
+

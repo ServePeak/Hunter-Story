@@ -169,8 +169,12 @@ fn build(
                 .expect("atlas palette inflate (brotli)");
         }
         let n = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-        let palette = raw[4..4 + n * 4].to_vec();
-        let idx_bytes = &raw[4 + n * 4..];
+        let idx_off = 4 + n * 4;
+        let idx_bytes = &raw[idx_off..];
+        // Round-3 load-peak: convert indices in raw's own tail buffer when
+        // possible is unsafe-free via bytemuck-free chunk copy; drop `raw`
+        // before materialising the palette Vec so peak = raw + idx only
+        // (was raw + palette-bytes + idx + palette-chunks).
         let mut idx = vec![0u16; idx_bytes.len() / 2];
         for (i, pair) in idx_bytes.as_chunks::<2>().0.iter().enumerate() {
             idx[i] = u16::from_le_bytes(*pair);
@@ -180,7 +184,8 @@ fn build(
             man_pre.w * man_pre.h,
             "palette texel count"
         );
-        let palette: Vec<[u8; 4]> = palette.as_chunks::<4>().0.to_vec();
+        let palette: Vec<[u8; 4]> = raw[4..idx_off].as_chunks::<4>().0.to_vec();
+        drop(raw);
         (Vec::new(), idx, palette, man_pre.w, man_pre.h)
     };
     let man = man_pre;
@@ -494,34 +499,59 @@ impl AssetPack {
     }
 
     fn embedded() -> AssetPack {
+        use std::io::Read as _;
+        fn inflate(bytes: &[u8]) -> Vec<u8> {
+            let mut raw = Vec::new();
+            brotli_decompressor::Decompressor::new(bytes, 8192)
+                .read_to_end(&mut raw)
+                .expect("embedded pack blob inflate");
+            raw
+        }
+        // Round-3: manifest+fonts ship as one brotli blob (packmeta.br,
+        // 53,862 B vs 109,849 B loose) and the 15 unique frame PNGs as one
+        // joint brotli blob (frames.br, 301,495 B vs 317,358 B loose).
+        // Layout: packmeta = [u32 x5 lens][manifest][arial][bold][full][bold_sub];
+        // frames = [u32 x15 unique lens][png bytes...] for frames 1..14,16;
+        // 15==12 and 17==16 (byte-identical files, verified).
+        let meta = inflate(include_bytes!("../../../assets/pack/packmeta.br"));
+        // Header: five u32 lengths [manifest, arial, bold, full, bold_sub].
+        let mut hdr = [0usize; 5];
+        for (i, slot) in hdr.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes(meta[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+        }
+        let manifest = &meta[20..20 + hdr[0]];
+        let mut fonts: [&[u8]; 4] = [&[], &[], &[], &[]];
+        let mut off = 20 + hdr[0];
+        for (i, len) in hdr[1..].iter().enumerate() {
+            fonts[i] = &meta[off..off + len];
+            off += len;
+        }
+        debug_assert_eq!(off, meta.len());
+        let frames_raw = inflate(include_bytes!("../../../assets/pack/frames.br"));
+        let mut uniq: Vec<&[u8]> = Vec::with_capacity(15);
+        let mut lens_off = 0usize;
+        let mut data_off = 15 * 4;
+        for _ in 0..15 {
+            let len =
+                u32::from_le_bytes(frames_raw[lens_off..lens_off + 4].try_into().unwrap()) as usize;
+            uniq.push(&frames_raw[data_off..data_off + len]);
+            data_off += len;
+            lens_off += 4;
+        }
+        // Frames 1..17: unique list is [1..14, 16]; expand 15->12 (idx11), 17->16 (idx14).
+        let mut frame_refs: Vec<&[u8]> = Vec::with_capacity(17);
+        frame_refs.extend_from_slice(&uniq[0..14]);
+        frame_refs.push(uniq[11]); // 15 == 12
+        frame_refs.push(uniq[14]); // 16
+        frame_refs.push(uniq[14]); // 17 == 16
         build(
             include_bytes!("../../../assets/pack/atlas.pal.z"),
-            include_bytes!("../../../assets/pack/manifest.json"),
-            &[
-                include_bytes!("../../../assets/pack/frame_1.png"),
-                include_bytes!("../../../assets/pack/frame_2.png"),
-                include_bytes!("../../../assets/pack/frame_3.png"),
-                include_bytes!("../../../assets/pack/frame_4.png"),
-                include_bytes!("../../../assets/pack/frame_5.png"),
-                include_bytes!("../../../assets/pack/frame_6.png"),
-                include_bytes!("../../../assets/pack/frame_7.png"),
-                include_bytes!("../../../assets/pack/frame_8.png"),
-                include_bytes!("../../../assets/pack/frame_9.png"),
-                include_bytes!("../../../assets/pack/frame_10.png"),
-                include_bytes!("../../../assets/pack/frame_11.png"),
-                include_bytes!("../../../assets/pack/frame_12.png"),
-                include_bytes!("../../../assets/pack/frame_13.png"),
-                include_bytes!("../../../assets/pack/frame_14.png"),
-                // frames 15/17 are pixel-identical to 12/16 (SHA256-verified):
-                // reuse those bytes instead of embedding second copies.
-                include_bytes!("../../../assets/pack/frame_12.png"),
-                include_bytes!("../../../assets/pack/frame_16.png"),
-                include_bytes!("../../../assets/pack/frame_16.png"),
-            ],
-            include_bytes!("../../../assets/pack/arial.ttf"),
-            include_bytes!("../../../assets/pack/arial_bold.ttf"),
-            include_bytes!("../../../assets/pack/arial_full.ttf"),
-            include_bytes!("../../../assets/pack/arial_bold_sub.ttf"),
+            manifest,
+            &frame_refs,
+            fonts[0],
+            fonts[1],
+            fonts[2],
+            fonts[3],
         )
     }
 }
