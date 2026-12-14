@@ -23,5 +23,11 @@ analysis/hunter.xml
 analysis/svg_frames/
 
 # Owner docs are local-only (removed from tracking 2026-12-13)
-docs/
+# (docs/BUILDING|RELEASING|SAVE_TRANSFER|DEVELOPMENT.md are tracked —
+# public docs moved out of README; other docs/ files stay local-only)
+docs/*
+!docs/BUILDING.md
+!docs/RELEASING.md
+!docs/SAVE_TRANSFER.md
+!docs/DEVELOPMENT.md
 AGENTS.md

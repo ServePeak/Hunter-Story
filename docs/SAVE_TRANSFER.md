@@ -1,0 +1,53 @@
+# Save transfer
+
+## Save transfer (local file / copy-paste code / free cloud)
+
+Your progress lives in `hunterstory_save.json` (desktop/mobile) or
+browser `localStorage` (web). To move it between devices, open
+**Options → Save transfer** in-game:
+
+- **Export code / Import code** — a single-line `HS1.…` code
+  (compressed + checksummed save). Copy it, paste it on any other
+  build, import. Truncated/corrupted codes are rejected cleanly.
+- **Export file / Import file** — plain `hunterstory_save.json`
+  (download / file-picker on web; save dialog on desktop).
+- **Cloud upload / download** — free, no server to run: stores the
+  `HS1.…` code in the hidden **app-data folder of your own Google
+  Drive** (scope `drive.appdata`; invisible in Drive UI, only this
+  app can read it). Any Google account works, on every platform.
+  One-time setup: create a Google Cloud **OAuth 2.0 Web client**:
+  APIs & Services → Credentials → OAuth client ID → Web application,
+  enable the Drive API, add your origins/redirects
+  (`https://servepeak.github.io` / `http://127.0.0.1` for desktop).
+  Then either (a) the publisher sets repo variable
+  `HS_GOOGLE_CLIENT_ID` so the web build signs in with one click, or
+  (b) each player pastes `GOOGLE_CLIENT <your-client-id>…` as the
+  first line via Import code. Desktop then opens your browser for
+  loopback + PKCE sign-in; web uses Google Identity Services. On
+  Android/iOS paste `GOOGLE_CLIENT <id>` plus a `TOKEN <access-token>`
+  (or `REFRESH <token>`) line via Import code. Native shells also
+  accept `HS_GOOGLE_CLIENT_ID` / `HS_GOOGLE_ACCESS_TOKEN` /
+  `HS_GOOGLE_REFRESH_TOKEN` env vars or a `hunterstory_cloud.json`
+  beside the save file. The Drive app-data folder only ever holds
+  your `HS1.…` code text.
+
+Built-in OAuth clients: **iOS** (`678024842729-kat6j21j03ekekihvq5g10nmmmphh14c…`) and
+**Desktop** (`678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv…`)
+clients are built into the app as defaults; the **Android**
+  client (`678024842729-it3esct4i4rcmdgtcubbo06rv8ak7bna…`) is
+pasted via `GOOGLE_CLIENT` line on Android for now.
+Desktop builds have a built-in Desktop-app client id, so first
+  Cloud upload just opens your browser (no setup).
+
+**iOS/Android clients:** create additional OAuth clients in the
+  same Cloud project — iOS: application type **`iOS`**, Bundle ID
+  **`com.servepeak.hunterstory`**; Android: application type **`Android`**,
+package name **`com.servepeak.hunterstory`** plus the **SHA-1 fingerprint
+of your signing key** (debug keystore default:
+`BA:E2:B8:22:61:CC:13:C5:B2:4D:12:E7:6C:E5:0C:5B:AA:58:3C:68`).
+Paste that platform's `GOOGLE_CLIENT <id>` + `TOKEN`/`REFRESH` lines
+  via Import code on the device — mobile shells have no in-app
+  browser sign-in yet.
+
+Importing always replaces the current save (the confirmation line
+shows the imported level/mesos afterwards).

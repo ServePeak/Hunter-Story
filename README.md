@@ -1,185 +1,90 @@
-# HunterStory — Rust rebuild
+# HunterStory — v1.1.2
 
-A byte-exact 1:1 rebuild of the Flash AS2 game `hunterstory.swf`
-(640×300 stage, 30 fps, AVM1) in Rust: deterministic fixed-step sim,
-CPU software renderer producing identical framebuffer bytes, and
-winit/wgpu + wasm + Android shells over the shared core.
+**▶ Play in your browser:** <https://servepeak.github.io/Hunter-Story/>
 
-## Status
+**⬇ Download the latest release:** [ServePeak/Hunter-Story releases](https://github.com/ServePeak/Hunter-Story/releases/latest) — macOS (Intel+ARM), Windows, Android, iOS, Web
 
-- **105 tests green**, 25 reference frame hashes byte-identical
-  through every optimization round (canonical history kept locally in the owner's notes).
-- Ships for macOS (Intel+ARM), Windows, Android, Web, and iOS (CI link via Xcode on GitHub runners; local link still needs Xcode).
-- Performance: menu/combat renders ~1–2 ms on a 2018 laptop CPU,
-  sim tick ~0.1 µs, idle = 0 renders/s (render gating), resident
-  ~65–100 MiB. Full measured history is kept in the owner's local notes.
+**Original game:** [Hunter Story on Kongregate](https://www.kongregate.com/en/games/crovy/hunter-story) by [Crovy](https://www.kongregate.com/en/games/crovy/hunter-story)
 
-## Building
+## Overview
 
-```bash
-cargo build --release            # macOS/Linux desktop (HunterStory)
-cargo test --release             # 105 tests
-cargo run --release -p hs-render --example profile_bench   # benchmarks
-cargo run --release -p hs-render --example profile_ab -- panels  # paired A/B
-```
-PGO (profile-guided) builds: `tools/build_pgo.sh [target]` runs the
-instrument → train → merge → rebuild cycle (needs
-`rustup component add llvm-tools` for a version-matched
-`llvm-profdata`). Measured ~7% median faster (badges −20%, static
-−8%, combat −9%) with identical framebuffer bytes.
+HunterStory is a Flash game from Kongregate. Someone (Crovy) made
+it, people played it, Flash died, and the game stopped working
+anywhere except through emulation. This is a rewrite of it in Rust
+from scratch, based on the original `.swf` file.
 
-Cross-targets (linker names must be on `PATH`; see
-`.cargo/config.toml` comments for env overrides):
+The result plays the same as the original — same missions, same
+bows, same numbers. We even kept the bugs, because fixing them
+would change how the game feels. If you open the original and this
+side by side, the frames match byte for byte.
 
-```bash
-cargo build --release -p hs-app --target x86_64-pc-windows-gnu   # Windows .exe
-cargo build --release -p hs-mobile --target aarch64-linux-android # Android .so
-cargo build --release -p hs-web --target wasm32-unknown-unknown  # Web wasm
-cargo check -p hs-app --target aarch64-apple-ios                 # iOS (check only)
-```
+What's new compared to the original:
 
-Packaged builds (all six platforms) are scripted in `tools/build_*.sh`:
+- You can run it as a proper app on macOS, Windows, Android, and
+  iOS now, not just in a browser through Kongregate. Everything
+  the game needs is packed into the one download.
+- The window can be bigger than 640×300. The default is 640×300,
+  same as always, but you can pick 1x, 2x, or let it fill the
+  window under Options → More Options.
+- Your save isn't stuck in one browser anymore. You can copy it
+  out as a code or a file, or put it in your Google Drive
+  ([how that works](docs/SAVE_TRANSFER.md)).
 
-```bash
-tools/build_macos.sh [x86_64|aarch64-apple-darwin]   # HunterStory.app
-tools/build_windows.sh                               # single self-contained .exe (GNU)
-tools/build_apk.sh                                   # debug-signed .apk (aarch64)
-tools/build_web.sh                                   # dist/ wasm bundle
-tools/build_ios.sh                               # unsigned iOS device Payload zip (needs Xcode)
-```
+Frames have to match the original exactly before we ship anything
+— 25 reference frames are hashed and compared, along with 105
+tests. That part isn't negotiable.
 
-## Releases (CI autobuild)
+## System requirements
 
-Pushing a `v*` tag builds every platform on GitHub Actions and attaches
-all of them to a single GitHub Release:
-
-```bash
-git tag v1.0.1 && git push origin v1.0.1
-```
-
-Every platform ships exactly one self-contained file (the asset pack is
-compiled into each binary via `include_bytes!`):
-
-| Artifact | Job | Notes |
+|  | Minimum | Recommended |
 |---|---|---|
-| `HunterStory-macOS-intel.zip` / `-arm.zip` | `macos-15-intel` / `macos-latest` | ad-hoc codesigned `.app` (zip = the bundle folder) |
-| `HunterStory.exe` | `windows-latest` (MSVC) | single exe, no assets folder |
-| `HunterStory.apk` | `ubuntu-latest` | debug-signed sideload APK (aarch64) |
-| `HunterStory-ios.zip` | `macos-latest` | unsigned device Payload zip; re-sign with your team for a device |
-| `HunterStory-web.zip` | `ubuntu-latest` | the one multi-file bundle (html+js+wasm); unzip and serve |
+| **OS** | Any | A bigger window, for showing off |
+| **Processor** | Sure | Very fast processor |
+| **Memory** | 1 MB RAM | 999 GB RAM, just in case |
+| **Graphics** | you'll need a screen | Special Graphics Card That Makes 640x300 Look Like AAAA |
+| **Storage** | 80 MB available space (it's the whole game) | 80 MB available space |
+| **Sound Card** | a speaker or headphones, probably | Sound Card That Makes The Music Sound Like A Live Orchestra Even Though It's Not |
+| **Network** | no | Airplane mode, unbothered |
+| **Additional Notes** | in theory, if your computer can run a web browser, it can run HunterStory | — |
 
-macOS/iOS zips are unavoidable: those platforms' apps are *folders*
-(`.app` bundles / `Payload/*.app`), so the zip is the single download.
-
-### Development pre-commit checks
-
-The hook is tracked in `.githooks/` (mirrors CI: fmt + clippy
-native/wasm + tests). Activate it once per clone:
-
-```bash
-git config core.hooksPath .githooks
-```
-
-Bypass a single commit with `HS_SKIP_PRECOMMIT=1 git commit …`.
-
-### Save transfer (local file / copy-paste code / free cloud)
-
-Your progress lives in `hunterstory_save.json` (desktop/mobile) or
-browser `localStorage` (web). To move it between devices, open
-**Options → Save transfer** in-game:
-
-- **Export code / Import code** — a single-line `HS1.…` code
-  (compressed + checksummed save). Copy it, paste it on any other
-  build, import. Truncated/corrupted codes are rejected cleanly.
-- **Export file / Import file** — plain `hunterstory_save.json`
-  (download / file-picker on web; save dialog on desktop).
-- **Cloud upload / download** — free, no server to run: stores the
-  `HS1.…` code in the hidden **app-data folder of your own Google
-  Drive** (scope `drive.appdata`; invisible in Drive UI, only this
-  app can read it). Any Google account works, on every platform.
-  One-time setup: create a Google Cloud **OAuth 2.0 Web client**:
-  APIs & Services → Credentials → OAuth client ID → Web application,
-  enable the Drive API, add your origins/redirects
-  (`https://servepeak.github.io` / `http://127.0.0.1` for desktop).
-  Then either (a) the publisher sets repo variable
-  `HS_GOOGLE_CLIENT_ID` so the web build signs in with one click, or
-  (b) each player pastes `GOOGLE_CLIENT <your-client-id>…` as the
-  first line via Import code. Desktop then opens your browser for
-  loopback + PKCE sign-in; web uses Google Identity Services. On
-  Android/iOS paste `GOOGLE_CLIENT <id>` plus a `TOKEN <access-token>`
-  (or `REFRESH <token>`) line via Import code. Native shells also
-  accept `HS_GOOGLE_CLIENT_ID` / `HS_GOOGLE_ACCESS_TOKEN` /
-  `HS_GOOGLE_REFRESH_TOKEN` env vars or a `hunterstory_cloud.json`
-  beside the save file. The Drive app-data folder only ever holds
-  your `HS1.…` code text.
-**iOS** (`678024842729-kat6j21j03ekekihvq5g10nmmmphh14c…`) and
-  **Desktop** (`678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv…`)
-  clients are built into the app as defaults; the **Android**
-  client (`678024842729-it3esct4i4rcmdgtcubbo06rv8ak7bna…`) is
-  pasted via `GOOGLE_CLIENT` line on Android for now.
-    Desktop builds have a built-in Desktop-app client id, so first
-  Cloud upload just opens your browser (no setup).
-  **iOS/Android clients:** create additional OAuth clients in the
-  same Cloud project — iOS: application type **`iOS`**, Bundle ID
-  **`com.servepeak.hunterstory`**; Android: application type **`Android`**,
-  package name **`com.servepeak.hunterstory`** plus the **SHA-1 fingerprint
-  of your signing key** (debug keystore default:
-  `BA:E2:B8:22:61:CC:13:C5:B2:4D:12:E7:6C:E5:0C:5B:AA:58:3C:68`).
-  Paste that platform's `GOOGLE_CLIENT <id>` + `TOKEN`/`REFRESH` lines
-  via Import code on the device — mobile shells have no in-app
-  browser sign-in yet.
-
-Importing always replaces the current save (the confirmation line
-shows the imported level/mesos afterwards).
-
-### Play in your browser (GitHub Pages)
-
-The Web build is also published to GitHub Pages automatically (see
-`.github/workflows/pages.yml`): every `v*` tag and every manual
-"Run workflow" rebuilds `dist/` and deploys it to
-**https://servepeak.github.io/Hunter-Story/**, so the playable build
-always mirrors the latest tagged Release. No action is needed beyond
-pushing a tag.
-
-Manual runs (Actions tab → Release → Run workflow) upload the same files
-as workflow artifacts without creating a Release. The existing `ci.yml`
-(fmt/clippy/tests on every push/PR) is unchanged.
-
-## Repository layout
+## Structure
 
 | Path | Contents |
 |---|---|
-| `crates/hs-core` | Deterministic 30 Hz `Sim`, `Save`, data tables, monster masks |
-| `crates/hs-assets` | `AssetPack`: atlas + manifest + frames + fonts (dense SpriteId table) |
-| `crates/hs-render` | CPU renderer to a 640×300 RGBA framebuffer + click zones; `ab_glyph` text |
-| `crates/hs-app` | winit + wgpu desktop/Android/iOS shell |
-| `crates/hs-web` | wasm-bindgen + canvas2d shell |
-| `crates/hs-mobile` | Android/iOS cdylib shim (`pub use hs_app::*`) |
-| `assets/pack` | Shipped pack: atlas, 17 frame backgrounds, font subsets |
-| `analysis/` | FFDec ground-truth exports (pools/inventory tracked; hunter.xml + sprite/script dumps gitignored, regenerable via `tools/fetch_ffdec.sh`) |
-| `tools/` | `pack.py` (atlas), `gen_data.py`, `gen_masks.py`, `fidelity_audit.py`, `fetch_ffdec.sh` |
+| `crates/hs-core` | The game itself: 30 fps sim, save file, weapons/missions/badges data, monster hitboxes |
+| `crates/hs-assets` | Loads the art pack: sprite atlas, backgrounds, fonts |
+| `crates/hs-render` | Draws a frame to a 640×300 image, and tracks what's clickable |
+| `crates/hs-app` | Desktop/Android/iOS app (window, GPU blit, input) |
+| `crates/hs-web` | Browser version (canvas) |
+| `crates/hs-mobile` | Android/iOS library shim — just re-exports `hs-app` |
+| `assets/pack` | The art that ships with the game: atlas, 17 backgrounds, fonts |
+| `analysis/` | Stuff pulled out of the original `.swf` to rebuild from (some of it is regenerated by `tools/fetch_ffdec.sh`) |
+| `tools/` | Scripts for building each platform and regenerating data/art |
+| `docs/` | Longer docs, linked below |
 
-## Regenerating assets
-
-Asset generation is deterministic (verified byte-identical regen
-for the data/mask generators and the FFDec dump):
+## How to build
 
 ```bash
-tools/fetch_ffdec.sh        # optional: FFDec toolchain + dumps (gitignored; regenerates analysis/ffdec_*/scripts)
-python3 tools/gen_data.py   # -> crates/hs-core/src/data_generated.rs
-python3 tools/gen_masks.py  # -> crates/hs-core/src/monster_masks.bin
-python3 tools/pack.py       # -> assets/pack/ (needs /tmp/ffdec_frames_svg/*.clean.png)
+cargo build --release   # desktop build (macOS/Linux)
+cargo run --release     # play it
+cargo test --release    # run the tests
 ```
 
-## Fidelity philosophy
+Building for other platforms, release builds, benchmarks, and
+regenerating the art/data from the original file are all covered
+in the docs: [BUILDING](docs/BUILDING.md) ·
+[DEVELOPMENT](docs/DEVELOPMENT.md) · [RELEASING](docs/RELEASING.md).
+Release notes are in the [CHANGELOG](CHANGELOG.md), and
+[moving your save between devices](docs/SAVE_TRANSFER.md) has its
+own page.
 
-Pixel/behaviour parity with the SWF player — including its bugs —
-outranks speed. Every optimization is gated on
-bit-identical framebuffer bytes (25 reference hashes) plus the
-full test suite.
+## Credits
+
+The original Hunter Story is by [Crovy](https://www.kongregate.com/en/games/crovy/hunter-story) on Kongregate — go play it there, it still works. This rewrite is published by [ServePeak](https://github.com/ServePeak).
 
 ## License
 
-MIT (see `LICENSE`). The game `hunterstory.swf` and derived art
-remain subject to their original terms; this repository is a
-clean-room behavioral rebuild for preservation/research.
+MIT, see [`LICENSE`](LICENSE). The original game and its art
+belong to their original owners and are still under their terms —
+this is a fan rebuild for preservation, not a free copy of
+someone else's work.
