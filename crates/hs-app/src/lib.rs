@@ -207,6 +207,17 @@ struct App {
     // cont789 NEW-29a: last hover fingerprint; CursorMoved dirties only on change.
     hover_fp: Option<UiAction>,
     dirty_save: bool,
+    // Cloud transfer runs on a detached worker thread (sign-in wait +
+    // token exchange + Drive HTTP): the event-loop thread must never
+    // block on it — closing the browser tab mid-sign-in used to freeze
+    // the window for the full 180 s wait (Windows "Not responding").
+    cloud_rx: Option<std::sync::mpsc::Receiver<CloudEvent>>,
+    // Set by the loop thread to abort the in-flight cloud job (user
+    // clicked a cloud button again after closing the browser tab).
+    // The worker polls it during the sign-in wait and between HTTP
+    // steps, so retry clicks take effect within ~10 ms instead of
+    // being swallowed for the remainder of the 180 s wait.
+    cloud_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -425,7 +436,7 @@ fn google_token_request(form: &[(&str, &str)]) -> Result<serde_json::Value, Stri
         .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().build());
+    let agent = ureq::Agent::new_with_config(cloud_http_config());
     let resp = agent
         .post(GOOGLE_TOKEN_URL)
         .content_type("application/x-www-form-urlencoded")
@@ -451,7 +462,10 @@ fn store_token_response(cfg: &mut CloudConfig, v: &serde_json::Value) {
 
 /// A currently usable access token: stored one if fresh, else refreshed,
 /// else interactive sign-in (desktop loopback), else a clear error.
-fn ensure_access_token(cfg: &mut CloudConfig) -> Result<String, String> {
+fn ensure_access_token(
+    cfg: &mut CloudConfig,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
     let now = now_epoch_secs();
     if !cfg.access_token.is_empty() && cfg.access_expires_at > now + 60 {
         return Ok(cfg.access_token.clone());
@@ -476,7 +490,10 @@ fn ensure_access_token(cfg: &mut CloudConfig) -> Result<String, String> {
         return Ok(cfg.access_token.clone());
     }
     if !cfg.client_id.is_empty() {
-        google_sign_in_desktop(cfg)?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Google sign-in cancelled.".into());
+        }
+        google_sign_in_desktop(cfg, cancel)?;
         save_cloud_config(cfg);
         return Ok(cfg.access_token.clone());
     }
@@ -485,16 +502,39 @@ fn ensure_access_token(cfg: &mut CloudConfig) -> Result<String, String> {
 
 #[cfg(target_os = "macos")]
 fn open_browser(url: &str) -> std::io::Result<std::process::Child> {
-    std::process::Command::new("open").arg(url).spawn()
+    // Detached + stdio nulled: `open` is a GUI tool, but never inherit
+    // (or allocate) a console/terminal for it.
+    std::process::Command::new("open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
 }
 #[cfg(target_os = "linux")]
 fn open_browser(url: &str) -> std::io::Result<std::process::Child> {
-    std::process::Command::new("xdg-open").arg(url).spawn()
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
 }
 #[cfg(target_os = "windows")]
 fn open_browser(url: &str) -> std::io::Result<std::process::Child> {
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
+    // ShellExecuteW via rundll32: opens the default browser with the URL
+    // intact. The previous `cmd /C start <url>` was doubly broken: cmd
+    // splits the URL at every '&' (truncating all OAuth params after
+    // client_id -> Google "Required parameter is missing:
+    // response_type"), and spawning a console app from our GUI-subsystem
+    // process allocates a visible CLI window. rundll32 avoids both.
+    // (url is a build-time constant shape: https + encoded params, no
+    // embedded quotes.)
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -505,15 +545,49 @@ fn open_browser(_url: &str) -> std::io::Result<std::process::Child> {
     ))
 }
 
+/// Poll `listener.accept()` until one connection arrives or `timeout`
+/// elapses. Extracted from google_sign_in_desktop so the timeout path
+/// (browser tab closed mid-sign-in) is unit-testable without a browser.
+#[cfg(not(target_os = "android"))]
+fn wait_for_callback(
+    listener: &std::net::TcpListener,
+    timeout: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<std::net::TcpStream, String> {
+    use std::time::{Duration, Instant};
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("loopback configure failed: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => return Ok(stream),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("Google sign-in cancelled.".into());
+                }
+                if Instant::now() >= deadline {
+                    return Err("Google sign-in timed out waiting for the browser callback.".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("loopback accept failed: {e}")),
+        }
+    }
+}
+
 /// Desktop OAuth: loopback redirect + PKCE (S256), installed-app client.
 /// Opens the system browser, waits (blocking transfer action) for the
 /// callback on 127.0.0.1:<ephemeral>, then exchanges the code.
 #[cfg(not(target_os = "android"))]
-fn google_sign_in_desktop(cfg: &mut CloudConfig) -> Result<(), String> {
+fn google_sign_in_desktop(
+    cfg: &mut CloudConfig,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
     use sha2::Digest as _;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let verifier = {
         let mut seed: Vec<u8> = Vec::new();
@@ -542,6 +616,7 @@ fn google_sign_in_desktop(cfg: &mut CloudConfig) -> Result<(), String> {
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("loopback bind failed: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/");
+    let _ = port; // (port is inside redirect_uri; kept for the wait helper below)
     let auth_url = format!(
         "{GOOGLE_AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={challenge}&code_challenge_method=S256",
         url_encode(&cfg.client_id),
@@ -552,23 +627,9 @@ fn google_sign_in_desktop(cfg: &mut CloudConfig) -> Result<(), String> {
         .map_err(|e| format!("could not open browser ({e}); sign in at: {auth_url}"))?;
 
     // Wait for the single callback request (poll: TcpListener has no
-    // accept timeout on stable).
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("loopback configure failed: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let mut stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err("Google sign-in timed out waiting for the browser callback.".into());
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(format!("loopback accept failed: {e}")),
-        }
-    };
+    // accept timeout on stable). Runs on the cloud worker thread, so
+    // expiry here (tab closed) is a clean error, never a frozen window.
+    let mut stream = wait_for_callback(&listener, Duration::from_secs(180), cancel)?;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut buf = [0u8; 8192];
@@ -621,12 +682,15 @@ fn google_sign_in_desktop(cfg: &mut CloudConfig) -> Result<(), String> {
 }
 
 #[cfg(target_os = "android")]
-fn google_sign_in_desktop(_cfg: &mut CloudConfig) -> Result<(), String> {
+fn google_sign_in_desktop(
+    _cfg: &mut CloudConfig,
+    _cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
     Err("Browser sign-in is available on desktop/web. On Android paste 'GOOGLE_CLIENT <id>' + 'TOKEN <access-token>' setup lines via Import code (see README).".into())
 }
 
 fn drive_find_file(token: &str) -> Result<Option<String>, String> {
-    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().build());
+    let agent = ureq::Agent::new_with_config(cloud_http_config());
     let url = format!(
         "{DRIVE_FILES_URL}?spaces=appDataFolder&q={}&fields=files(id,name)",
         url_encode(&drive_list_query())
@@ -644,10 +708,61 @@ fn drive_find_file(token: &str) -> Result<Option<String>, String> {
     Ok(drive_find_save_file(&v))
 }
 
-fn drive_cloud_upload(cfg: &mut CloudConfig, code: &str) -> Result<(), String> {
-    let token = ensure_access_token(cfg)?;
+/// Shared ureq config for cloud HTTP: bounded so a dead connection can
+/// never hang the cloud worker (or, historically, the event loop).
+fn cloud_http_config() -> ureq::config::Config {
+    ureq::config::Config::builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+}
+
+/// Progress/final events from the cloud worker thread. The event-loop
+/// thread polls `cloud_rx` in `about_to_wait` and applies them there
+/// (all Sim mutation stays on the loop thread).
+enum CloudEvent {
+    /// Informational status (e.g. browser opened, waiting for sign-in).
+    Progress(String),
+    /// Upload finished (Ok) or failed (Err message).
+    Uploaded(Result<(), String>),
+    /// Download finished: Ok(HS1 code text) to import, or Err message.
+    Downloaded(Result<String, String>),
+}
+
+/// Spawn the cloud job on a detached thread and return its receiver.
+/// The worker owns an isolated CloudConfig copy; token persistence
+/// happens inside ensure_access_token via save_cloud_config.
+fn spawn_cloud_worker<F>(
+    job: F,
+) -> (
+    std::sync::mpsc::Receiver<CloudEvent>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+)
+where
+    F: FnOnce(&std::sync::mpsc::Sender<CloudEvent>, &std::sync::atomic::AtomicBool)
+        + Send
+        + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel::<CloudEvent>();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel2 = cancel.clone();
+    std::thread::Builder::new()
+        .name("hs-cloud".into())
+        .spawn(move || job(&tx, &cancel2))
+        .ok();
+    (rx, cancel)
+}
+
+fn drive_cloud_upload(
+    cfg: &mut CloudConfig,
+    code: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    let token = ensure_access_token(cfg, cancel)?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Google sign-in cancelled.".into());
+    }
     let existing = drive_find_file(&token)?;
-    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().build());
+    let agent = ureq::Agent::new_with_config(cloud_http_config());
     let auth = format!("Bearer {token}");
     let (url, body, ctype) = match &existing {
         Some(id) => (
@@ -677,12 +792,18 @@ fn drive_cloud_upload(cfg: &mut CloudConfig, code: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn drive_cloud_download(cfg: &mut CloudConfig) -> Result<String, String> {
-    let token = ensure_access_token(cfg)?;
+fn drive_cloud_download(
+    cfg: &mut CloudConfig,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    let token = ensure_access_token(cfg, cancel)?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Google sign-in cancelled.".into());
+    }
     let id = drive_find_file(&token)?.ok_or_else(|| {
         "No cloud save in your Google Drive app data yet. Cloud upload first.".to_string()
     })?;
-    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().build());
+    let agent = ureq::Agent::new_with_config(cloud_http_config());
     let url = format!("{DRIVE_FILES_URL}/{id}?alt=media");
     let resp = agent
         .get(&url)
@@ -849,31 +970,86 @@ impl App {
                 true
             }
             UiAction::CloudUpload => {
-                let mut cfg = load_cloud_config();
-                match hs_core::encode_save_code(&self.sim.save) {
-                    Ok(code) => match drive_cloud_upload(&mut cfg, &code) {
-                        Ok(()) => {
-                            self.sim.transfer_msg = "Cloud uploaded to Google Drive (hidden app data folder). Download anywhere signed in to the same Google account.".to_string();
+                // Non-blocking: sign-in wait + HTTP run on a worker
+                // thread (closing the browser tab must never freeze
+                // the game window). See CloudEvent / poll_cloud.
+                // A click while busy cancels the in-flight job and
+                // starts a fresh one: closing the browser tab is
+                // invisible to the loopback listener, so without this
+                // the retry click would be swallowed until the 180 s
+                // timeout ("click lost after closing the tab").
+                if let Some(c) = &self.cloud_cancel {
+                    c.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.sim.transfer_msg =
+                        "Cancelled previous sign-in; retrying upload...".to_string();
+                    self.cloud_rx = None;
+                    self.cloud_cancel = None;
+                }
+                {
+                    match hs_core::encode_save_code(&self.sim.save) {
+                        Ok(code) => {
+                            let needs_signin = {
+                                let cfg = load_cloud_config();
+                                cfg.access_token.is_empty() && cfg.refresh_token.is_empty()
+                            };
+                            self.sim.transfer_msg = if needs_signin {
+                                "Opening browser for Google sign-in — finish sign-in there, then return. Click the cloud button again to cancel and retry (game stays responsive)."
+                                    .to_string()
+                            } else {
+                                "Uploading to Google Drive...".to_string()
+                            };
+                            let (rx, cancel) = spawn_cloud_worker(move |tx, cancel| {
+                                let mut cfg = load_cloud_config();
+                                if needs_signin {
+                                    let _ = tx.send(CloudEvent::Progress(
+                                        "Waiting for Google sign-in in your browser (click Cloud upload again to cancel and retry)..."
+                                            .to_string(),
+                                    ));
+                                }
+                                let r = drive_cloud_upload(&mut cfg, &code, cancel);
+                                let _ = tx.send(CloudEvent::Uploaded(r));
+                            });
+                            self.cloud_rx = Some(rx);
+                            self.cloud_cancel = Some(cancel);
                         }
-                        Err(e) => self.sim.transfer_msg = e,
-                    },
-                    Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                        Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                    }
                 }
                 self.scene_dirty = true;
                 true
             }
             UiAction::CloudDownload => {
-                let mut cfg = load_cloud_config();
-                match drive_cloud_download(&mut cfg) {
-                    Ok(code) => match hs_core::decode_save_code(&code) {
-                        Ok(save) => {
-                            self.sim.apply_imported_save(save);
-                            self.dirty_save = true;
-                            store_save(&self.sim);
+                if let Some(c) = &self.cloud_cancel {
+                    c.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.sim.transfer_msg =
+                        "Cancelled previous sign-in; retrying download...".to_string();
+                    self.cloud_rx = None;
+                    self.cloud_cancel = None;
+                }
+                {
+                    let needs_signin = {
+                        let cfg = load_cloud_config();
+                        cfg.access_token.is_empty() && cfg.refresh_token.is_empty()
+                    };
+                    self.sim.transfer_msg = if needs_signin {
+                        "Opening browser for Google sign-in — finish sign-in there, then return. Click the cloud button again to cancel and retry (game stays responsive)."
+                            .to_string()
+                    } else {
+                        "Downloading from Google Drive...".to_string()
+                    };
+                    let (rx, cancel) = spawn_cloud_worker(move |tx, cancel| {
+                        let mut cfg = load_cloud_config();
+                        if needs_signin {
+                            let _ = tx.send(CloudEvent::Progress(
+                                "Waiting for Google sign-in in your browser (click Cloud download again to cancel and retry)..."
+                                    .to_string(),
+                            ));
                         }
-                        Err(e) => self.sim.transfer_msg = format!("Cloud import failed: {e}"),
-                    },
-                    Err(e) => self.sim.transfer_msg = e,
+                        let r = drive_cloud_download(&mut cfg, cancel);
+                        let _ = tx.send(CloudEvent::Downloaded(r));
+                    });
+                    self.cloud_rx = Some(rx);
+                    self.cloud_cancel = Some(cancel);
                 }
                 self.scene_dirty = true;
                 true
@@ -894,6 +1070,65 @@ impl App {
         self.lb_scale = scale.max(0.01);
         self.lb_ox = ox;
         self.lb_oy = oy;
+    }
+
+    /// Drain cloud-worker events (called from about_to_wait every
+    /// frame). Applies results on the loop thread; a closed channel
+    /// (worker exited without a final event) clears the busy state.
+    fn poll_cloud(&mut self) {
+        let Some(rx) = self.cloud_rx.as_ref() else {
+            return;
+        };
+        let mut done = false;
+        loop {
+            match rx.try_recv() {
+                Ok(CloudEvent::Progress(msg)) => {
+                    self.sim.transfer_msg = msg;
+                    self.scene_dirty = true;
+                }
+                Ok(CloudEvent::Uploaded(Ok(()))) => {
+                    self.sim.transfer_msg = "Cloud uploaded to Google Drive (hidden app data folder). Download anywhere signed in to the same Google account.".to_string();
+                    self.scene_dirty = true;
+                    done = true;
+                }
+                Ok(CloudEvent::Uploaded(Err(e))) => {
+                    self.sim.transfer_msg = e;
+                    self.scene_dirty = true;
+                    done = true;
+                }
+                Ok(CloudEvent::Downloaded(Ok(code))) => {
+                    match hs_core::decode_save_code(&code) {
+                        Ok(save) => {
+                            self.sim.apply_imported_save(save);
+                            self.dirty_save = true;
+                            store_save(&self.sim);
+                        }
+                        Err(e) => {
+                            self.sim.transfer_msg = format!("Cloud import failed: {e}");
+                        }
+                    }
+                    self.scene_dirty = true;
+                    done = true;
+                }
+                Ok(CloudEvent::Downloaded(Err(e))) => {
+                    self.sim.transfer_msg = e;
+                    self.scene_dirty = true;
+                    done = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        if done {
+            self.cloud_rx = None;
+            self.cloud_cancel = None;
+        }
     }
 
     fn apply(&mut self, a: UiAction) {
@@ -1349,6 +1584,25 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Apply finished cloud-worker results promptly (and keep the
+        // loop waking while a transfer is in flight so status /
+        // completion land without waiting for the 30 Hz deadline).
+        self.poll_cloud();
+        if self.cloud_rx.is_some() {
+            // Wake at 10 Hz while waiting: prompt result delivery
+            // without busy-spinning a core for a multi-minute wait.
+            // Redraw when dirty so clicks/status changes are painted
+            // (without this the retry-click feedback was invisible).
+            if self.scene_dirty {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_millis(100),
+            ));
+            return;
+        }
         // cont686 H1: wake immediately for input-dirty scenes; otherwise sleep
         // until the next 30 Hz tick deadline. acc only grows inside
         // RedrawRequested, so pending time is estimated from `last` here -
@@ -1784,6 +2038,8 @@ fn default_app() -> App {
         dirty_save: false,
         cursor_pointer: false,
         hover_fp: None,
+        cloud_rx: None,
+        cloud_cancel: None,
     }
 }
 
@@ -1915,6 +2171,94 @@ mod cloud_tests {
         assert_eq!(drive_find_save_file(&v).as_deref(), Some("save42"));
         let empty: serde_json::Value = serde_json::json!({"files": []});
         assert_eq!(drive_find_save_file(&empty), None);
+    }
+
+    #[test]
+    fn callback_wait_times_out_cleanly_when_tab_closed() {
+        // Regression: closing the browser mid-sign-in must produce a
+        // clean timeout error, not a hang. Short deadline keeps the
+        // test fast; production waits 180 s on the worker thread.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let t0 = std::time::Instant::now();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let err = match wait_for_callback(&listener, std::time::Duration::from_millis(150), &never)
+        {
+            Ok(_) => panic!("closed tab must time out, not hang"),
+            Err(e) => e,
+        };
+        assert!(err.contains("timed out"), "err: {err}");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "wait must respect its deadline"
+        );
+    }
+
+    #[test]
+    fn cloud_worker_is_nonblocking_and_reports_progress() {
+        // Regression (Windows "Not responding" on browser-tab close):
+        // spawning the cloud job must return immediately; results
+        // arrive over the channel instead of blocking the caller.
+        use std::sync::mpsc::TryRecvError;
+        let t0 = std::time::Instant::now();
+        let (rx, _cancel) = spawn_cloud_worker(|tx, _c| {
+            // Simulate the long sign-in wait off the caller thread.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = tx.send(CloudEvent::Progress("waiting".into()));
+            let _ = tx.send(CloudEvent::Uploaded(Ok(())));
+        });
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "spawn must not block the caller"
+        );
+        // Poll like poll_cloud does: first event within ~1 s, no hang.
+        let deadline = t0 + std::time::Duration::from_secs(2);
+        let mut saw: Vec<String> = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(CloudEvent::Progress(m)) => saw.push(m),
+                Ok(CloudEvent::Uploaded(Ok(()))) => {
+                    saw.push("done".into());
+                    break;
+                }
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "worker events must arrive promptly"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(TryRecvError::Disconnected) => panic!("worker exited without final event"),
+            }
+        }
+        assert_eq!(saw, ["waiting", "done"]);
+    }
+
+    #[test]
+    fn callback_wait_aborts_promptly_on_cancel() {
+        // Regression ("loses click after closing the browser tab"):
+        // closing the tab never connects, so the worker would sit in
+        // accept() for the full timeout and swallow the user's retry
+        // click. Setting the cancel flag (the retry click does this)
+        // must abort the wait within ~100 ms with a clean error.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel2 = cancel.clone();
+        let t0 = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            wait_for_callback(&listener, std::time::Duration::from_secs(180), &cancel2)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = handle
+            .join()
+            .expect("wait thread panicked")
+            .expect_err("cancelled wait must error, not connect");
+        assert!(err.contains("cancelled"), "err: {err}");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "cancel must abort promptly, not after the 180 s wait"
+        );
     }
 
     #[test]

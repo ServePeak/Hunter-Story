@@ -39,3 +39,8 @@ mimalloc = "0.1"
 # macOS/Windows backends are built-in. default-features off so the
 # gtk3 backend (libgtk-3-dev etc.) is never pulled in.
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+
+# Shipped desktop binary name: HunterStory (HunterStory.exe on Windows).
+[[bin]]
+name = "HunterStory"
+path = "src/main.rs"

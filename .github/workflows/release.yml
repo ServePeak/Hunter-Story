@@ -4,7 +4,7 @@ name: Release
 #   git tag v1.0.0 && git push origin v1.0.0
 # Manual runs (Actions tab -> Run workflow) upload the same files as
 # workflow artifacts. Each platform builds on its native runner:
-# macOS Intel+ARM, Windows MSVC, Android (NDK+aapt2), iOS device+simulator
+# macOS Intel+ARM, Windows MSVC, Android (NDK+aapt2), iOS device
 # (unsigned - GitHub runners have Xcode, this repo's dev Mac does not),
 # and Web (wasm-bindgen). See tools/build_*.sh for the local recipes.
 
@@ -58,15 +58,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-      - name: Build hs-app.exe (self-contained, pack embedded)
+      - name: Build HunterStory.exe (self-contained, pack embedded)
         shell: pwsh
         run: |
           cargo build --release -p hs-app --target x86_64-pc-windows-msvc
-          Copy-Item target/x86_64-pc-windows-msvc/release/hs-app.exe hs-app.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/HunterStory.exe HunterStory.exe
       - uses: actions/upload-artifact@v4
         with:
           name: windows-msvc
-          path: hs-app.exe
+          path: HunterStory.exe
           if-no-files-found: error
 
   android:
@@ -95,27 +95,19 @@ jobs:
           if-no-files-found: error
 
   ios:
-    name: iOS (${{ matrix.mode }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - mode: device
-            target: aarch64-apple-ios
-          - mode: sim
-            target: aarch64-apple-ios-sim
+    name: iOS
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Build HunterStory-ios-${{ matrix.mode }}.zip
-        run: tools/build_ios.sh ${{ matrix.mode }} HunterStory-ios-${{ matrix.mode }}.zip
+          targets: aarch64-apple-ios
+      - name: Build HunterStory-ios.zip
+        run: tools/build_ios.sh HunterStory-ios.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: ios-${{ matrix.mode }}
-          path: HunterStory-ios-${{ matrix.mode }}.zip
+          name: ios
+          path: HunterStory-ios.zip
           if-no-files-found: error
 
   web:

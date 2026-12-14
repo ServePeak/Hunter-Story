@@ -1,27 +1,22 @@
 #!/usr/bin/env bash
-# Build an unsigned HunterStory.app for iOS (device or simulator) and zip it
-# as an installable Payload/ bundle, without Xcode project files.
+# Build an unsigned HunterStory.app for iOS device and zip it as an
+# installable Payload/ bundle, without Xcode project files.
 #
-#   tools/build_ios.sh [device|sim] [out.zip]
+#   tools/build_ios.sh [out.zip]
 #
 # The Rust binary is the executable: winit calls UIApplicationMain from
 # run_app(), and rustc's std provides main() on iOS. Assets are embedded via
 # include_bytes! (hs-assets), so the .app folder needs no resource files
 # beyond Info.plist, the compiled asset catalog, and the launch storyboard.
-# The result is UNSIGNed-by-team (ad-hoc): run it in the Simulator directly,
-# or re-sign/open in Xcode signed with your own team for a physical device.
+# The result is UNSIGNed-by-team (ad-hoc): re-sign/open in Xcode signed
+# with your own team for a physical device.
 # Requires the Xcode toolchain (xcrun/actool/ibtool) — GitHub's macos
 # runners have it; a plain Mac without Xcode cannot link iOS binaries.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-MODE="${1:-device}"
-OUT="${2:-HunterStory-ios-${MODE}.zip}"
-case "$MODE" in
-  device) TARGET=aarch64-apple-ios;        SDK=iphoneos;       PLATFORM=iphoneos ;;
-  sim)    TARGET=aarch64-apple-ios-sim;    SDK=iphonesimulator; PLATFORM=iphonesimulator ;;
-  *) echo "error: mode must be device|sim" >&2; exit 1 ;;
-esac
+OUT="${1:-HunterStory-ios.zip}"
+TARGET=aarch64-apple-ios; SDK=iphoneos; PLATFORM=iphoneos
 DEPLOY="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
 BUNDLE_ID="${PRODUCT_BUNDLE_IDENTIFIER:-com.servepeak.hunterstory}"
 VERSION="${MARKETING_VERSION:-1.0.0}"
@@ -36,7 +31,7 @@ echo ">> cargo build hs-app ($TARGET)"
 export IPHONEOS_DEPLOYMENT_TARGET="$DEPLOY"
 CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-false}" \
   cargo build --release -p hs-app --target "$TARGET"
-BIN="target/$TARGET/release/hs-app"
+BIN="target/$TARGET/release/HunterStory"
 [[ -f "$BIN" ]] || { echo "error: $BIN missing after build" >&2; exit 1; }
 
 TMP=$(mktemp -d)
@@ -69,4 +64,4 @@ codesign -s - --force "$APP" >/dev/null 2>&1 || true
 echo ">> zip $OUT"
 rm -f "$OUT"
 (cd "$TMP" && zip -qr "$OLDPWD/$OUT" Payload)
-echo "ok: $OUT ($(du -h "$OUT" | cut -f1), mode=$MODE target=$TARGET)"
+echo "ok: $OUT ($(du -h "$OUT" | cut -f1), target=$TARGET)"
