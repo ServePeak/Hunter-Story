@@ -269,6 +269,11 @@ struct ScaledFonts<'a> {
 // (placements, width) directly and ScaledFonts is constructed per call.
 
 impl Renderer {
+    /// Cached rasterized glyphs (diagnostics/RAM accounting; round-4).
+    pub fn glyph_cache_len(&self) -> usize {
+        self.glyph_cache.borrow().len()
+    }
+
     /// Build a renderer from a pack's (pre-parsed where possible) fonts.
     pub fn new(pack: &AssetPack) -> Self {
         // cont686 H16: prefer pre-parsed FontArcs from AssetPack (Arc clone, no
