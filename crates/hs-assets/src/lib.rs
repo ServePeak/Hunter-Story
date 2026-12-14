@@ -32,7 +32,7 @@ pub struct AssetPack {
     // Palette atlas (embedded packs): u16 colour indices, one per texel,
     // row-major; `palette` holds the RGBA colours. texel() resolves either.
     pub atlas_idx: Vec<u16>,
-    pub palette: Vec<u8>,
+    pub palette: Vec<[u8; 4]>,
     pub atlas_w: u32,
     pub atlas_h: u32,
     pub rects: HashMap<String, Vec<Rect>>,
@@ -172,6 +172,7 @@ fn build(
             man_pre.w * man_pre.h,
             "palette texel count"
         );
+        let palette: Vec<[u8; 4]> = palette.as_chunks::<4>().0.to_vec();
         (Vec::new(), idx, palette, man_pre.w, man_pre.h)
     };
     let man = man_pre;
@@ -451,21 +452,15 @@ impl AssetPack {
     /// through the colour table; manual/fixture packs read raw RGBA.
     /// Out-of-range texels read as transparent black, matching the
     /// framebuffer's historical bounds checks.
+    #[inline]
     pub fn texel(&self, gx: u32, gy: u32) -> [u8; 4] {
         let i = (gy as usize) * (self.atlas_w as usize) + (gx as usize);
         if !self.atlas_idx.is_empty() {
-            if let Some(&c) = self.atlas_idx.get(i) {
-                let o = (c as usize) * 4;
-                if o + 3 < self.palette.len() {
-                    return [
-                        self.palette[o],
-                        self.palette[o + 1],
-                        self.palette[o + 2],
-                        self.palette[o + 3],
-                    ];
-                }
-            }
-            return [0, 0, 0, 0];
+            return self
+                .atlas_idx
+                .get(i)
+                .and_then(|&c| self.palette.get(c as usize).copied())
+                .unwrap_or([0, 0, 0, 0]);
         }
         let o = i * 4;
         if o + 3 < self.atlas.len() {
@@ -478,6 +473,16 @@ impl AssetPack {
         } else {
             [0, 0, 0, 0]
         }
+    }
+
+    /// Alpha-only fetch for the samplers' transparent-skip test. Same
+    /// out-of-range semantics as texel() (0), one table load cheaper on
+    /// the very common skip path is NOT available (index->colour still
+    /// needed for alpha), so this exists to keep the idx+palette reads
+    /// in one place; callers needing colour use texel().
+    #[inline]
+    pub fn texel_alpha(&self, gx: u32, gy: u32) -> u8 {
+        self.texel(gx, gy)[3]
     }
 
     fn embedded() -> AssetPack {
@@ -557,7 +562,7 @@ mod tests {
                                                      // no RGBA vec. RAM: 2 bytes/texel instead of 4.
         assert!(p.atlas.is_empty() && !p.atlas_idx.is_empty() && !p.palette.is_empty());
         assert_eq!(p.atlas_idx.len(), (p.atlas_w * p.atlas_h) as usize);
-        assert_eq!(p.palette.len() % 4, 0);
+        assert_eq!(p.palette.len(), 56127); // exact colour count of the shipped atlas
         assert_eq!(p.frame_count_total(), 17); // cont686: frames decode lazily
         assert_eq!(
             p.frame(2).map(|f| f.len()),
