@@ -7,7 +7,8 @@ edition.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 png = { version = "0.18", features = ["zlib-rs"] }
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] } # palette atlas inflate
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] } # palette atlas legacy inflate (atlas.png fallback packs only)
+brotli-decompressor = "5" # palette atlas blob inflate (assets/pack/atlas.pal.z is brotli-q11)
 ab_glyph = "0.2"
 
 [dev-dependencies]

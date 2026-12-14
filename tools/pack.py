@@ -51,7 +51,15 @@ def save_palette_z(im, path):
             c = len(table); index_of[key] = c; table.append(key)
         idx += _struct.pack("<H", c)
     blob = _struct.pack("<I", len(table)) + b"".join(table) + bytes(idx)
-    open(path, "wb").write(_zlib.compress(blob, 9))
+    # brotli q11 (round-2): 881,111 B vs zlib-9 1,136,278 B on the shipped
+    # blob, same raw stream. brotli-decompressor (pure Rust) decodes it in
+    # hs-assets; the zlib branch remains for legacy packs (0x78 sniff).
+    # Falls back to zlib-9 when the brotli CLI/module is unavailable.
+    try:
+        import subprocess as _sp
+        open(path, "wb").write(_sp.run(["brotli", "-q", "11", "-c"], input=blob, capture_output=True, check=True).stdout)
+    except Exception:
+        open(path, "wb").write(_zlib.compress(blob, 9))
 
 SRC = "analysis/ffdec_sprites"
 OUT = "assets/pack"

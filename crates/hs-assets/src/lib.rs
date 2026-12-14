@@ -157,9 +157,17 @@ fn build(
     } else {
         use std::io::Read as _;
         let mut raw = Vec::new();
-        flate2::read::ZlibDecoder::new(atlas_png)
-            .read_to_end(&mut raw)
-            .expect("atlas palette inflate");
+        // atlas.pal.z v2 is a brotli stream (q11, -255 KiB vs zlib-9);
+        // v1 zlib streams (0x78 ...) still decode for hot-swapped packs.
+        if atlas_png.first() == Some(&0x78) {
+            flate2::read::ZlibDecoder::new(atlas_png)
+                .read_to_end(&mut raw)
+                .expect("atlas palette inflate (zlib)");
+        } else {
+            brotli_decompressor::Decompressor::new(atlas_png, 8192)
+                .read_to_end(&mut raw)
+                .expect("atlas palette inflate (brotli)");
+        }
         let n = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
         let palette = raw[4..4 + n * 4].to_vec();
         let idx_bytes = &raw[4 + n * 4..];
@@ -522,7 +530,7 @@ impl AssetPack {
 fn pack_dir() -> Option<std::path::PathBuf> {
     if let Ok(d) = std::env::var("HS_ASSET_DIR") {
         let p = std::path::PathBuf::from(d);
-        if p.join("atlas.png").exists() {
+        if p.join("atlas.pal.z").exists() || p.join("atlas.png").exists() {
             return Some(p);
         }
     }
@@ -548,7 +556,7 @@ fn pack_dir() -> Option<std::path::PathBuf> {
     }
     candidates
         .into_iter()
-        .find(|p| p.join("atlas.png").exists())
+        .find(|p| p.join("atlas.pal.z").exists() || p.join("atlas.png").exists())
 }
 
 #[cfg(test)]
