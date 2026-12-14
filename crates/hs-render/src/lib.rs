@@ -5004,6 +5004,8 @@ mod tests {
         }
         AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 4,
             atlas_h: 4,
             rects: Default::default(),
@@ -5069,6 +5071,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 33,
             atlas_h: 8,
             rects: Default::default(),
@@ -5129,6 +5133,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 33,
             atlas_h: 8,
             rects: Default::default(),
@@ -5181,6 +5187,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 20,
             atlas_h: 20,
             rects: Default::default(),
@@ -5235,6 +5243,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 33,
             atlas_h: 8,
             rects: Default::default(),
@@ -5319,6 +5329,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 33,
             atlas_h: 8,
             rects: Default::default(),
@@ -5370,6 +5382,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 33,
             atlas_h: 8,
             rects: Default::default(),
@@ -5433,6 +5447,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 40,
             atlas_h: 4,
             rects: Default::default(),
@@ -5483,6 +5499,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 10,
             atlas_h: 10,
             rects: Default::default(),

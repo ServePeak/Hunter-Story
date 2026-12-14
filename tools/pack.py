@@ -36,6 +36,23 @@ def save_png_none(im, path):
            + _png_chunk(b"IDAT", comp) + _png_chunk(b"IEND", b""))
     open(path, "wb").write(png)
 
+def save_palette_z(im, path):
+    """Palette form of the atlas: zlib([u32 ncolors LE][ncolors*RGBA][u16 index LE per texel]).
+
+    Colours are exact (no quantisation); embedded builds store 2 bytes/texel
+    in RAM instead of 4. Deterministic: colours in first-seen row-major order.
+    """
+    w, h = im.size; raw = im.tobytes()
+    table = []; index_of = {}; idx = bytearray()
+    for i in range(0, len(raw), 4):
+        key = raw[i:i+4]
+        c = index_of.get(key)
+        if c is None:
+            c = len(table); index_of[key] = c; table.append(key)
+        idx += _struct.pack("<H", c)
+    blob = _struct.pack("<I", len(table)) + b"".join(table) + bytes(idx)
+    open(path, "wb").write(_zlib.compress(blob, 9))
+
 SRC = "analysis/ffdec_sprites"
 OUT = "assets/pack"
 CLEAN = "/tmp/ffdec_frames_svg"
@@ -381,7 +398,8 @@ for _i in range(6):
     _new.paste(_im, (0, _y))
     rects["digitkey"].append({"frame": _i + 1, "x": 0, "y": _y, "w": _im.width, "h": _im.height, "ox": 0.0, "oy": -5.0})
 save_png_none(_new, f"{OUT}/atlas.png")
-json.dump({"w": W2, "h": _total_h, "sprites": rects}, open(f"{OUT}/manifest.json", "w"), indent=1)
+save_palette_z(_new, f"{OUT}/atlas.pal.z")
+json.dump({"w": W2, "h": _total_h, "sprites": rects}, open(f"{OUT}/manifest.json", "w"), separators=(",", ":"))
 # Bold = system Arial Bold. The FFDec-exported 1205 subset TTF has a broken
 # cmap for ab_glyph (digits map to glyph 0/.notdef - verified cont226), so
 # the full system font is used instead (outlines/metrics equivalent design).

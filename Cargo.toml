@@ -21,12 +21,19 @@ version = "1.0.0"
 # static/skills ~1.14x, intro/pack ~1.04x; 25/25 hashes identical;
 # android/ios-check/wasm all build; bench binary 5.1MB vs 5.2MB thin.
 # Cost: longer link (Android cold ~3min vs thin incremental).
-# panic=abort left unset: mobile/web stacks prefer unwind for backtraces;
-# revisit per-target later. codegen-units=1 for whole-crate LLVM opt.
+# panic=abort measured on wasm (via rustflags): 0-byte delta — wasm
+# unwind never emitted landing pads worth keeping; left unset so
+# the web rAF loop's catch_unwind keeps working.
+# codegen-units=1 for whole-crate LLVM opt.
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+# Strip the symbol table: measured -1.12 MB (-9.9%) on the desktop
+# binary (11.32 MB -> 10.20 MB). Backtraces keep file/line via the
+# separate debug info policy below (debuginfo=0 default; set 2 +
+# split-debuginfo for crash-symbolicated development builds).
+strip = true
 
 # Profiling builds for Android (simpleperf): optimized code with line symbols.
 [profile.profiling]

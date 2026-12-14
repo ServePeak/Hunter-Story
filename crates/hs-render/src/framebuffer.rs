@@ -584,16 +584,13 @@ impl Framebuffer {
                 if gx >= pack.atlas_w || gy >= pack.atlas_h {
                     continue;
                 }
-                let si = ((gy * pack.atlas_w + gx) * 4) as usize;
-                if si + 3 >= pack.atlas.len() {
-                    continue;
-                }
                 // cont796: alpha==0 texels contribute exactly 0.0*wgt==0 to
                 // every accumulator (all terms non-negative, so no signed-
                 // zero divergence); skip the clip+shoelace for them. 50-83%
                 // of sprite texels are transparent (probe). Bounds checks
                 // reordered before the clip - accumulation order unchanged.
-                if pack.atlas[si + 3] == 0 {
+                let tx = pack.texel(gx, gy);
+                if tx[3] == 0 {
                     continue;
                 }
                 let mut ba = [(0.0, 0.0); 9];
@@ -614,10 +611,10 @@ impl Framebuffer {
                 if wgt <= 0.0 {
                     continue;
                 }
-                let a = pack.atlas[si + 3] as f32 / 255.0;
-                sr += pack.atlas[si] as f32 * a * wgt;
-                sg += pack.atlas[si + 1] as f32 * a * wgt;
-                sb += pack.atlas[si + 2] as f32 * a * wgt;
+                let a = tx[3] as f32 / 255.0;
+                sr += tx[0] as f32 * a * wgt;
+                sg += tx[1] as f32 * a * wgt;
+                sb += tx[2] as f32 * a * wgt;
                 sa += a * wgt;
             }
         }
@@ -691,20 +688,10 @@ impl Framebuffer {
                     if gx >= pack.atlas_w {
                         break;
                     }
-                    let si = row_start + (gx as usize) * 4;
-                    if si + 3 >= pack.atlas.len() {
-                        break;
-                    }
-                    if pack.atlas[si + 3] != 255 {
-                        if pack.atlas[si + 3] > 0 {
-                            self.blend_u8(
-                                px,
-                                py,
-                                pack.atlas[si],
-                                pack.atlas[si + 1],
-                                pack.atlas[si + 2],
-                                pack.atlas[si + 3],
-                            );
+                    let tx = pack.texel(gx, gy);
+                    if tx[3] != 255 {
+                        if tx[3] > 0 {
+                            self.blend_u8(px, py, tx[0], tx[1], tx[2], tx[3]);
                         }
                         px += 1;
                         continue;
@@ -716,8 +703,7 @@ impl Framebuffer {
                         if gx2 >= pack.atlas_w {
                             break;
                         }
-                        let si2 = row_start + (gx2 as usize) * 4;
-                        if si2 + 3 >= pack.atlas.len() || pack.atlas[si2 + 3] != 255 {
+                        if pack.texel(gx2, gy)[3] != 255 {
                             break;
                         }
                         xend += 1;
@@ -726,11 +712,20 @@ impl Framebuffer {
                     let cx0 = px.max(0);
                     let cx1 = xend.min(self.w as i32);
                     if cx1 > cx0 {
-                        let s0 = row_start + ((r.x + (cx0 as f32 - dx0) as u32) as usize) * 4;
-                        let d0 = ((py as u32 * self.w + cx0 as u32) * 4) as usize;
-                        let len = ((cx1 - cx0) as usize) * 4;
                         self.mark_dirty(py, py + 1);
-                        self.pixels[d0..d0 + len].copy_from_slice(&pack.atlas[s0..s0 + len]);
+                        if pack.atlas_idx.is_empty() {
+                            let s0 = row_start + ((r.x + (cx0 as f32 - dx0) as u32) as usize) * 4;
+                            let d0 = ((py as u32 * self.w + cx0 as u32) * 4) as usize;
+                            let len = ((cx1 - cx0) as usize) * 4;
+                            self.pixels[d0..d0 + len].copy_from_slice(&pack.atlas[s0..s0 + len]);
+                        } else {
+                            // Palette pack: no contiguous RGBA run; write texel by texel (same bytes).
+                            for run_x in cx0..cx1 {
+                                let rgx = r.x + (run_x as f32 - dx0) as u32;
+                                let d0 = ((py as u32 * self.w + run_x as u32) * 4) as usize;
+                                self.pixels[d0..d0 + 4].copy_from_slice(&pack.texel(rgx, gy));
+                            }
+                        }
                     }
                     px = xend;
                 }
@@ -760,32 +755,15 @@ impl Framebuffer {
                         if gx >= pack.atlas_w || gy >= pack.atlas_h {
                             continue;
                         }
-                        let si = ((gy * pack.atlas_w + gx) * 4) as usize;
-                        if si + 3 >= pack.atlas.len() {
-                            continue;
-                        }
+                        let tx = pack.texel(gx, gy);
                         if alpha == 1.0 {
-                            if pack.atlas[si + 3] > 0 {
-                                self.blend_u8(
-                                    px,
-                                    py,
-                                    pack.atlas[si],
-                                    pack.atlas[si + 1],
-                                    pack.atlas[si + 2],
-                                    pack.atlas[si + 3],
-                                );
+                            if tx[3] > 0 {
+                                self.blend_u8(px, py, tx[0], tx[1], tx[2], tx[3]);
                             }
                         } else {
-                            let a = pack.atlas[si + 3] as f32 / 255.0 * alpha;
+                            let a = tx[3] as f32 / 255.0 * alpha;
                             if a > 0.003 {
-                                self.blend(
-                                    px,
-                                    py,
-                                    pack.atlas[si],
-                                    pack.atlas[si + 1],
-                                    pack.atlas[si + 2],
-                                    a,
-                                );
+                                self.blend(px, py, tx[0], tx[1], tx[2], a);
                             }
                         }
                         continue;
@@ -834,17 +812,14 @@ impl Framebuffer {
                             if gx >= pack.atlas_w || gy >= pack.atlas_h {
                                 continue;
                             }
-                            let si = ((gy * pack.atlas_w + gx) * 4) as usize;
-                            if si + 3 >= pack.atlas.len() {
+                            let tx = pack.texel(gx, gy);
+                            if tx[3] == 0 {
                                 continue;
                             }
-                            if pack.atlas[si + 3] == 0 {
-                                continue;
-                            }
-                            let a = pack.atlas[si + 3] as f32 / 255.0;
-                            sr += pack.atlas[si] as f32 * a * wgt;
-                            sg += pack.atlas[si + 1] as f32 * a * wgt;
-                            sb += pack.atlas[si + 2] as f32 * a * wgt;
+                            let a = tx[3] as f32 / 255.0;
+                            sr += tx[0] as f32 * a * wgt;
+                            sg += tx[1] as f32 * a * wgt;
+                            sb += tx[2] as f32 * a * wgt;
                             sa += a * wgt;
                         }
                     }
@@ -876,32 +851,15 @@ impl Framebuffer {
                     if gx >= pack.atlas_w || gy >= pack.atlas_h {
                         continue;
                     }
-                    let si = ((gy * pack.atlas_w + gx) * 4) as usize;
-                    if si + 3 >= pack.atlas.len() {
-                        continue;
-                    }
+                    let tx = pack.texel(gx, gy);
                     if alpha == 1.0 {
-                        if pack.atlas[si + 3] > 0 {
-                            self.blend_u8(
-                                px,
-                                py,
-                                pack.atlas[si],
-                                pack.atlas[si + 1],
-                                pack.atlas[si + 2],
-                                pack.atlas[si + 3],
-                            );
+                        if tx[3] > 0 {
+                            self.blend_u8(px, py, tx[0], tx[1], tx[2], tx[3]);
                         }
                     } else {
-                        let a = pack.atlas[si + 3] as f32 / 255.0 * alpha;
+                        let a = tx[3] as f32 / 255.0 * alpha;
                         if a > 0.003 {
-                            self.blend(
-                                px,
-                                py,
-                                pack.atlas[si],
-                                pack.atlas[si + 1],
-                                pack.atlas[si + 2],
-                                a,
-                            );
+                            self.blend(px, py, tx[0], tx[1], tx[2], a);
                         }
                     }
                     continue;
@@ -1012,17 +970,14 @@ impl Framebuffer {
                 if gx >= pack.atlas_w || gy >= pack.atlas_h {
                     continue;
                 }
-                let si = ((gy * pack.atlas_w + gx) * 4) as usize;
-                if si + 3 >= pack.atlas.len() {
-                    continue;
-                }
-                if pack.atlas[si + 3] == 0 {
+                let tx = pack.texel(gx, gy);
+                if tx[3] == 0 {
                     continue;
                 } // cont796: see sample_poly
-                let a = pack.atlas[si + 3] as f32 / 255.0;
-                sr += pack.atlas[si] as f32 * a * wgt;
-                sg += pack.atlas[si + 1] as f32 * a * wgt;
-                sb += pack.atlas[si + 2] as f32 * a * wgt;
+                let a = tx[3] as f32 / 255.0;
+                sr += tx[0] as f32 * a * wgt;
+                sg += tx[1] as f32 * a * wgt;
+                sb += tx[2] as f32 * a * wgt;
                 sa += a * wgt;
             }
         }
@@ -1103,19 +1058,16 @@ impl Framebuffer {
                         if gx >= pack.atlas_w || gy >= pack.atlas_h {
                             continue;
                         }
-                        let si = ((gy * pack.atlas_w + gx) * 4) as usize;
-                        if si + 3 >= pack.atlas.len() {
-                            continue;
-                        }
-                        let sa0 = pack.atlas[si + 3] as f32 / 255.0;
+                        let tx = pack.texel(gx, gy);
+                        let sa0 = tx[3] as f32 / 255.0;
                         let a = sa0 * (amult as f32 / 256.0) * alpha;
                         if a > 0.003 {
                             self.blend(
                                 px,
                                 py,
-                                f(pack.atlas[si] as f32, mult[0], add[0]),
-                                f(pack.atlas[si + 1] as f32, mult[1], add[1]),
-                                f(pack.atlas[si + 2] as f32, mult[2], add[2]),
+                                f(tx[0] as f32, mult[0], add[0]),
+                                f(tx[1] as f32, mult[1], add[1]),
+                                f(tx[2] as f32, mult[2], add[2]),
                                 a,
                             );
                         }
@@ -1164,17 +1116,14 @@ impl Framebuffer {
                             if gx >= pack.atlas_w || gy >= pack.atlas_h {
                                 continue;
                             }
-                            let si = ((gy * pack.atlas_w + gx) * 4) as usize;
-                            if si + 3 >= pack.atlas.len() {
+                            let tx = pack.texel(gx, gy);
+                            if tx[3] == 0 {
                                 continue;
                             }
-                            if pack.atlas[si + 3] == 0 {
-                                continue;
-                            }
-                            let a = pack.atlas[si + 3] as f32 / 255.0;
-                            sr += pack.atlas[si] as f32 * a * wgt;
-                            sg += pack.atlas[si + 1] as f32 * a * wgt;
-                            sb += pack.atlas[si + 2] as f32 * a * wgt;
+                            let a = tx[3] as f32 / 255.0;
+                            sr += tx[0] as f32 * a * wgt;
+                            sg += tx[1] as f32 * a * wgt;
+                            sb += tx[2] as f32 * a * wgt;
                             sa += a * wgt;
                         }
                     }
@@ -1206,19 +1155,16 @@ impl Framebuffer {
                     if gx >= pack.atlas_w || gy >= pack.atlas_h {
                         continue;
                     }
-                    let si = ((gy * pack.atlas_w + gx) * 4) as usize;
-                    if si + 3 >= pack.atlas.len() {
-                        continue;
-                    }
-                    let sa0 = pack.atlas[si + 3] as f32 / 255.0;
+                    let tx = pack.texel(gx, gy);
+                    let sa0 = tx[3] as f32 / 255.0;
                     let a = sa0 * (amult as f32 / 256.0) * alpha;
                     if a > 0.003 {
                         self.blend(
                             px,
                             py,
-                            f(pack.atlas[si] as f32, mult[0], add[0]),
-                            f(pack.atlas[si + 1] as f32, mult[1], add[1]),
-                            f(pack.atlas[si + 2] as f32, mult[2], add[2]),
+                            f(tx[0] as f32, mult[0], add[0]),
+                            f(tx[1] as f32, mult[1], add[1]),
+                            f(tx[2] as f32, mult[2], add[2]),
                             a,
                         );
                     }
