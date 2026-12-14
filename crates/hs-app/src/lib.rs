@@ -711,6 +711,13 @@ fn drive_find_file(token: &str) -> Result<Option<String>, String> {
 /// Shared ureq config for cloud HTTP: bounded so a dead connection can
 /// never hang the cloud worker (or, historically, the event loop).
 fn cloud_http_config() -> ureq::config::Config {
+    // rustls-no-provider: install the ring provider once (idempotent;
+    // a second install attempt by another caller is ignored via
+    // install_default's Ok/Err - we only care that SOME provider exists).
+    #[allow(deprecated)] // ring::default_provider: PQ kx groups are
+    // irrelevant for a Drive REST client; TLS 1.3 + ECDHE is what counts.
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = rustls::crypto::CryptoProvider::install_default(provider);
     ureq::config::Config::builder()
         .timeout_global(Some(std::time::Duration::from_secs(30)))
         .build()

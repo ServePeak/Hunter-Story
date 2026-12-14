@@ -19,7 +19,14 @@ serde_json = "1.0"
 # file dialogs, blocking HTTPS for Drive cloud save. Clipboard
 # (arboard) is desktop-only: it has no Android/iOS platform impl and
 # the mobile shell stubs clipboard_set/get with guidance instead.
-ureq = { version = "3", features = ["rustls"] }
+# TLS provider: ring (rustls-no-provider + explicit ring dep below).
+# aws-lc-rs (ureq's default provider) costs ~2.8 MB of .text
+# (AES-GCM AVX512 pair alone was 664 KiB) for the Drive cloud path;
+# ring measures 7.35 MB vs 10.13 MB desktop binary. cloud_http_config()
+# installs the ring CryptoProvider before first use (rustls-no-provider
+# leaves that to us; without it every HTTPS call panics).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.10"
 bytemuck = { version = "1", features = ["derive"] }
 # cont952: mimalloc global allocator (desktop only; its TLS breaks
