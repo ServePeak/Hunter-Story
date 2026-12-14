@@ -485,16 +485,39 @@ fn ensure_access_token(cfg: &mut CloudConfig) -> Result<String, String> {
 
 #[cfg(target_os = "macos")]
 fn open_browser(url: &str) -> std::io::Result<std::process::Child> {
-    std::process::Command::new("open").arg(url).spawn()
+    // Detached + stdio nulled: `open` is a GUI tool, but never inherit
+    // (or allocate) a console/terminal for it.
+    std::process::Command::new("open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
 }
 #[cfg(target_os = "linux")]
 fn open_browser(url: &str) -> std::io::Result<std::process::Child> {
-    std::process::Command::new("xdg-open").arg(url).spawn()
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
 }
 #[cfg(target_os = "windows")]
 fn open_browser(url: &str) -> std::io::Result<std::process::Child> {
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
+    // ShellExecuteW via rundll32: opens the default browser with the URL
+    // intact. The previous `cmd /C start <url>` was doubly broken: cmd
+    // splits the URL at every '&' (truncating all OAuth params after
+    // client_id -> Google "Required parameter is missing:
+    // response_type"), and spawning a console app from our GUI-subsystem
+    // process allocates a visible CLI window. rundll32 avoids both.
+    // (url is a build-time constant shape: https + encoded params, no
+    // embedded quotes.)
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
