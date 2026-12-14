@@ -1066,10 +1066,54 @@ impl App {
     }
     fn set_win_size(&mut self, ww: f64, wh: f64) {
         self.win_size = (ww, wh);
+        // Input letterbox ALWAYS plain-fits the physical surface size —
+        // it must match the blit shader, which letterbox-fits too.
+        // Resolution modes only drive the window's logical size +
+        // resizable lock (see apply_res_mode); at 1x on a 2x display
+        // the surface is 1280x600 physical for a 640x300 window and
+        // the fit maps input correctly. Mobile always fits as well.
         let (scale, ox, oy) = hs_render::letterbox_fit(ww, wh);
         self.lb_scale = scale.max(0.01);
         self.lb_ox = ox;
         self.lb_oy = oy;
+    }
+    /// Window inner size (logical px) for a resolution mode + optional
+    /// current size. Fixed modes size the window to the exact stage
+    /// multiple; Dynamic keeps the current size (draggable edges).
+    fn mode_window_size(&self, cur: Option<(f64, f64)>) -> (f64, f64) {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            let f = hs_core::res_scale_factor(self.sim.save.res_scale);
+            if f > 0 {
+                return ((W as f64) * f as f64, (H as f64) * f as f64);
+            }
+        }
+        let _ = cur;
+        cur.unwrap_or((960.0, 450.0))
+    }
+    /// Apply the current resolution mode: resize + resizable-lock the
+    /// desktop window (fixed = exact size, not resizable; Dynamic =
+    /// resizable with draggable edges, keeps current size).
+    /// Desktop only; mobile choreography never calls this.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn apply_res_mode(&mut self) {
+        let Some(w) = self.window.clone() else { return };
+        let fixed = hs_core::res_scale_factor(self.sim.save.res_scale) > 0;
+        let cur = {
+            let sz = w.inner_size();
+            (sz.width as f64, sz.height as f64)
+        };
+        let (tw, th) = self.mode_window_size(Some(cur));
+        w.set_resizable(true);
+        if (tw - cur.0).abs() > 0.5 || (th - cur.1).abs() > 0.5 {
+            let _ = w.request_inner_size(winit::dpi::LogicalSize::new(tw, th));
+        }
+        if fixed {
+            w.set_resizable(false);
+        }
+        self.set_win_size(tw, th);
+        self.scene_dirty = true;
+        self.full_upload = true;
     }
 
     /// Drain cloud-worker events (called from about_to_wait every
@@ -1136,6 +1180,7 @@ impl App {
         if self.transfer(&a) {
             return;
         }
+        let is_res = matches!(a, UiAction::CycleResScale);
         hs_render::apply_action(
             &mut self.sim,
             &mut self.panel,
@@ -1143,6 +1188,17 @@ impl App {
             a,
             &mut self.dirty_save,
         );
+        if is_res {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            {
+                self.apply_res_mode();
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                // Mobile: mode is inert (always fits screen).
+                self.set_win_size(self.win_size.0, self.win_size.1);
+            }
+        }
     }
 
     fn press_at(&mut self, gx: f64, gy: f64) {
@@ -1565,9 +1621,21 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
+        let (init_w, init_h) = self.mode_window_size(None);
+        let fixed_init = {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            {
+                hs_core::res_scale_factor(self.sim.save.res_scale) > 0
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                false
+            }
+        };
         let mut attrs = Window::default_attributes()
             .with_title("HunterStory")
-            .with_inner_size(LogicalSize::new(960.0, 450.0));
+            .with_inner_size(LogicalSize::new(init_w, init_h))
+            .with_resizable(!fixed_init);
         // cont790: assets/icon.png as window/taskbar icon (embedded bytes;
         // decoded with the same PNG path as the pack - no new deps).
         if let Some((px, w, h)) = hs_assets::decode_png(include_bytes!("../../../assets/icon.png"))
@@ -1578,6 +1646,10 @@ impl ApplicationHandler for App {
         }
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         self.ensure_surface(window);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            self.apply_res_mode();
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }

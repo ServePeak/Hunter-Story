@@ -1209,6 +1209,7 @@ impl State {
         if self.transfer(&a) {
             return;
         }
+        let is_res = matches!(a, UiAction::CycleResScale);
         hs_render::apply_action(
             &mut self.sim,
             &mut self.panel,
@@ -1216,6 +1217,40 @@ impl State {
             a,
             &mut self.dirty,
         );
+        if is_res {
+            self.apply_res_mode();
+        }
+    }
+    /// Size the canvas DISPLAY (CSS) to the saved resolution mode.
+    /// The backing store ALWAYS stays W x H: blit() putImageData's the
+    /// 640x300 framebuffer at the origin, so changing canvas.width
+    /// would crop/scale the upload. Fixed 1x/2x display at exactly
+    /// N*640 x N*300 CSS px (clamped to the window box, aspect kept);
+    /// Dynamic fits the window. Input mapping uses the same fit.
+    fn apply_res_mode(&mut self) {
+        let f = hs_core::res_scale_factor(self.sim.save.res_scale);
+        let win = web_sys::window().unwrap();
+        let vw = win
+            .inner_width()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(960.0);
+        let vh = win
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(450.0);
+        let (dw, dh) = hs_render::css_fit_size(vw.max(1.0) - 32.0, vh.max(1.0) - 64.0, f);
+        let el: web_sys::Element = self.canvas.clone().into();
+        if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
+            let _ = html.style().set_property("width", &format!("{dw:.0}px"));
+            let _ = html.style().set_property("height", &format!("{dh:.0}px"));
+        }
+        self.canvas.set_width(W);
+        self.canvas.set_height(H);
+        self.rect_cache = None;
+        self.scene_dirty = true;
+        self.full_upload = true;
     }
     fn press_at_id(&mut self, gx: f64, gy: f64, pid: i32) {
         self.scene_dirty = true; // cont686 H1
@@ -1400,6 +1435,9 @@ pub fn start() {
         ctx,
     }));
     STATE_KEY.with(|c| *c.borrow_mut() = Some(state.clone()));
+    // Resolution mode from the save (1x/2x exact px; Dynamic = fit
+    // window at boot size). Sets backing store + CSS size once.
+    state.borrow_mut().apply_res_mode();
 
     // pointer events
     {
@@ -1603,11 +1641,35 @@ pub fn start() {
             .unwrap();
         f.forget();
     }
+    // Dynamic mode: observe the canvas box; on window-driven size
+    // changes re-fit the CSS display size (fixed modes keep their
+    // exact N*640xN*300 display size, clamped by the CSS max rules).
+    {
+        let st = state.clone();
+        let cb = Closure::wrap(Box::new(move |_entries: js_sys::Array| {
+            let mut s = st.borrow_mut();
+            if hs_core::res_scale_factor(s.sim.save.res_scale) == 0 {
+                s.apply_res_mode();
+            } else {
+                s.invalidate_rect();
+            }
+        }) as Box<dyn FnMut(js_sys::Array)>);
+        let obs = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()).unwrap();
+        let el: web_sys::Element = state.borrow().canvas.clone().into();
+        obs.observe(&el);
+        cb.forget();
+        std::mem::forget(obs);
+    }
     // cont686 H17: canvas rect cache invalidation on resize/scroll
     for evname in ["resize", "scroll"] {
         let st = state.clone();
         let f = Closure::wrap(Box::new(move |_e: web_sys::Event| {
-            st.borrow_mut().invalidate_rect();
+            let mut s = st.borrow_mut();
+            if hs_core::res_scale_factor(s.sim.save.res_scale) == 0 {
+                s.apply_res_mode();
+            } else {
+                s.invalidate_rect();
+            }
         }) as Box<dyn FnMut(web_sys::Event)>);
         web_sys::window()
             .unwrap()

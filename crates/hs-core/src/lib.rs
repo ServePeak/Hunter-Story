@@ -17,7 +17,10 @@ pub use data::{
     howmany_bows, recompute_stats, BadgeInfo, MissionInfo, SpawnSlot, WeaponInfo, SLOTS,
 };
 pub use data_generated::{BADGES, MISSIONS, WEAPONS};
-pub use save::{decode_save_code, encode_save_code, wall_now_ms, Save, Val};
+pub use save::{
+    decode_save_code, encode_save_code, normalise_res_scale, res_scale_factor, res_scale_name,
+    wall_now_ms, Save, Val, RES_1X, RES_2X, RES_DYNAMIC,
+};
 pub use sim::{
     as_round, Arrow, DmgNum, Monster, Phase, PickIcon, Results, Sim, GRAVITY, GROUND_Y, HUNTER_X,
     HUNTER_Y, STAGE_H, STAGE_W,

@@ -65,6 +65,7 @@ pub enum UiAction {
     KeyPickDigit(i32),
     KeyAssign(i32),
     CycleQuality,
+    CycleResScale,
     IntroNext,
     IntroPrev,
 }
@@ -87,6 +88,7 @@ pub enum Panel {
     DeleteConfirm,
     Credits,
     Transfer,
+    MoreOptions,
 }
 
 // SWF truth (hunter.xml): 1375@(18,-46) rel frame2; 1224@(217.1,-8) rel 1375
@@ -138,6 +140,22 @@ pub fn letterbox_fit(cw: f64, ch: f64) -> (f64, f64, f64) {
         (cw - W as f64 * scale) / 2.0,
         (ch - H as f64 * scale) / 2.0,
     )
+}
+/// CSS display size (w,h) for a resolution mode inside a (cw,ch)
+/// content box: fixed modes display at exactly factor*stage (clamped
+/// to the box, aspect preserved); Dynamic (factor 0) fits the box.
+/// Web only (backing store always stays stage-sized; the browser
+/// scales the blit). Desktop windows use exact logical sizes instead.
+pub fn css_fit_size(cw: f64, ch: f64, factor: u32) -> (f64, f64) {
+    if factor > 0 {
+        let dw = W as f64 * factor as f64;
+        let dh = H as f64 * factor as f64;
+        let k = (cw.max(1.0) / dw).min(ch.max(1.0) / dh).min(1.0);
+        (dw * k, dh * k)
+    } else {
+        let (scale, _, _) = letterbox_fit(cw, ch);
+        (W as f64 * scale, H as f64 * scale)
+    }
 }
 /// Map viewport point (px, py) to stage coordinates given a
 /// letterbox fit and an extra top-left offset (CSS borders on web;
@@ -798,7 +816,6 @@ impl Renderer {
         self.draw_layout_line(fb, slot, x, y, size, color, s, alpha);
     }
 
-    #[cfg(test)]
     fn text_width_bold(&self, size: f32, s: &str) -> f32 {
         let scaled = self
             .font_bold
@@ -1134,6 +1151,10 @@ impl Renderer {
             Panel::Transfer => {
                 fb.blit_frame_bg(pack, 6);
                 self.render_transfer(sim, fb, zones);
+            }
+            Panel::MoreOptions => {
+                fb.blit_frame_bg(pack, 6);
+                self.render_more_options(sim, fb, zones);
             }
             Panel::AscendNag => {
                 fb.blit_frame_bg(pack, 13);
@@ -2420,6 +2441,51 @@ impl Renderer {
         let _ = pack;
     }
 
+    /// Flash button modeled on the baked SWF buttons (measured):
+    /// 2px black stroke (analytic AA), SQUARE corners, flat
+    /// saturated face, height fixed 33 (the canonical button
+    /// height: hub 90x33, frame8 nav 90x33, toggles ~50x33 at .65
+    /// scale), width auto-fit to the bold uppercase label with the
+    /// game's own padding (~6px side ink margins on MISSION/SHOP),
+    /// label ink ~14px tall centered in the 33px box (baked ink
+    /// y-offset 9px in a 33px button). Faces are the sampled fills:
+    /// Mission orange (204,102,51), Shop blue (0,153,255), toggle
+    /// green (0,255,0) / red (255,0,0). Hover/press darken.
+    /// Returns the drawn (w,h) so callers zone exactly the art.
+    fn draw_game_button(
+        &self,
+        fb: &mut Framebuffer,
+        x: f32,
+        y: f32,
+        label: &str,
+        face: [u8; 3],
+    ) -> (f32, f32) {
+        let up = label.to_ascii_uppercase();
+        let tw = self.text_width_bold(19.0, &up);
+        let w = (tw + 16.0).ceil();
+        let h: f32 = 33.0;
+        let hov =
+            self.mouse.0 >= x && self.mouse.0 < x + w && self.mouse.1 >= y && self.mouse.1 < y + h;
+        let k: f32 = if hov && self.mouse_down {
+            0.75
+        } else if hov {
+            0.85
+        } else {
+            1.0
+        };
+        let fc = [
+            (face[0] as f32 * k) as u8,
+            (face[1] as f32 * k) as u8,
+            (face[2] as f32 * k) as u8,
+            255,
+        ];
+        fb.stroke_fill_rect(x, y, w, h, 2.0, [0, 0, 0, 255], fc);
+        // Label: 19px bold (baked ink ~14px cap height), vertically
+        // centered by field placement (ascent-adjusted by draw_field).
+        self.draw_field_b(fb, x, y + 6.0, 19.0, BLACK, &up, 1, w as i32, None);
+        (w, h)
+    }
+
     fn render_options(
         &self,
         sim: &Sim,
@@ -2737,17 +2803,20 @@ impl Renderer {
             UiAction::OpenPanel(Panel::Menu),
             "back",
         ); // btn1482 hit 90x33 @-1,-1, place abs (458.95,238.25)
-           // Save-transfer entry (shell feature; panel bg is plain white here).
-        fb.fill_rect(33, 250, 300, 22, WHITE);
-        self.draw_text(fb, 36, 252, 16.0, BLACK, "Save transfer >");
+           // More Options entry (shell feature): resolution + save
+           // transfer live on their own panel so the baked SWF Options
+           // art stays untouched. Game-styled button in the empty
+           // white area below the keycap grid (no baked art there).
+        fb.fill_rect(24, 248, 220, 40, WHITE);
+        let (bw, bh) = self.draw_game_button(fb, 33.0, 252.0, "More Options", [204, 102, 51]);
         Self::zone(
             zones,
             33.0,
-            248.0,
-            300.0,
-            26.0,
-            UiAction::OpenPanel(Panel::Transfer),
-            "transfer-open",
+            252.0,
+            bw,
+            bh,
+            UiAction::OpenPanel(Panel::MoreOptions),
+            "more-options-open",
         );
         for (d, gx, gy) in [
             (1, 33.85, 129.35),
@@ -2785,6 +2854,65 @@ impl Renderer {
         let _ = pack;
     }
 
+    /// More Options panel (shell feature, Options sub-view): resolution
+    /// toggle (toggle-green/red family) + save-transfer entry +
+    /// return, all Flash-styled buttons.
+    /// The resolution button label carries the current mode in the
+    /// game font ("Resolution: 1x" etc.); clicking cycles the mode.
+    fn render_more_options(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        fb.fill_rect(0, 0, 640, 300, WHITE);
+        self.draw_text_bold(fb, 24, 14, 20.0, BLACK, "MORE OPTIONS");
+        // Resolution row (mirrors the quality row: label left, value
+        // button right). Button = toggle family: green face for a
+        // fixed mode, red for Dynamic (the ON/OFF toggle colors).
+        self.draw_text_bold(fb, 120.0 as i32, 66, 16.0, BLACK, "Resolution");
+        let res_face: [u8; 3] = if hs_core::res_scale_factor(sim.save.res_scale) > 0 {
+            [0, 255, 0]
+        } else {
+            [255, 0, 0]
+        };
+        let (bw, bh) = self.draw_game_button(
+            fb,
+            400.0,
+            60.0,
+            &sim.res_scale_name().to_ascii_uppercase(),
+            res_face,
+        );
+        Self::zone(
+            zones,
+            400.0,
+            60.0,
+            bw,
+            bh,
+            UiAction::CycleResScale,
+            "res-scale",
+        );
+        // Save Transfer nav button (Shop blue), aligned under the
+        // resolution value button (right-aligned column, 40px pitch
+        // below the resolution row — same x-edge as the toggle).
+        let (bw, bh) = self.draw_game_button(fb, 400.0, 100.0, "Save Transfer", [0, 153, 255]);
+        Self::zone(
+            zones,
+            400.0,
+            100.0,
+            bw,
+            bh,
+            UiAction::OpenPanel(Panel::Transfer),
+            "transfer-open",
+        );
+        // Return button, bottom-left (Shop blue).
+        let (bw, bh) = self.draw_game_button(fb, 24.0, 237.25, "Options", [0, 153, 255]);
+        Self::zone(
+            zones,
+            24.0,
+            237.25,
+            bw,
+            bh,
+            UiAction::OpenPanel(Panel::Options),
+            "more-options-back",
+        );
+    }
+
     /// Save-transfer panel (shell feature, Options sub-view): button rows
     /// for local/clipboard/cloud routes + wrapped feedback/code text.
     /// All actions are shell-executed (clipboard/files/network live in
@@ -2792,7 +2920,7 @@ impl Renderer {
     /// sim.transfer_msg status the shell last set.
     fn render_transfer(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
         fb.fill_rect(0, 0, 640, 300, WHITE);
-        self.draw_text(fb, 24, 14, 20.0, BLACK, "Save transfer");
+        self.draw_text_bold(fb, 24, 14, 20.0, BLACK, "Save Transfer");
         let rows: [(&str, UiAction); 6] = [
             ("Export code (copy)", UiAction::ExportCode),
             ("Export file (.json)", UiAction::ExportFile),
@@ -2802,34 +2930,27 @@ impl Renderer {
             ("Cloud download (Google Drive)", UiAction::CloudDownload),
         ];
         for (i, (label, action)) in rows.iter().enumerate() {
-            let y = 48 + (i as i32) * 30;
-            fb.fill_rect(23, y - 3, 560, 24, WHITE);
-            self.draw_text(fb, 26, y, 16.0, BLACK, label);
-            Self::zone(
-                zones,
-                24.0,
-                (y - 4) as f32,
-                560.0,
-                26.0,
-                action.clone(),
-                "transfer",
-            );
+            // Canonical 33px buttons on a 40px pitch (2px pitch over
+            // the 33px height + breathing room, like nav rows).
+            let y = 48.0 + (i as f32) * 40.0;
+            let (bw, bh) = self.draw_game_button(fb, 24.0, y, label, [0, 153, 255]);
+            Self::zone(zones, 24.0, y, bw, bh, action.clone(), "transfer");
         }
         // Feedback / exported code (wrapped). Message may be a full code.
-        let msg_y = 48 + 6 * 30 + 8;
+        let msg_y = 48 + 6 * 40 + 8;
         if !sim.transfer_msg.is_empty() {
             self.draw_text_wrapped(fb, 24, msg_y, 14.0, BLACK, &sim.transfer_msg, 592);
         }
+        let (bw, bh) = self.draw_game_button(fb, 457.95, 237.25, "More Options", [204, 102, 51]);
         Self::zone(
             zones,
             457.95,
             237.25,
-            90.0,
-            33.0,
-            UiAction::OpenPanel(Panel::Options),
+            bw,
+            bh,
+            UiAction::OpenPanel(Panel::MoreOptions),
             "transfer-back",
         );
-        self.draw_text(fb, 460, 262, 14.0, BLACK, "< Options");
     }
 
     fn render_ascend_nag(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
@@ -4664,6 +4785,10 @@ pub fn apply_action(
             sim.cycle_quality();
             *dirty = true;
         }
+        UiAction::CycleResScale => {
+            sim.cycle_res_scale();
+            *dirty = true;
+        }
         UiAction::ToggleDmgGfx => {
             sim.save.dmggfx = !sim.save.dmggfx;
             *dirty = true;
@@ -5461,15 +5586,51 @@ mod tests {
             }
         }
         assert!(ink > 50, "transfer feedback ink too sparse: {ink}");
-        // Options entry row routes to the Transfer panel.
+        // Options routes via More Options to Transfer + resolution.
         let mut fb2 = Framebuffer::new();
         let sim2 = Sim::new(hs_core::Save::default());
         let zones2 = r.render(&sim2, &pack, Panel::Options, 0, &mut fb2);
         assert!(
             zones2
                 .iter()
+                .any(|z| z.action == UiAction::OpenPanel(Panel::MoreOptions)),
+            "options more-options entry missing"
+        );
+        assert!(
+            !zones2
+                .iter()
                 .any(|z| z.action == UiAction::OpenPanel(Panel::Transfer)),
-            "options transfer entry missing"
+            "transfer must not be direct from options"
+        );
+        assert!(
+            !zones2.iter().any(|z| z.action == UiAction::CycleResScale),
+            "resolution must not be inline in options"
+        );
+        // More Options panel: resolution toggle + transfer + back.
+        let mut fb3 = Framebuffer::new();
+        let zones3 = r.render(&sim2, &pack, Panel::MoreOptions, 0, &mut fb3);
+        assert!(
+            zones3.iter().any(|z| z.action == UiAction::CycleResScale),
+            "more-options resolution toggle missing"
+        );
+        assert!(
+            zones3
+                .iter()
+                .any(|z| z.action == UiAction::OpenPanel(Panel::Transfer)),
+            "more-options transfer entry missing"
+        );
+        assert!(
+            zones3
+                .iter()
+                .any(|z| z.action == UiAction::OpenPanel(Panel::Options)),
+            "more-options back missing"
+        );
+        // Transfer back returns to More Options (not Options directly).
+        assert!(
+            zones
+                .iter()
+                .any(|z| z.action == UiAction::OpenPanel(Panel::MoreOptions)),
+            "transfer back to more-options missing"
         );
     }
     #[test]

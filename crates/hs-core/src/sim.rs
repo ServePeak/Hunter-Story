@@ -143,6 +143,7 @@ impl Sim {
         let mut save = save;
         save.migrate_with_now(&mut rng, now_ms);
         save.quality = 2; // SWF _quality is runtime-only, boots HIGH every session (cont459)
+        save.res_scale = crate::save::normalise_res_scale(save.res_scale); // legacy 4x/Dynamic ids -> Dynamic
         let expmulti = 1.0 + save.expbonus * 0.07;
         let mesomulti = 1.0 + save.mesobonus * 0.15;
         // frame 2 recompute
@@ -698,6 +699,20 @@ impl Sim {
         self.quality_name()
     }
     /// Quality id name: LOW/MEDIUM/HIGH/BEST.
+    /// Resolution scale label ("1x"/"2x"/"Dynamic") from the save.
+    pub fn res_scale_name(&self) -> &'static str {
+        crate::save::res_scale_name(self.save.res_scale)
+    }
+    /// Cycle resolution scale 1x->2x->Dynamic->1x (Options button).
+    pub fn cycle_res_scale(&mut self) {
+        let cur = crate::save::normalise_res_scale(self.save.res_scale);
+        self.save.res_scale = (cur + 1) % (crate::save::RES_DYNAMIC + 1);
+    }
+    /// Set resolution scale mode (normalised to the valid range).
+    pub fn set_res_scale(&mut self, id: u8) {
+        self.save.res_scale = crate::save::normalise_res_scale(id);
+    }
+
     pub fn quality_name(&self) -> &'static str {
         ["LOW", "MEDIUM", "HIGH", "BEST"][(self.save.quality.min(3)) as usize]
     }

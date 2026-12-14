@@ -20,6 +20,45 @@ pub fn default_skilltab() -> usize {
 pub fn default_quality() -> u8 {
     2
 }
+/// Default resolution scale mode id on a fresh save (Dynamic).
+pub fn default_res_scale() -> u8 {
+    RES_DYNAMIC
+}
+/// Resolution scale modes persisted in the save (shell-applied on
+/// desktop native + web; mobile always letterbox-fits the screen):
+/// 0 = 1x (640x300 canvas px), 1 = 2x, 2 = Dynamic (fit the
+/// window/canvas box at any size; desktop window is resizable and
+/// the user drags its edges). (4x was removed; legacy saves with
+/// id 2=4x / 3=Dynamic normalise to Dynamic — see normalise_res_scale.)
+pub const RES_1X: u8 = 0;
+pub const RES_2X: u8 = 1;
+pub const RES_DYNAMIC: u8 = 2;
+/// Normalise any persisted res_scale id: valid 0..=2 pass through;
+/// legacy 3 (old Dynamic) and anything out of range become Dynamic.
+pub fn normalise_res_scale(id: u8) -> u8 {
+    if id <= RES_DYNAMIC {
+        id
+    } else {
+        RES_DYNAMIC
+    }
+}
+/// Display label for a resolution scale mode id.
+pub fn res_scale_name(id: u8) -> &'static str {
+    match normalise_res_scale(id) {
+        RES_1X => "1x",
+        RES_2X => "2x",
+        _ => "Dynamic",
+    }
+}
+/// Exact pixel multiplier for the fixed modes; Dynamic has none
+/// (returns 0 — shells fit the available box instead).
+pub fn res_scale_factor(id: u8) -> u32 {
+    match normalise_res_scale(id) {
+        RES_1X => 1,
+        RES_2X => 2,
+        _ => 0,
+    }
+}
 
 /// Persistent player save (SharedObject keylog1337 equivalent).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,6 +123,8 @@ pub struct Save {
     pub dmggfx: bool,
     #[serde(default = "default_quality")]
     pub quality: u8,
+    #[serde(default = "default_res_scale")]
+    pub res_scale: u8,
     pub oops: bool,
     pub keyconfig: [f64; 6],
     pub keyconfigskno: [String; 6],
@@ -178,6 +219,7 @@ impl Default for Save {
             badgeviews: 0.0,
             dmggfx: true,
             quality: 2,
+            res_scale: RES_DYNAMIC,
             oops: false,
             keyconfig: [1.0; 6],
             keyconfigskno: std::array::from_fn(|_| "00".to_string()),
