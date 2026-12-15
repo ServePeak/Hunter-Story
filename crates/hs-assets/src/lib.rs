@@ -207,11 +207,23 @@ fn build(
         };
         let mut hdr = [0u8; 4];
         dec.read_exact(&mut hdr).expect("atlas palette header");
-        let n = u32::from_le_bytes(hdr) as usize;
+        // Round 12 (v3): high bit of the count marks channel-planar
+        // palette storage ([A][R][G][B] rows, colours sorted by
+        // (A,R,G,B) desc). Plain counts are the v1/v2 interleaved form.
+        let raw_n = u32::from_le_bytes(hdr);
+        let planar = raw_n & 0x8000_0000 != 0;
+        let n = (raw_n & 0x7fff_ffff) as usize;
         let mut pal_bytes = vec![0u8; n * 4];
         dec.read_exact(&mut pal_bytes)
             .expect("atlas palette colours");
-        let palette: Vec<[u8; 4]> = pal_bytes.as_chunks::<4>().0.to_vec();
+        let palette: Vec<[u8; 4]> = if planar {
+            let (a, rest) = pal_bytes.split_at(n);
+            let (r, rest) = rest.split_at(n);
+            let (g, b) = rest.split_at(n);
+            (0..n).map(|i| [r[i], g[i], b[i], a[i]]).collect()
+        } else {
+            pal_bytes.as_chunks::<4>().0.to_vec()
+        };
         let texels = (man_pre.w * man_pre.h) as usize;
         let mut idx = vec![0u16; texels];
         let mut staging = [0u8; 64 * 1024];
