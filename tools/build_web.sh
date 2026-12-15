@@ -15,8 +15,8 @@ command -v wasm-bindgen >/dev/null 2>&1 \
 
 echo ">> cargo build hs-web (wasm32-unknown-unknown)"
 CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-false}" \
-  cargo build --release -p hs-web --target wasm32-unknown-unknown
-WASM=target/wasm32-unknown-unknown/release/hs_web.wasm
+  cargo build --profile wasm-release -p hs-web --target wasm32-unknown-unknown
+WASM=target/wasm32-unknown-unknown/wasm-release/hs_web.wasm
 [[ -f "$WASM" ]] || { echo "error: $WASM missing after build" >&2; exit 1; }
 
 echo ">> wasm-bindgen -> $DIST"

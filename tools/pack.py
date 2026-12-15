@@ -407,6 +407,11 @@ for _i in range(6):
     rects["digitkey"].append({"frame": _i + 1, "x": 0, "y": _y, "w": _im.width, "h": _im.height, "ox": 0.0, "oy": -5.0})
 save_png_none(_new, f"{OUT}/atlas.png")
 save_palette_z(_new, f"{OUT}/atlas.pal.z")
+# NOTE (round 5): pack.py emits the original 2048-wide shelf atlas.
+# The SHIPPED pack is tools/repack_atlas.py's MaxRects-BAF re-placement
+# of these same rects at 1536 wide (2.9% waste). After any pack.py
+# regen, run: python3 tools/repack_atlas.py
+
 json.dump({"w": W2, "h": _total_h, "sprites": rects}, open(f"{OUT}/manifest.json", "w"), separators=(",", ":"))
 # Bold = system Arial Bold. The FFDec-exported 1205 subset TTF has a broken
 # cmap for ab_glyph (digits map to glyph 0/.notdef - verified cont226), so

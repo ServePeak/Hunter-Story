@@ -156,36 +156,41 @@ fn build(
         (rgba, Vec::new(), Vec::new(), w, h)
     } else {
         use std::io::Read as _;
-        let mut raw = Vec::new();
-        // atlas.pal.z v2 is a brotli stream (q11, -255 KiB vs zlib-9);
-        // v1 zlib streams (0x78 ...) still decode for hot-swapped packs.
-        if atlas_png.first() == Some(&0x78) {
-            flate2::read::ZlibDecoder::new(atlas_png)
-                .read_to_end(&mut raw)
-                .expect("atlas palette inflate (zlib)");
+        // Round-5 load-peak: stream the inflate directly into the u16
+        // index buffer (64 KiB staging chunks) instead of materialising
+        // the full 11.67 MB raw Vec next to the 11.45 MB index Vec.
+        // Peak during build drops from raw+idx (~23 MB) to idx+chunk.
+        // atlas.pal.z v2 is brotli; v1 zlib (0x78...) still decodes.
+        let mut dec: Box<dyn std::io::Read> = if atlas_png.first() == Some(&0x78) {
+            Box::new(flate2::read::ZlibDecoder::new(atlas_png))
         } else {
-            brotli_decompressor::Decompressor::new(atlas_png, 8192)
-                .read_to_end(&mut raw)
-                .expect("atlas palette inflate (brotli)");
+            Box::new(brotli_decompressor::Decompressor::new(atlas_png, 8192))
+        };
+        let mut hdr = [0u8; 4];
+        dec.read_exact(&mut hdr).expect("atlas palette header");
+        let n = u32::from_le_bytes(hdr) as usize;
+        let mut pal_bytes = vec![0u8; n * 4];
+        dec.read_exact(&mut pal_bytes)
+            .expect("atlas palette colours");
+        let palette: Vec<[u8; 4]> = pal_bytes.as_chunks::<4>().0.to_vec();
+        let texels = (man_pre.w * man_pre.h) as usize;
+        let mut idx = vec![0u16; texels];
+        let mut staging = [0u8; 64 * 1024];
+        let mut filled = 0usize;
+        while filled < texels {
+            let chunk_texels = (texels - filled).min(staging.len() / 2);
+            dec.read_exact(&mut staging[..chunk_texels * 2])
+                .expect("atlas palette indices");
+            for (i, pair) in staging[..chunk_texels * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                idx[filled + i] = u16::from_le_bytes(*pair);
+            }
+            filled += chunk_texels;
         }
-        let n = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-        let idx_off = 4 + n * 4;
-        let idx_bytes = &raw[idx_off..];
-        // Round-3 load-peak: convert indices in raw's own tail buffer when
-        // possible is unsafe-free via bytemuck-free chunk copy; drop `raw`
-        // before materialising the palette Vec so peak = raw + idx only
-        // (was raw + palette-bytes + idx + palette-chunks).
-        let mut idx = vec![0u16; idx_bytes.len() / 2];
-        for (i, pair) in idx_bytes.as_chunks::<2>().0.iter().enumerate() {
-            idx[i] = u16::from_le_bytes(*pair);
-        }
-        assert_eq!(
-            idx.len() as u32,
-            man_pre.w * man_pre.h,
-            "palette texel count"
-        );
-        let palette: Vec<[u8; 4]> = raw[4..idx_off].as_chunks::<4>().0.to_vec();
-        drop(raw);
         (Vec::new(), idx, palette, man_pre.w, man_pre.h)
     };
     let man = man_pre;
@@ -633,7 +638,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(chk, 0x343dbc7786394c); // position-weighted: changed by 1536-wide repack; all 314 rects pixel-verified identical
+        assert_eq!(chk, 0x2e9b7f47486ed0); // position-weighted: MaxRects-BAF repack (round 5, tools/repack_atlas.py); all 314 rects pixel-verified identical vs previous placement
     }
 
     #[test]

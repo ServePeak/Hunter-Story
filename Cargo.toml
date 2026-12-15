@@ -21,11 +21,14 @@ version = "1.0.0"
 # static/skills ~1.14x, intro/pack ~1.04x; 25/25 hashes identical;
 # android/ios-check/wasm all build; bench binary 5.1MB vs 5.2MB thin.
 # Cost: longer link (Android cold ~3min vs thin incremental).
-# panic=abort measured on wasm (via rustflags): 0-byte delta — wasm
-# unwind never emitted landing pads worth keeping; left unset so
-# the web rAF loop's catch_unwind keeps working.
+# panic=abort (round 5): desktop -529,784 B measured (eh_frame/unwind
+# tables + landing pads). No catch_unwind outside hs-web. Wasm builds
+# use --profile wasm-release below (panic=unwind): wasm-bindgen closure
+# glue requires unwind, and the rAF loop's catch_unwind surfacing works
+# only there (wasm panic delta was measured 0 in round 1).
 # codegen-units=1 for whole-crate LLVM opt.
 [profile.release]
+panic = "abort"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
@@ -34,6 +37,12 @@ codegen-units = 1
 # separate debug info policy below (debuginfo=0 default; set 2 +
 # split-debuginfo for crash-symbolicated development builds).
 strip = true
+
+# Wasm release: same as release but unwind (see panic note above).
+# tools/build_web.sh and docs/BUILDING.md pass --profile wasm-release.
+[profile.wasm-release]
+inherits = "release"
+panic = "unwind"
 
 # Profiling builds for Android (simpleperf): optimized code with line symbols.
 [profile.profiling]
