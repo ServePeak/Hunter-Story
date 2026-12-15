@@ -9,7 +9,7 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
-## [1.2.0] — 2026-12-15
+## [1.1.3] — 2026-12-15
 
 ### Changed
 

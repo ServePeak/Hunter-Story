@@ -1,4 +1,4 @@
-# HunterStory — v1.2.0
+# HunterStory — v1.1.3
 
 **▶ Play in your browser:** <https://servepeak.github.io/Hunter-Story/>
 
