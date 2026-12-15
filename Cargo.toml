@@ -29,7 +29,14 @@ version = "1.0.0"
 # codegen-units=1 for whole-crate LLVM opt.
 [profile.release]
 panic = "abort"
-opt-level = 3
+# Round 12 split optimization: dependency crates compile at opt-level
+# "s" (they are cold in this app - wgpu/naga/rustls glue around one
+# blit shader), first-party crates stay at 3 where every hot loop
+# lives. Measured: desktop -905,128 B (6,257,480 -> 5,352,352) for
+# <=+9% on the slowest bench scenario (most <=5%, pack_load -2%) vs
+# all-opt3; all-"s" would save a further 123K but regresses renders
+# +70..151%. wasm-release inherits this profile too.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 # Strip the symbol table: measured -1.12 MB (-9.9%) on the desktop
@@ -37,6 +44,13 @@ codegen-units = 1
 # separate debug info policy below (debuginfo=0 default; set 2 +
 # split-debuginfo for crash-symbolicated development builds).
 strip = true
+
+[profile.release.package.hs-core]
+opt-level = 3
+[profile.release.package.hs-render]
+opt-level = 3
+[profile.release.package.hs-assets]
+opt-level = 3
 
 # Wasm release: same as release but unwind (see panic note above).
 # tools/build_web.sh and docs/BUILDING.md pass --profile wasm-release.
