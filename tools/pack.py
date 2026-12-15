@@ -440,6 +440,11 @@ print(f"atlas {W}x{atlas_h} rects={sum(len(v) for v in rects.values())} sprites=
 # are what embedded builds ship. Regenerated here so pack changes can't
 # silently desync the embedded path. Frame PNGs are IDAT-recompressed
 # zlib-9 on their filtered scanlines first (round-2 step, -39KB).
+# Round 6: frames.br stores per-frame brotli11(raw RGB) instead of the
+# PNG bytes: concatenated PNG IDAT zlib streams cannot share a
+# dictionary across frames, raw RGB can (301,495 -> 181,989 B). The
+# on-disk frame_*.png files are unchanged (disk packs still read them);
+# hs-assets dispatches PNG vs brotli-RGB by signature.
 import struct as _st, zlib as _zl, subprocess as _sp
 def _brotli11(raw):
     try:
@@ -464,7 +469,12 @@ _meta_raw = b"".join(_st.pack("<I", _n) for _n in [len(_man)] + [len(_f) for _f 
 _b = _brotli11(_meta_raw)
 if _b is not None: open(f"{OUT}/packmeta.br", "wb").write(_b)
 _uniq = [_n for _n in range(1, 18) if _n not in (15, 17)]
-_fb = [open(f"{OUT}/frame_{_n}.png", "rb").read() for _n in _uniq]
+from PIL import Image as _Image
+_fb = []
+for _n in _uniq:
+    _im = _Image.open(f"{OUT}/frame_{_n}.png").convert("RGB")
+    assert _im.size == (640, 300), _n
+    _fb.append(_sp.run(["brotli", "-q", "11", "-c"], input=_im.tobytes(), capture_output=True, check=True).stdout)
 _frames_raw = b"".join(_st.pack("<I", len(_x)) for _x in _fb) + b"".join(_fb)
 _b = _brotli11(_frames_raw)
 if _b is not None: open(f"{OUT}/frames.br", "wb").write(_b)

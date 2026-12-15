@@ -82,6 +82,41 @@ struct ManifestRect {
     oy: f32,
 }
 
+/// Decode one stored frame blob to RGBA8 with alpha forced to 255
+/// (the historical frame() post-step). Embedded packs store per-frame
+/// brotli11(raw RGB) since round 6; manual/disk packs store PNG bytes.
+/// PNG dispatch is by signature, which brotli streams cannot forge
+/// (a brotli stream starting 0x89 0x50 0x4E 0x47 would be required).
+fn decode_frame_blob(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    if bytes.starts_with(b"\x89PNG") {
+        let (mut px, w, h) = decode_png(bytes)?;
+        debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
+        for i in (3..px.len()).step_by(4) {
+            px[i] = 255;
+        }
+        Some(px)
+    } else {
+        let mut rgb = Vec::with_capacity((FRAME_W * FRAME_H * 3) as usize);
+        brotli_decompressor::Decompressor::new(bytes, 8192)
+            .read_to_end(&mut rgb)
+            .ok()?;
+        if rgb.len() != (FRAME_W * FRAME_H * 3) as usize {
+            return None;
+        }
+        let mut px = vec![255u8; (FRAME_W * FRAME_H * 4) as usize];
+        for (src, dst) in rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(px.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst[..3].copy_from_slice(src);
+        }
+        Some(px)
+    }
+}
+
 /// Decode PNG bytes to (RGBA8 pixels, width, height) via png+zlib-rs.
 pub fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     // cont791 R7: png 0.18 + zlib-rs inflate. Decode output is byte-identical
@@ -313,11 +348,8 @@ impl AssetPack {
                 }
             }
         }
-        let (mut px, w, h) = decode_png(png)?;
-        debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
-        for i in (3..px.len()).step_by(4) {
-            px[i] = 255;
-        }
+        let px = decode_frame_blob(png)?;
+        debug_assert_eq!(px.len(), (FRAME_W * FRAME_H * 4) as usize);
         let out = px.clone();
         *self.frame_cache.borrow_mut() = Some((n, px));
         Some(out)
@@ -347,13 +379,10 @@ impl AssetPack {
         let Some(png) = self.frame_pngs.get(n - 1) else {
             return false;
         };
-        let Some((mut px, w, h)) = decode_png(png) else {
+        let Some(px) = decode_frame_blob(png) else {
             return false;
         };
-        debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
-        for i in (3..px.len()).step_by(4) {
-            px[i] = 255;
-        }
+        debug_assert_eq!(px.len(), (FRAME_W * FRAME_H * 4) as usize);
         out.clear();
         out.extend_from_slice(&px);
         *self.frame_cache.borrow_mut() = Some((n, px));
@@ -512,12 +541,16 @@ impl AssetPack {
                 .expect("embedded pack blob inflate");
             raw
         }
-        // Round-3: manifest+fonts ship as one brotli blob (packmeta.br,
-        // 53,862 B vs 109,849 B loose) and the 15 unique frame PNGs as one
-        // joint brotli blob (frames.br, 301,495 B vs 317,358 B loose).
-        // Layout: packmeta = [u32 x5 lens][manifest][arial][bold][full][bold_sub];
-        // frames = [u32 x15 unique lens][png bytes...] for frames 1..14,16;
-        // 15==12 and 17==16 (byte-identical files, verified).
+        // Round-3: manifest+fonts ship as one brotli blob (packmeta.br).
+        // Round-6: frames ship as per-frame brotli11(raw RGB 640x300)
+        // blobs inside one outer brotli stream (frames.br 181,989 B vs
+        // 301,495 B for concatenated PNGs: PNG IDAT zlib streams cannot
+        // share a dictionary across frames; raw RGB can). Layout:
+        // packmeta = [u32 x5 lens][manifest][arial][bold][full][bold_sub];
+        // frames = [u32 x15 unique lens][per-frame brotli RGB...] for
+        // frames 1..14,16; 15==12 and 17==16 (byte-identical, verified).
+        // Manual/disk packs still pass real PNGs; frame()/frame_into()
+        // dispatch on the PNG signature.
         let meta = inflate(include_bytes!("../../../assets/pack/packmeta.br"));
         // Header: five u32 lengths [manifest, arial, bold, full, bold_sub].
         let mut hdr = [0usize; 5];

@@ -11,7 +11,6 @@ hs-core = { path = "../hs-core" }
 hs-assets = { path = "../hs-assets" }
 hs-render = { path = "../hs-render" }
 winit = { version = "0.30", features = ["android-native-activity"] }
-wgpu = "24"
 pollster = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -33,6 +32,18 @@ bytemuck = { version = "1", features = ["derive"] }
 # Android/iOS dlopen). A/B on this machine (6 interleaved rounds):
 # renders neutral (0.995-1.021x), pack_load -22% (6/6 wins),
 # RSS-after-pack 71.5MiB -> 47.8MiB. Not used on wasm either.
+
+# Per-target wgpu backends (round 6): default features compile every
+# backend (dx12+metal+webgpu) into every binary; each platform only
+# ever runs one. naga was 822 KiB of .text in the all-backend build.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["wgsl", "metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["wgsl", "dx12"] }
+
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "macos"), not(target_os = "ios")))'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["wgsl", "vulkan-portability"] }
 
 [target.'cfg(target_os = "ios")'.build-dependencies]
 
