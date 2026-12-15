@@ -28,6 +28,9 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.10"
 bytemuck = { version = "1", features = ["derive"] }
+# Round 8: precompiled Naga IR shader (no WGSL parser in binary).
+postcard = { version = "1", features = ["alloc"] }
+naga = { version = "24", features = ["deserialize"] }
 # cont952: mimalloc global allocator (desktop only; its TLS breaks
 # Android/iOS dlopen). A/B on this machine (6 interleaved rounds):
 # renders neutral (0.995-1.021x), pack_load -22% (6/6 wins),
@@ -37,13 +40,13 @@ bytemuck = { version = "1", features = ["derive"] }
 # backend (dx12+metal+webgpu) into every binary; each platform only
 # ever runs one. naga was 822 KiB of .text in the all-backend build.
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-wgpu = { version = "24", default-features = false, features = ["wgsl", "metal"] }
+wgpu = { version = "24", default-features = false, features = ["naga-ir", "metal"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { version = "24", default-features = false, features = ["wgsl", "dx12"] }
+wgpu = { version = "24", default-features = false, features = ["naga-ir", "dx12"] }
 
 [target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "macos"), not(target_os = "ios")))'.dependencies]
-wgpu = { version = "24", default-features = false, features = ["wgsl", "vulkan-portability"] }
+wgpu = { version = "24", default-features = false, features = ["naga-ir", "vulkan-portability"] }
 
 [target.'cfg(target_os = "ios")'.build-dependencies]
 

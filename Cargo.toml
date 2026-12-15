@@ -48,3 +48,13 @@ panic = "unwind"
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"
+
+# Vendored wgpu 24.0.5 with indirect-validation dropped (round 8):
+# upstream hardwires that feature on non-wasm targets, forcing naga's
+# WGSL parser into every binary. This app ships precompiled Naga IR
+# (assets/blit.ir.postcard) and never uses indirect draws, so the
+# validation bind group is dead code. Bump by re-vendoring the new
+# wgpu release and re-applying the one-stanza Cargo.toml edit marked
+# "VENDORED PATCH" in vendor/wgpu/Cargo.toml.
+[patch.crates-io]
+wgpu = { path = "vendor/wgpu" }

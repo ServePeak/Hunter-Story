@@ -1347,9 +1347,14 @@ impl App {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        // Round 8: precompiled Naga IR (598 B postcard) - no WGSL
+        // parser in any binary. Regenerate from SHADER below with
+        // tools/regen_shader.py (naga 24, matching wgpu 24).
+        let blit_module: wgpu::naga::Module =
+            postcard::from_bytes(BLIT_IR).expect("blit.ir.postcard deserialize");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blit"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(blit_module)),
         });
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -1596,6 +1601,11 @@ impl App {
     }
 }
 
+const BLIT_IR: &[u8] = include_bytes!("../../../assets/blit.ir.postcard");
+
+/// WGSL source of BLIT_IR (readable source of truth; never parsed at
+/// runtime). After editing, run `python3 tools/regen_shader.py`.
+#[allow(dead_code)] // source-of-truth for tools/regen_shader.py, intentionally unreferenced
 const SHADER: &str = r#"
 @group(0) @binding(0) var t: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
