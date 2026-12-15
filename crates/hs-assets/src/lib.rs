@@ -185,7 +185,11 @@ fn build(
     // blob: zlib( [u32 ncolors LE][ncolors*RGBA][u16 indices LE] ).
     // Colours are exact (56,127-entry table); RAM stores 2 bytes/texel
     // instead of 4. Manifest carries the dimensions either way.
-    let man_pre: Manifest = serde_json::from_slice(manifest_json).expect("manifest.json parse");
+    // Round 7: from_str (single serde_json reader path; pack manifests
+    // are UTF-8 by construction - pack.py writes them).
+    let man_pre: Manifest =
+        serde_json::from_str(std::str::from_utf8(manifest_json).expect("manifest.json utf8"))
+            .expect("manifest.json parse");
     let (atlas, atlas_idx, palette, aw, ah) = if atlas_png.starts_with(b"\x89PNG") {
         let (rgba, w, h) = decode_png(atlas_png).expect("atlas.png decode");
         (rgba, Vec::new(), Vec::new(), w, h)

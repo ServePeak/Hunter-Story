@@ -95,7 +95,26 @@ def main():
         print("check-only: rect pixels verified, nothing written")
         return
     n = len(pal) // 4
-    blob = struct.pack("<I", n) + pal + b"".join(struct.pack("<H", v) for v in newidx)
+    # Round 7: remap palette indices by first-use in the new scan order.
+    # Resolved RGBA is unchanged (palette entries move with their
+    # indices); brotli-11 shrinks 893,106 -> 889,700 because repeated
+    # colours cluster in index space. Loader is agnostic (palette+idx
+    # travel together). Frequency order measured worse (+11,980).
+    order, seen = [], set()
+    for v in newidx:
+        if v not in seen:
+            seen.add(v); order.append(v)
+    assert len(order) == n, "every palette colour is used (verified round 6)"
+    remap = [0] * n
+    newpal = bytearray(len(pal))
+    for new_i, old_i in enumerate(order):
+        remap[old_i] = new_i
+        newpal[new_i * 4:new_i * 4 + 4] = pal[old_i * 4:old_i * 4 + 4]
+    # Verify remap resolves identically for every texel colour used.
+    for old_i in range(n):
+        assert newpal[remap[old_i] * 4:remap[old_i] * 4 + 4] == pal[old_i * 4:old_i * 4 + 4]
+    newidx = [remap[v] for v in newidx]
+    blob = struct.pack("<I", n) + bytes(newpal) + b"".join(struct.pack("<H", v) for v in newidx)
     comp = subprocess.run(["brotli", "-q", "11", "-c"], input=blob,
                           capture_output=True, check=True).stdout
     (OUT / "atlas.pal.z").write_bytes(comp)
