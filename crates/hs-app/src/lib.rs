@@ -26,6 +26,11 @@ use winit::window::{Window, WindowId};
 
 const STEP: f64 = 1.0 / 30.0;
 
+/// App-private writable directory set at startup on Android/iOS (where
+/// cwd is unwritable: Android NativeActivity cwd is "/", iOS app cwd is
+/// read-only). Set before first save access; see android_main/run().
+static MOBILE_SAVE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
 fn save_path() -> std::path::PathBuf {
     // cont789 NEW-37a: resolve once (env read at first call - same semantics);
     // was create_dir_all + 2 exists() stats per edge-triggered save.
@@ -33,10 +38,26 @@ fn save_path() -> std::path::PathBuf {
         std::sync::LazyLock::new(resolve_save_path);
     CACHED.clone()
 }
+
+/// is the desktop path; the mobile_save_path_is_absolute test asserts the
+/// injected-dir branch yields an absolute path (the Android/iOS bug was a
+/// cwd-relative fallthrough into a read-only "/").
+#[cfg(test)]
+fn save_path_for_test() -> std::path::PathBuf {
+    resolve_save_path_with(None)
+}
 fn resolve_save_path() -> std::path::PathBuf {
+    resolve_save_path_with(MOBILE_SAVE_DIR.get().map(|p| p.as_path()))
+}
+fn resolve_save_path_with(mobile_dir: Option<&std::path::Path>) -> std::path::PathBuf {
     // HS_SAVE_DIR override (tests/automation)
     if let Ok(d) = std::env::var("HS_SAVE_DIR") {
         return std::path::PathBuf::from(d).join("hunterstory_save.json");
+    }
+    // Android/iOS: app-private dir injected at startup (cwd is read-only).
+    if let Some(dir) = mobile_dir {
+        let _ = std::fs::create_dir_all(dir);
+        return dir.join("hunterstory_save.json");
     }
     // macOS .app: ~/Library/Application Support/HunterStory/hunterstory_save.json
     #[cfg(target_os = "macos")]
@@ -58,6 +79,9 @@ fn resolve_save_path() -> std::path::PathBuf {
             return app_save;
         }
     }
+    // Desktop (Windows/Linux dev runs): cwd-relative, writable there.
+    // Mobile never reaches here: MOBILE_SAVE_DIR is set in android_main /
+    // run() before the first save access.
     std::path::PathBuf::from("hunterstory_save.json")
 }
 
@@ -1458,16 +1482,26 @@ impl App {
     }
     fn set_win_size(&mut self, ww: f64, wh: f64) {
         self.win_size = (ww, wh);
-        // Input letterbox ALWAYS plain-fits the physical surface size —
-        // it must match the blit shader, which letterbox-fits too.
-        // Resolution modes only drive the window's logical size +
-        // resizable lock (see apply_res_mode); at 1x on a 2x display
-        // the surface is 1280x600 physical for a 640x300 window and
-        // the fit maps input correctly. Mobile always fits as well.
-        let (scale, ox, oy) = hs_render::letterbox_fit(ww, wh);
+        // Input letterbox must match the blit viewport exactly.
+        // Dynamic: plain-fit the surface. Fixed 1x/2x: stage at exactly
+        // factor*stage px centered (clamped to fit small screens) — the
+        // same css_fit_size math the web shell uses, so mobile/web/desktop
+        // modes behave identically. (Desktop fixed modes also resize the
+        // window to the exact size, where this degenerates to plain-fit.)
+        let (dw, _dh, ox, oy) = surface_viewport(ww, wh, self.sim.save.res_scale);
+        let scale = if dw > 0.0 { dw / W as f64 } else { 1.0 };
         self.lb_scale = scale.max(0.01);
         self.lb_ox = ox;
         self.lb_oy = oy;
+    }
+    /// Recompute letterbox after a res-mode change (mobile: the mode now
+    /// takes effect via surface_viewport; desktop handled by apply_res_mode).
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn refresh_letterbox(&mut self) {
+        let (ww, wh) = self.win_size;
+        self.set_win_size(ww, wh);
+        self.scene_dirty = true;
+        self.full_upload = true;
     }
     /// Window inner size (logical px) for a resolution mode + optional
     /// current size. Fixed modes size the window to the exact stage
@@ -1587,8 +1621,10 @@ impl App {
             }
             #[cfg(any(target_os = "ios", target_os = "android"))]
             {
-                // Mobile: mode is inert (always fits screen).
-                self.set_win_size(self.win_size.0, self.win_size.1);
+                // Mobile: fixed modes letterbox the stage at exactly
+                // factor*stage px inside the surface (surface_viewport);
+                // Dynamic plain-fits. Takes effect immediately.
+                self.refresh_letterbox();
             }
         }
     }
@@ -2002,23 +2038,38 @@ impl App {
         // cont789 NEW-47a: uniform values only change on resize; skip the
         // 32B write_buffer when (width,height) match the last upload.
         {
-            static LAST_UNI: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
+            static LAST_UNI: std::sync::Mutex<(u32, u32, u32, u32, u8)> =
+                std::sync::Mutex::new((0, 0, 0, 0, 255));
             let mut last = LAST_UNI.lock().unwrap();
-            if *last != (config.width, config.height) {
+            // Viewport-aware key: res-mode changes at the same surface size
+            // must re-upload (fixed modes shrink the drawn stage rect).
+            let (vdw, vdh, _, _) = surface_viewport(
+                config.width as f64,
+                config.height as f64,
+                self.sim.save.res_scale,
+            );
+            let key = (
+                config.width,
+                config.height,
+                vdw as u32,
+                vdh as u32,
+                self.sim.save.res_scale,
+            );
+            if *last != key {
                 if let Some(buf) = &self.uni_buf {
                     let data: [f32; 8] = [
                         config.width as f32,
                         config.height as f32,
-                        W as f32,
-                        H as f32,
-                        0.0,
-                        0.0,
+                        vdw as f32,
+                        vdh as f32,
+                        self.lb_ox as f32,
+                        self.lb_oy as f32,
                         0.0,
                         0.0,
                     ];
                     queue.write_buffer(buf, 0, bytemuck::cast_slice(&data));
                 }
-                *last = (config.width, config.height);
+                *last = key;
             }
         }
         // cont686 H1: upload only the dirty scanline band when possible.
@@ -2125,29 +2176,47 @@ impl App {
     }
 }
 
+/// Display rect (w, h, ox, oy) of the 640x300 stage inside a (sw, sh)
+/// physical surface for a resolution mode. Dynamic (factor 0) plain-fits
+/// the surface; fixed 1x/2x shows the stage at exactly factor*stage px,
+/// centered, clamped to fit smaller surfaces (aspect preserved) — the
+/// same math as hs_render::css_fit_size (web). Pure: unit-tested.
+fn surface_viewport(sw: f64, sh: f64, res_scale: u8) -> (f64, f64, f64, f64) {
+    let f = hs_core::res_scale_factor(res_scale);
+    let (dw, dh) = if f > 0 {
+        let dw = W as f64 * f as f64;
+        let dh = H as f64 * f as f64;
+        let k = (sw.max(1.0) / dw).min(sh.max(1.0) / dh).min(1.0);
+        (dw * k, dh * k)
+    } else {
+        let (scale, _, _) = hs_render::letterbox_fit(sw, sh);
+        (W as f64 * scale, H as f64 * scale)
+    };
+    (dw, dh, (sw - dw) * 0.5, (sh - dh) * 0.5)
+}
+
 const BLIT_IR: &[u8] = include_bytes!("../../../assets/blit.ir.postcard");
 
 /// WGSL source of BLIT_IR (readable source of truth; never parsed at
 /// runtime). After editing, run `python3 tools/regen_shader.py`.
+/// view.game is the DISPLAY size (px) of the stage rect chosen by
+/// surface_viewport; view.off is its top-left offset in the surface.
 #[allow(dead_code)] // source-of-truth for tools/regen_shader.py, intentionally unreferenced
 const SHADER: &str = r#"
 @group(0) @binding(0) var t: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
-struct View { surface: vec2<f32>, game: vec2<f32>, pad: vec4<f32> }
+struct View { surface: vec2<f32>, game: vec2<f32>, off: vec2<f32>, pad: vec2<f32> }
 @group(0) @binding(2) var<uniform> view: View;
 @vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     var p = array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0), vec2<f32>(3.0,-1.0), vec2<f32>(-1.0,3.0));
     return vec4<f32>(p[i], 0.0, 1.0);
 }
 @fragment fn fs_main(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
-    let scale = min(view.surface.x / view.game.x, view.surface.y / view.game.y);
-    let disp = view.game * scale;
-    let off = (view.surface - disp) * 0.5;
-    let local = fc.xy - off;
-    if (local.x < 0.0 || local.y < 0.0 || local.x >= disp.x || local.y >= disp.y) {
+    let local = fc.xy - view.off;
+    if (local.x < 0.0 || local.y < 0.0 || local.x >= view.game.x || local.y >= view.game.y) {
         return vec4<f32>(0.0784, 0.0863, 0.1098, 1.0);
     }
-    return textureSample(t, samp, local / disp);
+    return textureSample(t, samp, local / view.game);
 }
 "#;
 
@@ -2678,6 +2747,12 @@ fn default_app() -> App {
 /// Desktop (macOS/Windows/Linux) entry point. Also the iOS entry point:
 /// winit's iOS platform calls `main` via its UIApplicationMain bootstrap.
 pub fn run() {
+    // iOS: cwd is the app bundle (read-only). HOME points at the app
+    // sandbox; save under its Documents dir.
+    #[cfg(target_os = "ios")]
+    if let Ok(home) = std::env::var("HOME") {
+        let _ = MOBILE_SAVE_DIR.set(std::path::PathBuf::from(home).join("Documents"));
+    }
     let mut app = default_app();
     let event_loop = EventLoop::new().expect("event loop");
     let _ = event_loop.run_app(&mut app);
@@ -2689,6 +2764,11 @@ pub fn run() {
 #[no_mangle]
 pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
+    // App-private writable dir (cwd "/" is read-only; save must never be
+    // cwd-relative on Android). Set before default_app()/load_save().
+    if let Some(dir) = app.internal_data_path() {
+        let _ = MOBILE_SAVE_DIR.set(dir);
+    }
     let mut hs = default_app();
     let mut builder = winit::event_loop::EventLoopBuilder::<()>::new();
     builder.with_android_app(app);
@@ -3088,5 +3168,37 @@ mod lifecycle_tests {
         // Normal rotate: new physical size, live surface -> configure.
         assert!(should_configure_surface(2400, 1080, true));
         assert!(should_configure_surface(1080, 2400, true));
+    }
+
+    #[test]
+    fn mobile_save_path_is_absolute() {
+        // Bug: on Android resolve_save_path fell through to cwd-relative
+        // "hunterstory_save.json"; NativeActivity cwd is "/" (read-only),
+        // so every store_save write failed silently. The injected
+        // app-private dir branch must yield an absolute path verbatim.
+        let dir = std::path::Path::new("/data/user/0/com.servepeak.hunterstory/files");
+        let p = resolve_save_path_with(Some(dir));
+        assert!(p.is_absolute(), "save path must be absolute: {p:?}");
+        assert_eq!(p, dir.join("hunterstory_save.json"));
+        // And the plain resolved path (what this host uses) is well-formed.
+        let p = save_path_for_test();
+        assert_eq!(p.file_name().unwrap(), "hunterstory_save.json");
+    }
+
+    #[test]
+    fn fixed_res_modes_letterbox_into_surface() {
+        // Bug: on mobile CycleResScale was inert (comment: "mode is inert").
+        // Fixed modes must letterbox the stage at exactly factor*stage px
+        // inside the surface; Dynamic fits the whole surface.
+        // Surface 2400x1080: fit scale would be 3.6.
+        let vp = surface_viewport(2400.0, 1080.0, hs_core::RES_1X);
+        assert_eq!(vp, (640.0, 300.0, 880.0, 390.0));
+        let vp = surface_viewport(2400.0, 1080.0, hs_core::RES_2X);
+        assert_eq!(vp, (1280.0, 600.0, 560.0, 240.0));
+        let vp = surface_viewport(2400.0, 1080.0, hs_core::RES_DYNAMIC);
+        assert_eq!(vp, (2304.0, 1080.0, 48.0, 0.0));
+        // Small fold cover screen: 2x clamps to fit, aspect kept.
+        let vp = surface_viewport(800.0, 600.0, hs_core::RES_2X);
+        assert_eq!(vp, (800.0, 375.0, 0.0, 112.5));
     }
 }

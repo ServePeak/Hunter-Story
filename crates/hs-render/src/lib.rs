@@ -4528,8 +4528,12 @@ fn fmt_num(v: f64) -> String {
     fmt_as2f(v)
 }
 fn fmt_as2f(v: f64) -> String {
-    // AS2 number-to-string: integers bare, else shortest decimal (e.g. 1.48, 12.5);
-    // Infinity/-Infinity/NaN spelled out per AS2 Number::toString.
+    // Number-to-string for the values this game actually displays:
+    // integers bare, everything else capped at hundredths with trailing
+    // zeros trimmed (83.3, 0.29, 12.5). Infinity/-Infinity/NaN spelled
+    // out. (Was raw shortest-repr: 833*0.1 printed "83.30000000000001";
+    // the values reaching here are already quantized to 1-2 decimals by
+    // their AS2 computations, so capping only removes binary noise.)
     if v.is_infinite() {
         return if v > 0.0 {
             "Infinity".into()
@@ -4540,16 +4544,17 @@ fn fmt_as2f(v: f64) -> String {
     if v.is_nan() {
         return "NaN".into();
     }
-    if (v - v.round()).abs() < 0.001 {
-        format!("{}", v.round() as i64)
+    let r = (v * 100.0).round() / 100.0;
+    if r == r.trunc() && r.abs() < 9.0e15 {
+        format!("{}", r as i64)
     } else {
-        format!("{}", v)
+        let s = format!("{:.2}", r);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 fn fmt_pct(v: f64) -> String {
-    // AS2: grader pre-rounds via Math.round(x*10)*0.1, then raw Number::toString
-    // (e.g. 833*0.1 prints "83.30000000000001" in Flash - shortest-repr artifacts
-    // are literal parity, cont447; was re-rounded to 1 decimal here)
+    // Accuracy/repel: AS2 computes Math.round(x*1000)*0.1 (tenths);
+    // fmt_as2f caps display at hundredths (see above).
     format!("{}%", fmt_as2f(v))
 }
 fn draw_damage_hi(
@@ -6877,5 +6882,39 @@ mod tests {
         ptr.blur(&mut sim, &mut down);
         assert!(!down && ptr.pending.is_none() && ptr.active.is_none());
         let _ = pack;
+    }
+    #[test]
+    fn score_pct_caps_at_hundredths() {
+        // Bug: 833*0.1 formatted via raw shortest-repr printed
+        // "83.30000000000001%" (and 3*0.1 -> "0.30000000000000004%").
+        // Display must cap at hundredths, trimming trailing zeros.
+        assert_eq!(fmt_pct(833.0 * 0.1), "83.3%");
+        assert_eq!(fmt_pct(3.0 * 0.1), "0.3%");
+        assert_eq!(fmt_pct(667.0 * 0.1), "66.7%");
+        assert_eq!(fmt_pct(100.0), "100%");
+        assert_eq!(fmt_pct(0.0), "0%");
+        assert_eq!(fmt_pct(12.5), "12.5%");
+        assert_eq!(fmt_pct(89.99), "89.99%");
+        assert_eq!(fmt_pct(83.333), "83.33%");
+    }
+
+    #[test]
+    fn gradepart_percent_caps_at_hundredths() {
+        // Mission-list type-2: gradepart = round(10000*s/gs)/100 is an exact
+        // hundredth by construction; formatting must never show digit noise.
+        for n in [1i64, 7, 29, 8330, 9999, 10000] {
+            let gp = n as f64 / 100.0;
+            let s = fmt_as2f(gp);
+            assert!(!s.contains("000000"), "n={n} gp={gp} -> {s:?}");
+            assert_eq!(
+                s,
+                format!("{:.*}", 2, gp)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+            );
+        }
+        assert_eq!(fmt_as2f(8330.0 / 100.0), "83.3");
+        assert_eq!(fmt_as2f(1.0 / 100.0), "0.01");
+        assert_eq!(fmt_as2f(10000.0 / 100.0), "100");
     }
 }
