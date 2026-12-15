@@ -364,7 +364,9 @@ fn crc32(data: &[u8]) -> u32 {
 /// Encode a save as a single-line transfer code (see module note above).
 pub fn encode_save_code(save: &Save) -> Result<String, String> {
     use std::io::Write;
-    let json = serde_json::to_vec(save).map_err(|e| e.to_string())?;
+    // Round 7: single writer path (to_string) - identical bytes to the
+    // former to_vec, keeps one serde_json writer instantiation.
+    let json = save.export_json().into_bytes();
     let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
     enc.write_all(&json).map_err(|e| e.to_string())?;
     let mut payload = enc.finish().map_err(|e| e.to_string())?;
@@ -397,7 +399,10 @@ pub fn decode_save_code(code: &str) -> Result<Save, String> {
     if crc32(&json) != expect_crc {
         return Err("save code checksum mismatch (corrupted or truncated)".into());
     }
-    serde_json::from_slice(&json).map_err(|e| format!("save code parse: {e}"))
+    // Round 7: single reader path (from_str). Encoder output is UTF-8;
+    // non-UTF-8 payloads fail here instead of inside serde (same refusals).
+    let text = std::str::from_utf8(&json).map_err(|e| format!("save code parse: {e}"))?;
+    serde_json::from_str(text).map_err(|e| format!("save code parse: {e}"))
 }
 
 impl Save {

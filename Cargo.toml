@@ -13,7 +13,7 @@ default-members = ["crates/hs-core", "crates/hs-assets", "crates/hs-render", "cr
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "1.0.0"
+version = "1.1.3"
 
 # cont686 optimization roadmap Phase 0: opt-level 3 + LTO unlocks
 # cross-crate inlining (AssetPack::rect, apply_commas, ab_glyph traits).
@@ -21,14 +21,54 @@ version = "1.0.0"
 # static/skills ~1.14x, intro/pack ~1.04x; 25/25 hashes identical;
 # android/ios-check/wasm all build; bench binary 5.1MB vs 5.2MB thin.
 # Cost: longer link (Android cold ~3min vs thin incremental).
-# panic=abort left unset: mobile/web stacks prefer unwind for backtraces;
-# revisit per-target later. codegen-units=1 for whole-crate LLVM opt.
+# panic=abort (round 5): desktop -529,784 B measured (eh_frame/unwind
+# tables + landing pads). No catch_unwind outside hs-web. Wasm builds
+# use --profile wasm-release below (panic=unwind): wasm-bindgen closure
+# glue requires unwind, and the rAF loop's catch_unwind surfacing works
+# only there (wasm panic delta was measured 0 in round 1).
+# codegen-units=1 for whole-crate LLVM opt.
 [profile.release]
-opt-level = 3
+panic = "abort"
+# Round 12 split optimization: dependency crates compile at opt-level
+# "s" (they are cold in this app - wgpu/naga/rustls glue around one
+# blit shader), first-party crates stay at 3 where every hot loop
+# lives. Measured: desktop -905,128 B (6,257,480 -> 5,352,352) for
+# <=+9% on the slowest bench scenario (most <=5%, pack_load -2%) vs
+# all-opt3; all-"s" would save a further 123K but regresses renders
+# +70..151%. wasm-release inherits this profile too.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
+# Strip the symbol table: measured -1.12 MB (-9.9%) on the desktop
+# binary (11.32 MB -> 10.20 MB). Backtraces keep file/line via the
+# separate debug info policy below (debuginfo=0 default; set 2 +
+# split-debuginfo for crash-symbolicated development builds).
+strip = true
+
+[profile.release.package.hs-core]
+opt-level = 3
+[profile.release.package.hs-render]
+opt-level = 3
+[profile.release.package.hs-assets]
+opt-level = 3
+
+# Wasm release: same as release but unwind (see panic note above).
+# tools/build_web.sh and docs/BUILDING.md pass --profile wasm-release.
+[profile.wasm-release]
+inherits = "release"
+panic = "unwind"
 
 # Profiling builds for Android (simpleperf): optimized code with line symbols.
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"
+
+# Vendored wgpu 24.0.5 with indirect-validation dropped (round 8):
+# upstream hardwires that feature on non-wasm targets, forcing naga's
+# WGSL parser into every binary. This app ships precompiled Naga IR
+# (assets/blit.ir.postcard) and never uses indirect draws, so the
+# validation bind group is dead code. Bump by re-vendoring the new
+# wgpu release and re-applying the one-stanza Cargo.toml edit marked
+# "VENDORED PATCH" in vendor/wgpu/Cargo.toml.
+[patch.crates-io]
+wgpu = { path = "vendor/wgpu" }

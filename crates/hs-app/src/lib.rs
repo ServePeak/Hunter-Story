@@ -17,15 +17,12 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-/// cont952: mimalloc global allocator (measured: pack_load −22%,
-/// RSS-after-pack −24 MiB, renders neutral). Desktop only: on
-/// Android/iOS the mimalloc TLS breaks dlopen ("TLS symbol ...
-/// IE access model"), so mobile uses the system allocator.
-/// Declared here (the lib crate root) so the desktop bin picks it
-/// up; exactly one declaration may exist in the graph.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// Round 9: mimalloc removed. Fresh interleaved A/B on AssetPack::load
+// through this crate (system vs mimalloc, n=3): load time and peak RSS
+// tied (medians 64.3ms vs 62.4ms, ~25.8MB both), while mimalloc cost
+// +138,272 B of binary. The cont952-era -22% pack_load claim did not
+// reproduce on the current loader; system allocator everywhere now
+// (which also removes the Android/iOS dlopen TLS caveat by construction).
 
 const STEP: f64 = 1.0 / 30.0;
 
@@ -436,16 +433,13 @@ fn google_token_request(form: &[(&str, &str)]) -> Result<serde_json::Value, Stri
         .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    let agent = ureq::Agent::new_with_config(cloud_http_config());
-    let resp = agent
-        .post(GOOGLE_TOKEN_URL)
-        .content_type("application/x-www-form-urlencoded")
-        .send(body)
-        .map_err(|e| format!("Google token request failed: {e}"))?;
-    let text = resp
-        .into_body()
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
+    let text = http_post(
+        GOOGLE_TOKEN_URL,
+        &[],
+        "application/x-www-form-urlencoded",
+        &body,
+    )
+    .map_err(|e| format!("Google token request failed: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("bad Google token response: {e}"))
 }
 
@@ -690,30 +684,404 @@ fn google_sign_in_desktop(
 }
 
 fn drive_find_file(token: &str) -> Result<Option<String>, String> {
-    let agent = ureq::Agent::new_with_config(cloud_http_config());
     let url = format!(
         "{DRIVE_FILES_URL}?spaces=appDataFolder&q={}&fields=files(id,name)",
         url_encode(&drive_list_query())
     );
-    let resp = agent
-        .get(&url)
-        .header("Authorization", format!("Bearer {token}"))
-        .call()
+    let auth = format!("Bearer {token}");
+    let text = http_get(&url, &[("Authorization", &auth)])
         .map_err(|e| format!("Google Drive lookup failed: {e}"))?;
-    let text = resp
-        .into_body()
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok(drive_find_save_file(&v))
 }
 
-/// Shared ureq config for cloud HTTP: bounded so a dead connection can
-/// never hang the cloud worker (or, historically, the event loop).
-fn cloud_http_config() -> ureq::config::Config {
-    ureq::config::Config::builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .build()
+// ---------------------------------------------------------------------------
+// Minimal HTTP/1.1 client for the four Google Drive/OAuth call sites
+// (round 10; replaces ureq + http + ureq_proto). Deliberately narrow:
+// absolute http/https URLs, GET/POST string bodies, Content-Length or
+// chunked responses, <=10 redirects (301/302/303 -> GET, 307/308 replay;
+// Authorization forwarded only to the same host). Non-2xx after redirects
+// is an error carrying the status, matching the former ureq handling.
+// No connection pooling (Connection: close): cloud calls are rare, run on
+// the detached cloud worker, and every socket op is bounded by 30 s
+// timeouts so a dead peer can never hang the worker (the old
+// ureq timeout_global role).
+
+struct Url {
+    secure: bool,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_url(url: &str) -> Result<Url, String> {
+    let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("unsupported URL scheme: {url}"));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.contains('@') {
+        return Err(format!("userinfo in URL not supported: {url}"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            let port: u16 = p.parse().map_err(|_| format!("bad port in URL: {url}"))?;
+            (h.to_string(), port)
+        }
+        _ => (authority.to_string(), if secure { 443 } else { 80 }),
+    };
+    if host.is_empty() {
+        return Err(format!("missing host in URL: {url}"));
+    }
+    Ok(Url {
+        secure,
+        host,
+        port,
+        path: path.to_string(),
+    })
+}
+
+impl Url {
+    fn authority(&self) -> String {
+        let default_port = if self.secure { 443 } else { 80 };
+        if self.port == default_port {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+    fn resolve(&self, location: &str) -> Result<Url, String> {
+        if location.starts_with("https://") || location.starts_with("http://") {
+            parse_url(location)
+        } else if let Some(p) = location.strip_prefix('/') {
+            Ok(Url {
+                secure: self.secure,
+                host: self.host.clone(),
+                port: self.port,
+                path: format!("/{p}"),
+            })
+        } else {
+            // Relative to the current path's directory.
+            let dir = match self.path.rfind('/') {
+                Some(i) => &self.path[..=i],
+                None => "/",
+            };
+            Ok(Url {
+                secure: self.secure,
+                host: self.host.clone(),
+                port: self.port,
+                path: format!("{dir}{location}"),
+            })
+        }
+    }
+}
+
+enum Conn {
+    Plain(std::net::TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>),
+}
+
+impl std::io::Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(buf),
+            Conn::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(buf),
+            Conn::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            Conn::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// Shared rustls config: ring provider + webpki roots + TLS 1.2 (the
+/// level production traffic already used via ureq's rustls config) with
+/// ALPN http/1.1. Built once; the provider install mirrors the former
+/// cloud_http_config side effect.
+fn tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    use std::sync::OnceLock;
+    static CFG: OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = rustls::crypto::CryptoProvider::install_default(provider.clone());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .map_err(|e| format!("TLS protocol versions: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols.push(b"http/1.1".to_vec());
+        Ok(std::sync::Arc::new(cfg))
+    })
+    .clone()
+}
+
+fn connect(url: &Url) -> Result<Conn, String> {
+    use std::io::Write as _;
+    use std::net::ToSocketAddrs as _;
+    let timeout = std::time::Duration::from_secs(30);
+    let addr = (url.host.as_str(), url.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS {}:{}: {e}", url.host, url.port))?
+        .next()
+        .ok_or_else(|| format!("DNS {}:{}: no addresses", url.host, url.port))?;
+    let sock = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("connect {}:{}: {e}", url.host, url.port))?;
+    sock.set_read_timeout(Some(timeout))
+        .map_err(|e| format!("socket timeouts: {e}"))?;
+    sock.set_write_timeout(Some(timeout))
+        .map_err(|e| format!("socket timeouts: {e}"))?;
+    let _ = sock.set_nodelay(true);
+    if !url.secure {
+        return Ok(Conn::Plain(sock));
+    }
+    let server_name = rustls::pki_types::ServerName::try_from(url.host.clone())
+        .map_err(|e| format!("bad server name {}: {e}", url.host))?;
+    let conn = rustls::ClientConnection::new(tls_config()?, server_name)
+        .map_err(|e| format!("TLS client init: {e}"))?;
+    let mut stream = rustls::StreamOwned::new(conn, sock);
+    // Flush drives the TLS handshake (StreamOwned completes IO on
+    // write/flush) under the socket timeouts set above.
+    stream.flush().map_err(|e| format!("TLS handshake: {e}"))?;
+    Ok(Conn::Tls(Box::new(stream)))
+}
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn read_line_limited(
+    r: &mut std::io::BufReader<Conn>,
+    acc: &mut Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    use std::io::BufRead as _;
+    let mut line = Vec::new();
+    let n = r
+        .read_until(b'\n', &mut line)
+        .map_err(|e| format!("read response: {e}"))?;
+    if n == 0 {
+        return Err("unexpected EOF in response".into());
+    }
+    acc.extend_from_slice(&line);
+    if acc.len() > 64 * 1024 {
+        return Err("response headers too large".into());
+    }
+    Ok(line)
+}
+
+fn read_response(conn: Conn) -> Result<Response, String> {
+    use std::io::Read as _;
+    let mut r = std::io::BufReader::new(conn);
+    loop {
+        // Header block (re-entered on 1xx informational responses).
+        let mut raw = Vec::new();
+        let status_line = read_line_limited(&mut r, &mut raw)?;
+        let status_text = String::from_utf8_lossy(&status_line);
+        let mut parts = status_text.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        if !version.starts_with("HTTP/") {
+            return Err(format!("bad HTTP status line: {}", status_text.trim()));
+        }
+        let status: u16 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("bad HTTP status: {}", status_text.trim()))?;
+        let mut headers: Vec<(String, String)> = Vec::new();
+        loop {
+            let line = read_line_limited(&mut r, &mut raw)?;
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim_end_matches(['\r', '\n']);
+            if text.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = text.split_once(':') {
+                headers.push((k.trim().to_lowercase(), v.trim().to_string()));
+            }
+        }
+        if (100..200).contains(&status) && status != 101 {
+            continue; // informational: real response follows
+        }
+        let resp = Response {
+            status,
+            headers,
+            body: Vec::new(),
+        };
+        let mut resp = resp;
+        if status == 204 || status == 304 {
+            return Ok(resp);
+        }
+        let chunked = resp
+            .header("transfer-encoding")
+            .map(|v| v.to_lowercase().contains("chunked"))
+            .unwrap_or(false);
+        if chunked {
+            loop {
+                let mut discard = Vec::new();
+                let size_line = read_line_limited(&mut r, &mut discard)?;
+                let size_text = String::from_utf8_lossy(&size_line);
+                let size_hex = size_text.trim().split(';').next().unwrap_or("0").trim();
+                let size = usize::from_str_radix(size_hex, 16)
+                    .map_err(|_| format!("bad chunk size: {size_text:?}"))?;
+                if size == 0 {
+                    // Trailers until empty line.
+                    loop {
+                        let mut d = Vec::new();
+                        let l = read_line_limited(&mut r, &mut d)?;
+                        if l == b"\r\n" || l == b"\n" {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                let start = resp.body.len();
+                resp.body.resize(start + size, 0);
+                r.read_exact(&mut resp.body[start..])
+                    .map_err(|e| format!("read chunk: {e}"))?;
+                // Trailing CRLF after chunk data.
+                let mut crlf = Vec::new();
+                read_line_limited(&mut r, &mut crlf)?;
+            }
+            return Ok(resp);
+        }
+        match resp
+            .header("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            Some(len) => {
+                resp.body.resize(len, 0);
+                r.read_exact(&mut resp.body)
+                    .map_err(|e| format!("read body: {e}"))?;
+            }
+            None => {
+                r.read_to_end(&mut resp.body)
+                    .map_err(|e| format!("read body: {e}"))?;
+            }
+        }
+        return Ok(resp);
+    }
+}
+
+fn http_request(
+    method: &str,
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<Response, String> {
+    use std::io::Write as _;
+    let mut conn = connect(url)?;
+    let mut req = String::new();
+    req.push_str(&format!("{method} {} HTTP/1.1\r\n", url.path));
+    req.push_str(&format!("Host: {}\r\n", url.authority()));
+    req.push_str("User-Agent: HunterStory\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    conn.write_all(req.as_bytes())
+        .map_err(|e| format!("write request: {e}"))?;
+    if let Some(b) = body {
+        conn.write_all(b.as_bytes())
+            .map_err(|e| format!("write body: {e}"))?;
+    }
+    conn.flush().map_err(|e| format!("flush request: {e}"))?;
+    read_response(conn)
+}
+
+/// GET with headers; returns the body text on 2xx.
+fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
+    http_do("GET", url, headers, None)
+}
+
+/// POST with a content type and string body; returns the body text on 2xx.
+fn http_post(
+    url: &str,
+    headers: &[(&str, &str)],
+    content_type: &str,
+    body: &str,
+) -> Result<String, String> {
+    let mut hs: Vec<(&str, &str)> = headers.to_vec();
+    hs.push(("Content-Type", content_type));
+    http_do("POST", url, &hs, Some(body))
+}
+
+fn http_do(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<String, String> {
+    let mut current_url = parse_url(url)?;
+    let mut current_method = method.to_string();
+    let mut current_body: Option<String> = body.map(|b| b.to_string());
+    let mut current_headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    for _ in 0..=10 {
+        let hs: Vec<(&str, &str)> = current_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let resp = http_request(&current_method, &current_url, &hs, current_body.as_deref())?;
+        match resp.status {
+            301 | 302 | 303 | 307 | 308 if resp.header("location").is_some() => {
+                let location = resp.header("location").unwrap().to_string();
+                let next = current_url.resolve(&location)?;
+                if next.host != current_url.host || next.port != current_url.port {
+                    // Never forward credentials across hosts.
+                    current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                }
+                if resp.status == 303
+                    || ((resp.status == 301 || resp.status == 302) && current_method == "POST")
+                {
+                    current_method = "GET".into();
+                    current_body = None;
+                    current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                }
+                current_url = next;
+                continue;
+            }
+            200..=299 => {
+                return String::from_utf8(resp.body)
+                    .map_err(|e| format!("response body is not UTF-8: {e}"));
+            }
+            status => return Err(format!("HTTP {status}")),
+        }
+    }
+    Err("too many redirects".into())
 }
 
 /// Progress/final events from the cloud worker thread. The event-loop
@@ -762,7 +1130,6 @@ fn drive_cloud_upload(
         return Err("Google sign-in cancelled.".into());
     }
     let existing = drive_find_file(&token)?;
-    let agent = ureq::Agent::new_with_config(cloud_http_config());
     let auth = format!("Bearer {token}");
     let (url, body, ctype) = match &existing {
         Some(id) => (
@@ -783,11 +1150,7 @@ fn drive_cloud_upload(
             )
         }
     };
-    let _ = agent
-        .post(&url)
-        .header("Authorization", auth)
-        .content_type(&ctype)
-        .send(body)
+    http_post(&url, &[("Authorization", &auth)], &ctype, &body)
         .map_err(|e| format!("Google Drive upload failed: {e}"))?;
     Ok(())
 }
@@ -803,17 +1166,10 @@ fn drive_cloud_download(
     let id = drive_find_file(&token)?.ok_or_else(|| {
         "No cloud save in your Google Drive app data yet. Cloud upload first.".to_string()
     })?;
-    let agent = ureq::Agent::new_with_config(cloud_http_config());
     let url = format!("{DRIVE_FILES_URL}/{id}?alt=media");
-    let resp = agent
-        .get(&url)
-        .header("Authorization", format!("Bearer {token}"))
-        .call()
+    let auth = format!("Bearer {token}");
+    let text = http_get(&url, &[("Authorization", &auth)])
         .map_err(|e| format!("Google Drive download failed: {e}"))?;
-    let text = resp
-        .into_body()
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
     Ok(text.trim().to_string())
 }
 
@@ -1340,9 +1696,14 @@ impl App {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        // Round 8: precompiled Naga IR (598 B postcard) - no WGSL
+        // parser in any binary. Regenerate from SHADER below with
+        // tools/regen_shader.py (naga 24, matching wgpu 24).
+        let blit_module: wgpu::naga::Module =
+            postcard::from_bytes(BLIT_IR).expect("blit.ir.postcard deserialize");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blit"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(blit_module)),
         });
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -1589,6 +1950,11 @@ impl App {
     }
 }
 
+const BLIT_IR: &[u8] = include_bytes!("../../../assets/blit.ir.postcard");
+
+/// WGSL source of BLIT_IR (readable source of truth; never parsed at
+/// runtime). After editing, run `python3 tools/regen_shader.py`.
+#[allow(dead_code)] // source-of-truth for tools/regen_shader.py, intentionally unreferenced
 const SHADER: &str = r#"
 @group(0) @binding(0) var t: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -2331,6 +2697,148 @@ mod cloud_tests {
             t0.elapsed() < std::time::Duration::from_secs(2),
             "cancel must abort promptly, not after the 180 s wait"
         );
+    }
+
+    // Round 10: hand-rolled HTTP client fixture tests. The server is a
+    // std TcpListener serving one canned response per connection; the
+    // client reaches it over plain http://127.0.0.1 (the TLS path shares
+    // the parser via the Conn enum).
+    fn serve_once<F>(respond: F) -> (u16, std::thread::JoinHandle<Vec<u8>>)
+    where
+        F: FnOnce(&str) -> String + Send + 'static,
+    {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            let mut stream = listener.accept().expect("accept").0;
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_millis(400)))
+                .ok();
+            let mut n = 0;
+            loop {
+                match stream.read(&mut buf[n..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(m) => {
+                        n += m;
+                        if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                            // Headers complete; one more short read for body.
+                            stream
+                                .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+                                .ok();
+                        }
+                        if n >= 8192 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = respond(&req);
+            stream.write_all(resp.as_bytes()).ok();
+            stream.flush().ok();
+            req.into_bytes()
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn http_get_content_length() {
+        let (port, srv) = serve_once(|req| {
+            assert!(req.starts_with("GET /x?y=1 HTTP/1.1"), "req: {req}");
+            assert!(
+                req.to_lowercase().contains("authorization: bearer t"),
+                "req: {req}"
+            );
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".into()
+        });
+        let url = format!("http://127.0.0.1:{port}/x?y=1");
+        assert_eq!(
+            http_get(&url, &[("Authorization", "Bearer T")]).expect("get"),
+            "hello"
+        );
+        let _ = srv.join().expect("server thread");
+    }
+
+    #[test]
+    fn http_get_chunked_with_trailer() {
+        let (port, srv) = serve_once(|_| {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-T: 1\r\n\r\n".into()
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        assert_eq!(http_get(&url, &[]).expect("chunked"), "hello world");
+        let _ = srv.join().expect("server thread");
+    }
+
+    #[test]
+    fn http_error_status_is_err_with_code() {
+        let (port, srv) =
+            serve_once(|_| "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno".into());
+        let url = format!("http://127.0.0.1:{port}/");
+        let err = http_get(&url, &[]).expect_err("403 must error");
+        assert!(err.contains("403"), "err: {err}");
+        let _ = srv.join().expect("server thread");
+    }
+
+    #[test]
+    fn http_post_sends_body_and_follows_redirect() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+        let port = listener.local_addr().expect("local addr").port();
+        let srv = std::thread::spawn(move || {
+            let mut seen: Vec<String> = Vec::new();
+            for expect_redirect in [true, false] {
+                let mut stream = listener.accept().expect("accept").0;
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .ok();
+                let mut buf = [0u8; 8192];
+                let mut n = 0;
+                loop {
+                    match stream.read(&mut buf[n..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(m) => {
+                            n += m;
+                            if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                                stream
+                                    .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+                                    .ok();
+                            }
+                            if n >= 8192 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                seen.push(req.clone());
+                if expect_redirect {
+                    assert!(req.starts_with("POST /up HTTP/1.1"), "req1: {req}");
+                    assert!(
+                        req.to_lowercase().contains("content-length: 4"),
+                        "req1: {req}"
+                    );
+                    assert!(req.ends_with("BODY"), "req1: {req}");
+                    stream
+                        .write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n")
+                        .ok();
+                } else {
+                    assert!(req.starts_with("POST /final HTTP/1.1"), "req2: {req}");
+                    assert!(req.ends_with("BODY"), "307 must replay body: {req}");
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .ok();
+                }
+                stream.flush().ok();
+            }
+            seen
+        });
+        let url = format!("http://127.0.0.1:{port}/up");
+        let out = http_post(&url, &[], "text/plain", "BODY").expect("post+redirect");
+        assert_eq!(out, "ok");
+        let seen = srv.join().expect("server thread");
+        assert_eq!(seen.len(), 2);
     }
 
     #[test]

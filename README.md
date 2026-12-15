@@ -1,4 +1,4 @@
-# HunterStory — v1.1.2
+# HunterStory — v1.1.3
 
 **▶ Play in your browser:** <https://servepeak.github.io/Hunter-Story/>
 
@@ -40,7 +40,7 @@ tests. That part isn't negotiable.
 |---|---|---|
 | **OS** | Any | A bigger window, for showing off |
 | **Processor** | Sure | Very fast processor |
-| **Memory** | 1 MB RAM | 999 GB RAM, just in case |
+| **Memory** | 128 MB RAM | 999 GB RAM, just in case |
 | **Graphics** | you'll need a screen | Special Graphics Card That Makes 640x300 Look Like AAAA |
 | **Storage** | 80 MB available space (it's the whole game) | 80 MB available space |
 | **Sound Card** | a speaker or headphones, probably | Sound Card That Makes The Music Sound Like A Live Orchestra Even Though It's Not |

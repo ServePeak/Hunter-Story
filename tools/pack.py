@@ -36,6 +36,31 @@ def save_png_none(im, path):
            + _png_chunk(b"IDAT", comp) + _png_chunk(b"IEND", b""))
     open(path, "wb").write(png)
 
+def save_palette_z(im, path):
+    """Palette form of the atlas: zlib([u32 ncolors LE][ncolors*RGBA][u16 index LE per texel]).
+
+    Colours are exact (no quantisation); embedded builds store 2 bytes/texel
+    in RAM instead of 4. Deterministic: colours in first-seen row-major order.
+    """
+    w, h = im.size; raw = im.tobytes()
+    table = []; index_of = {}; idx = bytearray()
+    for i in range(0, len(raw), 4):
+        key = raw[i:i+4]
+        c = index_of.get(key)
+        if c is None:
+            c = len(table); index_of[key] = c; table.append(key)
+        idx += _struct.pack("<H", c)
+    blob = _struct.pack("<I", len(table)) + b"".join(table) + bytes(idx)
+    # brotli q11 (round-2): 881,111 B vs zlib-9 1,136,278 B on the shipped
+    # blob, same raw stream. brotli-decompressor (pure Rust) decodes it in
+    # hs-assets; the zlib branch remains for legacy packs (0x78 sniff).
+    # Falls back to zlib-9 when the brotli CLI/module is unavailable.
+    try:
+        import subprocess as _sp
+        open(path, "wb").write(_sp.run(["brotli", "-q", "11", "-c"], input=blob, capture_output=True, check=True).stdout)
+    except Exception:
+        open(path, "wb").write(_zlib.compress(blob, 9))
+
 SRC = "analysis/ffdec_sprites"
 OUT = "assets/pack"
 CLEAN = "/tmp/ffdec_frames_svg"
@@ -381,7 +406,13 @@ for _i in range(6):
     _new.paste(_im, (0, _y))
     rects["digitkey"].append({"frame": _i + 1, "x": 0, "y": _y, "w": _im.width, "h": _im.height, "ox": 0.0, "oy": -5.0})
 save_png_none(_new, f"{OUT}/atlas.png")
-json.dump({"w": W2, "h": _total_h, "sprites": rects}, open(f"{OUT}/manifest.json", "w"), indent=1)
+save_palette_z(_new, f"{OUT}/atlas.pal.z")
+# NOTE (round 5): pack.py emits the original 2048-wide shelf atlas.
+# The SHIPPED pack is tools/repack_atlas.py's MaxRects-BAF re-placement
+# of these same rects at 1536 wide (2.9% waste). After any pack.py
+# regen, run: python3 tools/repack_atlas.py
+
+json.dump({"w": W2, "h": _total_h, "sprites": rects}, open(f"{OUT}/manifest.json", "w"), separators=(",", ":"))
 # Bold = system Arial Bold. The FFDec-exported 1205 subset TTF has a broken
 # cmap for ab_glyph (digits map to glyph 0/.notdef - verified cont226), so
 # the full system font is used instead (outlines/metrics equivalent design).
@@ -403,3 +434,49 @@ else:
     print("WARNING system Arial missing; arial_full.ttf not refreshed", file=sys.stderr)
 
 print(f"atlas {W}x{atlas_h} rects={sum(len(v) for v in rects.values())} sprites={len(rects)}")
+
+# Round-3: embedded compression blobs (see hs-assets embedded()).
+# pack.py still writes the loose files above (disk packs); these two blobs
+# are what embedded builds ship. Regenerated here so pack changes can't
+# silently desync the embedded path. Frame PNGs are IDAT-recompressed
+# zlib-9 on their filtered scanlines first (round-2 step, -39KB).
+# Round 6: frames.br stores per-frame brotli11(raw RGB) instead of the
+# PNG bytes: concatenated PNG IDAT zlib streams cannot share a
+# dictionary across frames, raw RGB can (301,495 -> 181,989 B). The
+# on-disk frame_*.png files are unchanged (disk packs still read them);
+# hs-assets dispatches PNG vs brotli-RGB by signature.
+import struct as _st, zlib as _zl, subprocess as _sp
+def _brotli11(raw):
+    try:
+        return _sp.run(["brotli", "-q", "11", "-c"], input=raw, capture_output=True, check=True).stdout
+    except Exception:
+        return None
+def _recompress_idat(path):
+    b = open(path, "rb").read(); i = 8; idat = b""; ihdr = None
+    while i < len(b):
+        ln = _st.unpack(">I", b[i:i+4])[0]; typ = b[i+4:i+8]
+        if typ == b"IHDR": ihdr = b[i+8:i+8+ln]
+        elif typ == b"IDAT": idat += b[i+8:i+8+ln]
+        i += 12 + ln
+    def _ch(t, d): return _st.pack(">I", len(d)) + t + d + _st.pack(">I", _zl.crc32(t + d) & 0xFFFFFFFF)
+    out = b"\x89PNG\r\n\x1a\n" + _ch(b"IHDR", ihdr) + _ch(b"IDAT", _zl.compress(_zl.decompress(idat), 9)) + _ch(b"IEND", b"")
+    open(path, "wb").write(out)
+for _n in range(1, 18):
+    _recompress_idat(f"{OUT}/frame_{_n}.png")
+_man = open(f"{OUT}/manifest.json", "rb").read()
+_fonts = [open(f"{OUT}/{_f}", "rb").read() for _f in ("arial.ttf", "arial_bold.ttf", "arial_full.ttf", "arial_bold_sub.ttf")]
+_meta_raw = b"".join(_st.pack("<I", _n) for _n in [len(_man)] + [len(_f) for _f in _fonts]) + _man + b"".join(_fonts)
+_b = _brotli11(_meta_raw)
+if _b is not None: open(f"{OUT}/packmeta.br", "wb").write(_b)
+_uniq = [_n for _n in range(1, 18) if _n not in (15, 17)]
+from PIL import Image as _Image
+_fb = []
+for _n in _uniq:
+    _im = _Image.open(f"{OUT}/frame_{_n}.png").convert("RGB")
+    assert _im.size == (640, 300), _n
+    _fb.append(_sp.run(["brotli", "-q", "11", "-c"], input=_im.tobytes(), capture_output=True, check=True).stdout)
+_frames_raw = b"".join(_st.pack("<I", len(_x)) for _x in _fb) + b"".join(_fb)
+_b = _brotli11(_frames_raw)
+if _b is not None: open(f"{OUT}/frames.br", "wb").write(_b)
+print(f"embedded blobs: packmeta.br + frames.br regenerated")
+

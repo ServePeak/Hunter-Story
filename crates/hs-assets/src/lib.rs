@@ -28,7 +28,11 @@ pub struct Rect {
 /// rectangles, main-timeline frame backgrounds, and font programs.
 #[derive(Clone, Debug)]
 pub struct AssetPack {
-    pub atlas: Vec<u8>, // RGBA8, atlas_w * atlas_h * 4
+    pub atlas: Vec<u8>, // RGBA8 (manual/fixture packs); empty when palette is set
+    // Palette atlas (embedded packs): u16 colour indices, one per texel,
+    // row-major; `palette` holds the RGBA colours. texel() resolves either.
+    pub atlas_idx: Vec<u16>,
+    pub palette: Vec<[u8; 4]>,
     pub atlas_w: u32,
     pub atlas_h: u32,
     pub rects: HashMap<String, Vec<Rect>>,
@@ -76,6 +80,41 @@ struct ManifestRect {
     ox: f32,
     #[serde(default)]
     oy: f32,
+}
+
+/// Decode one stored frame blob to RGBA8 with alpha forced to 255
+/// (the historical frame() post-step). Embedded packs store per-frame
+/// brotli11(raw RGB) since round 6; manual/disk packs store PNG bytes.
+/// PNG dispatch is by signature, which brotli streams cannot forge
+/// (a brotli stream starting 0x89 0x50 0x4E 0x47 would be required).
+fn decode_frame_blob(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    if bytes.starts_with(b"\x89PNG") {
+        let (mut px, w, h) = decode_png(bytes)?;
+        debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
+        for i in (3..px.len()).step_by(4) {
+            px[i] = 255;
+        }
+        Some(px)
+    } else {
+        let mut rgb = Vec::with_capacity((FRAME_W * FRAME_H * 3) as usize);
+        brotli_decompressor::Decompressor::new(bytes, 8192)
+            .read_to_end(&mut rgb)
+            .ok()?;
+        if rgb.len() != (FRAME_W * FRAME_H * 3) as usize {
+            return None;
+        }
+        let mut px = vec![255u8; (FRAME_W * FRAME_H * 4) as usize];
+        for (src, dst) in rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(px.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst[..3].copy_from_slice(src);
+        }
+        Some(px)
+    }
 }
 
 /// Decode PNG bytes to (RGBA8 pixels, width, height) via png+zlib-rs.
@@ -142,8 +181,70 @@ fn build(
     font_full: &[u8],
     font_bold_sub: &[u8],
 ) -> AssetPack {
-    let (atlas, aw, ah) = decode_png(atlas_png).expect("atlas.png decode");
-    let man: Manifest = serde_json::from_slice(manifest_json).expect("manifest.json parse");
+    // Either a PNG (disk packs, manual fixtures) or the embedded palette
+    // blob: zlib( [u32 ncolors LE][ncolors*RGBA][u16 indices LE] ).
+    // Colours are exact (56,127-entry table); RAM stores 2 bytes/texel
+    // instead of 4. Manifest carries the dimensions either way.
+    // Round 7: from_str (single serde_json reader path; pack manifests
+    // are UTF-8 by construction - pack.py writes them).
+    let man_pre: Manifest =
+        serde_json::from_str(std::str::from_utf8(manifest_json).expect("manifest.json utf8"))
+            .expect("manifest.json parse");
+    let (atlas, atlas_idx, palette, aw, ah) = if atlas_png.starts_with(b"\x89PNG") {
+        let (rgba, w, h) = decode_png(atlas_png).expect("atlas.png decode");
+        (rgba, Vec::new(), Vec::new(), w, h)
+    } else {
+        use std::io::Read as _;
+        // Round-5 load-peak: stream the inflate directly into the u16
+        // index buffer (64 KiB staging chunks) instead of materialising
+        // the full 11.67 MB raw Vec next to the 11.45 MB index Vec.
+        // Peak during build drops from raw+idx (~23 MB) to idx+chunk.
+        // atlas.pal.z v2 is brotli; v1 zlib (0x78...) still decodes.
+        let mut dec: Box<dyn std::io::Read> = if atlas_png.first() == Some(&0x78) {
+            Box::new(flate2::read::ZlibDecoder::new(atlas_png))
+        } else {
+            Box::new(brotli_decompressor::Decompressor::new(atlas_png, 8192))
+        };
+        let mut hdr = [0u8; 4];
+        dec.read_exact(&mut hdr).expect("atlas palette header");
+        // Round 12 (v3): high bit of the count marks channel-planar
+        // palette storage ([A][R][G][B] rows, colours sorted by
+        // (A,R,G,B) desc). Plain counts are the v1/v2 interleaved form.
+        let raw_n = u32::from_le_bytes(hdr);
+        let planar = raw_n & 0x8000_0000 != 0;
+        let n = (raw_n & 0x7fff_ffff) as usize;
+        let mut pal_bytes = vec![0u8; n * 4];
+        dec.read_exact(&mut pal_bytes)
+            .expect("atlas palette colours");
+        let palette: Vec<[u8; 4]> = if planar {
+            let (a, rest) = pal_bytes.split_at(n);
+            let (r, rest) = rest.split_at(n);
+            let (g, b) = rest.split_at(n);
+            (0..n).map(|i| [r[i], g[i], b[i], a[i]]).collect()
+        } else {
+            pal_bytes.as_chunks::<4>().0.to_vec()
+        };
+        let texels = (man_pre.w * man_pre.h) as usize;
+        let mut idx = vec![0u16; texels];
+        let mut staging = [0u8; 64 * 1024];
+        let mut filled = 0usize;
+        while filled < texels {
+            let chunk_texels = (texels - filled).min(staging.len() / 2);
+            dec.read_exact(&mut staging[..chunk_texels * 2])
+                .expect("atlas palette indices");
+            for (i, pair) in staging[..chunk_texels * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                idx[filled + i] = u16::from_le_bytes(*pair);
+            }
+            filled += chunk_texels;
+        }
+        (Vec::new(), idx, palette, man_pre.w, man_pre.h)
+    };
+    let man = man_pre;
     let mut rects: HashMap<String, Vec<Rect>> = HashMap::new();
     for (name, list) in man.sprites {
         let mut v: Vec<Rect> = list
@@ -221,6 +322,8 @@ fn build(
     }
     AssetPack {
         atlas,
+        atlas_idx,
+        palette,
         atlas_w: aw.max(man.w),
         atlas_h: ah.max(man.h),
         rects,
@@ -261,11 +364,8 @@ impl AssetPack {
                 }
             }
         }
-        let (mut px, w, h) = decode_png(png)?;
-        debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
-        for i in (3..px.len()).step_by(4) {
-            px[i] = 255;
-        }
+        let px = decode_frame_blob(png)?;
+        debug_assert_eq!(px.len(), (FRAME_W * FRAME_H * 4) as usize);
         let out = px.clone();
         *self.frame_cache.borrow_mut() = Some((n, px));
         Some(out)
@@ -295,13 +395,10 @@ impl AssetPack {
         let Some(png) = self.frame_pngs.get(n - 1) else {
             return false;
         };
-        let Some((mut px, w, h)) = decode_png(png) else {
+        let Some(px) = decode_frame_blob(png) else {
             return false;
         };
-        debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
-        for i in (3..px.len()).step_by(4) {
-            px[i] = 255;
-        }
+        debug_assert_eq!(px.len(), (FRAME_W * FRAME_H * 4) as usize);
         out.clear();
         out.extend_from_slice(&px);
         *self.frame_cache.borrow_mut() = Some((n, px));
@@ -391,7 +488,8 @@ impl AssetPack {
     fn load_from_disk() -> Option<AssetPack> {
         let dir = pack_dir()?;
         let read = |name: &str| std::fs::read(dir.join(name)).ok();
-        let atlas_png = read("atlas.png")?;
+        // Palette blob preferred (embedded format); atlas.png still accepted.
+        let atlas_png = read("atlas.pal.z").or_else(|| read("atlas.png"))?;
         let manifest_json = read("manifest.json")?;
         let mut frame_bytes: Vec<Vec<u8>> = Vec::new();
         for n in 1..=17 {
@@ -413,33 +511,101 @@ impl AssetPack {
         ))
     }
 
+    /// Fetch one atlas texel as RGBA. Palette packs (embedded) resolve
+    /// through the colour table; manual/fixture packs read raw RGBA.
+    /// Out-of-range texels read as transparent black, matching the
+    /// framebuffer's historical bounds checks.
+    #[inline]
+    pub fn texel(&self, gx: u32, gy: u32) -> [u8; 4] {
+        let i = (gy as usize) * (self.atlas_w as usize) + (gx as usize);
+        if !self.atlas_idx.is_empty() {
+            return self
+                .atlas_idx
+                .get(i)
+                .and_then(|&c| self.palette.get(c as usize).copied())
+                .unwrap_or([0, 0, 0, 0]);
+        }
+        let o = i * 4;
+        if o + 3 < self.atlas.len() {
+            [
+                self.atlas[o],
+                self.atlas[o + 1],
+                self.atlas[o + 2],
+                self.atlas[o + 3],
+            ]
+        } else {
+            [0, 0, 0, 0]
+        }
+    }
+
+    /// Alpha-only fetch for the samplers' transparent-skip test. Same
+    /// out-of-range semantics as texel() (0), one table load cheaper on
+    /// the very common skip path is NOT available (index->colour still
+    /// needed for alpha), so this exists to keep the idx+palette reads
+    /// in one place; callers needing colour use texel().
+    #[inline]
+    pub fn texel_alpha(&self, gx: u32, gy: u32) -> u8 {
+        self.texel(gx, gy)[3]
+    }
+
     fn embedded() -> AssetPack {
+        use std::io::Read as _;
+        fn inflate(bytes: &[u8]) -> Vec<u8> {
+            let mut raw = Vec::new();
+            brotli_decompressor::Decompressor::new(bytes, 8192)
+                .read_to_end(&mut raw)
+                .expect("embedded pack blob inflate");
+            raw
+        }
+        // Round-3: manifest+fonts ship as one brotli blob (packmeta.br).
+        // Round-6: frames ship as per-frame brotli11(raw RGB 640x300)
+        // blobs inside one outer brotli stream (frames.br 181,989 B vs
+        // 301,495 B for concatenated PNGs: PNG IDAT zlib streams cannot
+        // share a dictionary across frames; raw RGB can). Layout:
+        // packmeta = [u32 x5 lens][manifest][arial][bold][full][bold_sub];
+        // frames = [u32 x15 unique lens][per-frame brotli RGB...] for
+        // frames 1..14,16; 15==12 and 17==16 (byte-identical, verified).
+        // Manual/disk packs still pass real PNGs; frame()/frame_into()
+        // dispatch on the PNG signature.
+        let meta = inflate(include_bytes!("../../../assets/pack/packmeta.br"));
+        // Header: five u32 lengths [manifest, arial, bold, full, bold_sub].
+        let mut hdr = [0usize; 5];
+        for (i, slot) in hdr.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes(meta[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+        }
+        let manifest = &meta[20..20 + hdr[0]];
+        let mut fonts: [&[u8]; 4] = [&[], &[], &[], &[]];
+        let mut off = 20 + hdr[0];
+        for (i, len) in hdr[1..].iter().enumerate() {
+            fonts[i] = &meta[off..off + len];
+            off += len;
+        }
+        debug_assert_eq!(off, meta.len());
+        let frames_raw = inflate(include_bytes!("../../../assets/pack/frames.br"));
+        let mut uniq: Vec<&[u8]> = Vec::with_capacity(15);
+        let mut lens_off = 0usize;
+        let mut data_off = 15 * 4;
+        for _ in 0..15 {
+            let len =
+                u32::from_le_bytes(frames_raw[lens_off..lens_off + 4].try_into().unwrap()) as usize;
+            uniq.push(&frames_raw[data_off..data_off + len]);
+            data_off += len;
+            lens_off += 4;
+        }
+        // Frames 1..17: unique list is [1..14, 16]; expand 15->12 (idx11), 17->16 (idx14).
+        let mut frame_refs: Vec<&[u8]> = Vec::with_capacity(17);
+        frame_refs.extend_from_slice(&uniq[0..14]);
+        frame_refs.push(uniq[11]); // 15 == 12
+        frame_refs.push(uniq[14]); // 16
+        frame_refs.push(uniq[14]); // 17 == 16
         build(
-            include_bytes!("../../../assets/pack/atlas.png"),
-            include_bytes!("../../../assets/pack/manifest.json"),
-            &[
-                include_bytes!("../../../assets/pack/frame_1.png"),
-                include_bytes!("../../../assets/pack/frame_2.png"),
-                include_bytes!("../../../assets/pack/frame_3.png"),
-                include_bytes!("../../../assets/pack/frame_4.png"),
-                include_bytes!("../../../assets/pack/frame_5.png"),
-                include_bytes!("../../../assets/pack/frame_6.png"),
-                include_bytes!("../../../assets/pack/frame_7.png"),
-                include_bytes!("../../../assets/pack/frame_8.png"),
-                include_bytes!("../../../assets/pack/frame_9.png"),
-                include_bytes!("../../../assets/pack/frame_10.png"),
-                include_bytes!("../../../assets/pack/frame_11.png"),
-                include_bytes!("../../../assets/pack/frame_12.png"),
-                include_bytes!("../../../assets/pack/frame_13.png"),
-                include_bytes!("../../../assets/pack/frame_14.png"),
-                include_bytes!("../../../assets/pack/frame_15.png"),
-                include_bytes!("../../../assets/pack/frame_16.png"),
-                include_bytes!("../../../assets/pack/frame_17.png"),
-            ],
-            include_bytes!("../../../assets/pack/arial.ttf"),
-            include_bytes!("../../../assets/pack/arial_bold.ttf"),
-            include_bytes!("../../../assets/pack/arial_full.ttf"),
-            include_bytes!("../../../assets/pack/arial_bold_sub.ttf"),
+            include_bytes!("../../../assets/pack/atlas.pal.z"),
+            manifest,
+            &frame_refs,
+            fonts[0],
+            fonts[1],
+            fonts[2],
+            fonts[3],
         )
     }
 }
@@ -448,7 +614,7 @@ impl AssetPack {
 fn pack_dir() -> Option<std::path::PathBuf> {
     if let Ok(d) = std::env::var("HS_ASSET_DIR") {
         let p = std::path::PathBuf::from(d);
-        if p.join("atlas.png").exists() {
+        if p.join("atlas.pal.z").exists() || p.join("atlas.png").exists() {
             return Some(p);
         }
     }
@@ -474,7 +640,7 @@ fn pack_dir() -> Option<std::path::PathBuf> {
     }
     candidates
         .into_iter()
-        .find(|p| p.join("atlas.png").exists())
+        .find(|p| p.join("atlas.pal.z").exists() || p.join("atlas.png").exists())
 }
 
 #[cfg(test)]
@@ -483,8 +649,12 @@ mod tests {
     #[test]
     fn embedded_pack_loads() {
         let p = AssetPack::embedded();
-        assert!(p.atlas_w >= 2048 && p.atlas_h > 0);
-        assert_eq!(p.atlas.len(), (p.atlas_w * p.atlas_h * 4) as usize);
+        assert!(p.atlas_w == 1536 && p.atlas_h > 0); // repacked at 1536 wide (was 2048x5027, half-empty rows)
+                                                     // Embedded packs store the palette form: u16 indices + colour table,
+                                                     // no RGBA vec. RAM: 2 bytes/texel instead of 4.
+        assert!(p.atlas.is_empty() && !p.atlas_idx.is_empty() && !p.palette.is_empty());
+        assert_eq!(p.atlas_idx.len(), (p.atlas_w * p.atlas_h) as usize);
+        assert_eq!(p.palette.len(), 56127); // exact colour count of the shipped atlas
         assert_eq!(p.frame_count_total(), 17); // cont686: frames decode lazily
         assert_eq!(
             p.frame(2).map(|f| f.len()),
@@ -505,11 +675,19 @@ mod tests {
         // cont915: checksum updated for the pack shrink (8 dead sprites
         // dropped from the shelf pack; every kept rect byte-identical,
         // verified rect-by-rect + 25/25 frame hashes).
+        // Weighted checksum over texel() output (palette-resolved RGBA in
+        // row-major order) — same pixel stream the PNG form produced.
         let mut chk: u64 = 0;
-        for (i, &b) in p.atlas.iter().enumerate() {
-            chk = chk.wrapping_add((b as u64).wrapping_mul(i as u64 + 1));
+        let mut i: u64 = 0;
+        for gy in 0..p.atlas_h {
+            for gx in 0..p.atlas_w {
+                for b in p.texel(gx, gy) {
+                    i += 1;
+                    chk = chk.wrapping_add((b as u64).wrapping_mul(i));
+                }
+            }
         }
-        assert_eq!(chk, 0x2e0645e8dfca78);
+        assert_eq!(chk, 0x2e9b7f47486ed0); // position-weighted: MaxRects-BAF repack (round 5, tools/repack_atlas.py); all 314 rects pixel-verified identical vs previous placement
     }
 
     #[test]

@@ -203,8 +203,9 @@ fn main() {
         .iter()
         .map(|(n, us, r)| format!("\"{n}\":{{\"us_per_call\":{us:.1},\"n\":{r}}}"))
         .collect();
+    let glyph_entries = renderer.glyph_cache_len();
     let json = format!(
-        "{{\"label\":\"{label}\",\"reps\":{reps},\"rss_after_pack_bytes\":{rss_pack},\"rss_peak_end_bytes\":{rss_end},\"framebuffer_bytes\":{},\"scenarios\":{{{}}}}}",
+        "{{\"label\":\"{label}\",\"reps\":{reps},\"rss_after_pack_bytes\":{rss_pack},\"rss_peak_end_bytes\":{rss_end},\"framebuffer_bytes\":{},\"glyph_cache_entries\":{glyph_entries},\"scenarios\":{{{}}}}}",
         fb.pixels.len(), scenarios.join(",")
     );
     println!("{json}");

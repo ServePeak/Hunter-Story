@@ -11,7 +11,6 @@ hs-core = { path = "../hs-core" }
 hs-assets = { path = "../hs-assets" }
 hs-render = { path = "../hs-render" }
 winit = { version = "0.30", features = ["android-native-activity"] }
-wgpu = "24"
 pollster = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -19,13 +18,33 @@ serde_json = "1.0"
 # file dialogs, blocking HTTPS for Drive cloud save. Clipboard
 # (arboard) is desktop-only: it has no Android/iOS platform impl and
 # the mobile shell stubs clipboard_set/get with guidance instead.
-ureq = { version = "3", features = ["rustls"] }
+# TLS: ring provider via rustls dep below; roots from webpki-roots (round 10
+# hand-rolled HTTP client replaced ureq - see lib.rs http_get/http_post).
+# aws-lc-rs (ureq's default provider) costs ~2.8 MB of .text
+# (AES-GCM AVX512 pair alone was 664 KiB) for the Drive cloud path;
+# ring measures 7.35 MB vs 10.13 MB desktop binary. cloud_http_config()
+# install, and tls_config() in lib.rs installs the ring provider before
+# first use the same way.
+webpki-roots = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.10"
 bytemuck = { version = "1", features = ["derive"] }
-# cont952: mimalloc global allocator (desktop only; its TLS breaks
-# Android/iOS dlopen). A/B on this machine (6 interleaved rounds):
-# renders neutral (0.995-1.021x), pack_load -22% (6/6 wins),
-# RSS-after-pack 71.5MiB -> 47.8MiB. Not used on wasm either.
+# Round 8: precompiled Naga IR shader (no WGSL parser in binary).
+postcard = { version = "1", features = ["alloc"] }
+naga = { version = "24", features = ["deserialize"] }
+# Round 9: mimalloc removed (see lib.rs note) - tied A/B, +138KB file.
+
+# Per-target wgpu backends (round 6): default features compile every
+# backend (dx12+metal+webgpu) into every binary; each platform only
+# ever runs one. naga was 822 KiB of .text in the all-backend build.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["naga-ir", "metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["naga-ir", "dx12"] }
+
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "macos"), not(target_os = "ios")))'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["naga-ir", "vulkan-portability"] }
 
 [target.'cfg(target_os = "ios")'.build-dependencies]
 
@@ -34,7 +53,6 @@ objc-sys = "0.3"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 arboard = "3"
-mimalloc = "0.1"
 # rfd Linux backend: xdg-portal (no GTK system libs needed in CI);
 # macOS/Windows backends are built-in. default-features off so the
 # gtk3 backend (libgtk-3-dev etc.) is never pulled in.

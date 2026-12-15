@@ -19,15 +19,23 @@ fn main() {
     // have no windres, so fall back to rc.exe (Windows SDK) with the
     // BMP-based hunterstory-bmp.ico (rc.exe cannot compile PNG entries).
     // Failure is non-fatal (icon is cosmetic) but logged.
-    #[cfg(windows)]
-    embed_icon_windows();
+    // Gate on TARGET, not cfg(windows): cfgs in a build script key on the
+    // HOST, so `#[cfg(windows)]` silently disabled the icon embed for
+    // macOS/Linux -> windows-gnu cross builds (exe shipped with no .rsrc).
+    let target_env = std::env::var("TARGET").unwrap_or_default();
+    if target_env.contains("windows") {
+        embed_icon_windows();
+    }
     // GUI subsystem at link level as well (belt-and-braces with the
     // #![windows_subsystem] attribute in src/main.rs): no console window.
-    #[cfg(windows)]
-    println!("cargo:rustc-link-arg=-SUBSYSTEM:WINDOWS");
+    // MSVC only: `-SUBSYSTEM:WINDOWS` is MSVC-linker syntax; the GNU
+    // driver rejects it (verified: unrecognized option breaks the link),
+    // and GNU builds already get the GUI subsystem from the attribute.
+    if target_env.contains("windows-msvc") {
+        println!("cargo:rustc-link-arg=-SUBSYSTEM:WINDOWS");
+    }
 }
 
-#[cfg(windows)]
 fn embed_icon_windows() {
     use std::process::Command;
     let out_dir = std::env::var("OUT_DIR").unwrap();
@@ -42,8 +50,8 @@ fn embed_icon_windows() {
     let version = r#"
 #include <windows.h>
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,1,3,0
+PRODUCTVERSION 1,1,3,0
 FILEOS VOS__WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -53,11 +61,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ServePeak"
             VALUE "FileDescription", "HunterStory"
-            VALUE "FileVersion", "1.1.0.0"
+            VALUE "FileVersion", "1.1.3.0"
             VALUE "InternalName", "HunterStory"
             VALUE "OriginalFilename", "HunterStory.exe"
             VALUE "ProductName", "HunterStory"
-            VALUE "ProductVersion", "1.1.0"
+            VALUE "ProductVersion", "1.1.3"
         END
     END
     BLOCK "VarFileInfo"

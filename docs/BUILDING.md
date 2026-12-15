@@ -12,7 +12,7 @@ Cross-targets (linker names must be on `PATH`; see
 ```bash
 cargo build --release -p hs-app --target x86_64-pc-windows-gnu   # Windows .exe
 cargo build --release -p hs-mobile --target aarch64-linux-android # Android .so
-cargo build --release -p hs-web --target wasm32-unknown-unknown  # Web wasm
+cargo build --profile wasm-release -p hs-web --target wasm32-unknown-unknown  # Web wasm
 cargo check -p hs-app --target aarch64-apple-ios                 # iOS (check only)
 ```
 ## Packaged builds

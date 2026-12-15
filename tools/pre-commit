@@ -14,7 +14,7 @@ echo ">> pre-commit: clippy (native)"
 cargo clippy --release --all-targets -- -D warnings
 
 echo ">> pre-commit: clippy (wasm)"
-cargo clippy --release -p hs-web --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --profile wasm-release -p hs-web --target wasm32-unknown-unknown -- -D warnings
 
 echo ">> pre-commit: cargo test --release"
 cargo test --release

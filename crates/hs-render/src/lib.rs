@@ -269,6 +269,11 @@ struct ScaledFonts<'a> {
 // (placements, width) directly and ScaledFonts is constructed per call.
 
 impl Renderer {
+    /// Cached rasterized glyphs (diagnostics/RAM accounting; round-4).
+    pub fn glyph_cache_len(&self) -> usize {
+        self.glyph_cache.borrow().len()
+    }
+
     /// Build a renderer from a pack's (pre-parsed where possible) fonts.
     pub fn new(pack: &AssetPack) -> Self {
         // cont686 H16: prefer pre-parsed FontArcs from AssetPack (Arc clone, no
@@ -5004,6 +5009,8 @@ mod tests {
         }
         AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 4,
             atlas_h: 4,
             rects: Default::default(),
@@ -5069,6 +5076,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 33,
             atlas_h: 8,
             rects: Default::default(),
@@ -5129,6 +5138,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 33,
             atlas_h: 8,
             rects: Default::default(),
@@ -5181,6 +5192,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 20,
             atlas_h: 20,
             rects: Default::default(),
@@ -5235,6 +5248,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 33,
             atlas_h: 8,
             rects: Default::default(),
@@ -5319,6 +5334,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 33,
             atlas_h: 8,
             rects: Default::default(),
@@ -5370,6 +5387,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 33,
             atlas_h: 8,
             rects: Default::default(),
@@ -5433,6 +5452,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 40,
             atlas_h: 4,
             rects: Default::default(),
@@ -5483,6 +5504,8 @@ mod tests {
         }
         let pack = AssetPack {
             atlas,
+            atlas_idx: Vec::new(),
+            palette: Vec::new(),
             atlas_w: 10,
             atlas_h: 10,
             rects: Default::default(),
