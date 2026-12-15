@@ -17,15 +17,12 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-/// cont952: mimalloc global allocator (measured: pack_load −22%,
-/// RSS-after-pack −24 MiB, renders neutral). Desktop only: on
-/// Android/iOS the mimalloc TLS breaks dlopen ("TLS symbol ...
-/// IE access model"), so mobile uses the system allocator.
-/// Declared here (the lib crate root) so the desktop bin picks it
-/// up; exactly one declaration may exist in the graph.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// Round 9: mimalloc removed. Fresh interleaved A/B on AssetPack::load
+// through this crate (system vs mimalloc, n=3): load time and peak RSS
+// tied (medians 64.3ms vs 62.4ms, ~25.8MB both), while mimalloc cost
+// +138,272 B of binary. The cont952-era -22% pack_load claim did not
+// reproduce on the current loader; system allocator everywhere now
+// (which also removes the Android/iOS dlopen TLS caveat by construction).
 
 const STEP: f64 = 1.0 / 30.0;
 

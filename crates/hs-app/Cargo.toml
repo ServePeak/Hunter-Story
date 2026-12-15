@@ -31,10 +31,7 @@ bytemuck = { version = "1", features = ["derive"] }
 # Round 8: precompiled Naga IR shader (no WGSL parser in binary).
 postcard = { version = "1", features = ["alloc"] }
 naga = { version = "24", features = ["deserialize"] }
-# cont952: mimalloc global allocator (desktop only; its TLS breaks
-# Android/iOS dlopen). A/B on this machine (6 interleaved rounds):
-# renders neutral (0.995-1.021x), pack_load -22% (6/6 wins),
-# RSS-after-pack 71.5MiB -> 47.8MiB. Not used on wasm either.
+# Round 9: mimalloc removed (see lib.rs note) - tied A/B, +138KB file.
 
 # Per-target wgpu backends (round 6): default features compile every
 # backend (dx12+metal+webgpu) into every binary; each platform only
@@ -55,7 +52,6 @@ objc-sys = "0.3"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 arboard = "3"
-mimalloc = "0.1"
 # rfd Linux backend: xdg-portal (no GTK system libs needed in CI);
 # macOS/Windows backends are built-in. default-features off so the
 # gtk3 backend (libgtk-3-dev etc.) is never pulled in.
