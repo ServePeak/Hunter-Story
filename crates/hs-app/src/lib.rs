@@ -189,9 +189,20 @@ struct App {
     prof: Prof,
     window: Option<Arc<Window>>,
     surface: Option<wgpu::Surface<'static>>,
+    // Owning instance for surface/device: recreating a Surface from a
+    // fresh Instance while the Device belongs to the old one aborts
+    // ("Device does not exist"). Kept for the app's lifetime.
+    instance: Option<wgpu::Instance>,
     device: Option<wgpu::Device>,
     queue: Option<wgpu::Queue>,
     config: Option<wgpu::SurfaceConfiguration>,
+    // True only after a *successful* Surface::configure. wgpu installs
+    // the surface error sink only on configure success; acquiring from
+    // an unconfigured/failed surface hits wgpu's fatal-panic path
+    // (abort with panic=abort). Set by configure attempts via the
+    // device uncaptured-error handler flag below.
+    surface_ok: bool,
+    configure_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tex: Option<wgpu::Texture>,
     tex_view: Option<wgpu::TextureView>,
     pipeline: Option<wgpu::RenderPipeline>,
@@ -1415,6 +1426,31 @@ impl App {
     }
 }
 
+/// What `resumed()` must (re)build. Pure decision so the lifecycle
+/// contract is testable without a GPU/window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeAction {
+    None,
+    CreateWindowAndSurface,
+    CreateSurface,
+}
+
+fn resume_action(has_window: bool, has_surface: bool) -> ResumeAction {
+    match (has_window, has_surface) {
+        (false, _) => ResumeAction::CreateWindowAndSurface,
+        (true, false) => ResumeAction::CreateSurface,
+        (true, true) => ResumeAction::None,
+    }
+}
+
+/// Foldable/split-screen resizes pass through 0x0 mid-transition, and a
+/// resize can arrive while suspended (no surface). Configuring a zero-size
+/// surface is a wgpu validation error; skip both, keep the last good size
+/// in `win_size` for letterbox purposes and configure on the next real size.
+fn should_configure_surface(w: u32, h: u32, has_surface: bool) -> bool {
+    has_surface && w > 0 && h > 0
+}
+
 impl App {
     fn to_game(&self, px: f64, py: f64) -> (f64, f64) {
         // cont789 NEW-30a: cached letterbox from resize sites (same f64 ops, cont922 kernel).
@@ -1598,8 +1634,85 @@ impl App {
         self.dirty_save = false;
     }
 
+    /// Drop every GPU object that depends on the native surface. Called on
+    /// suspend (Android SurfaceView destroyed / iOS resign-active): the
+    /// retained wgpu surface would be invalid, and configuring it aborts.
+    /// Game state (Sim/renderer/pack/fb) is deliberately untouched - resume
+    /// rebuilds GPU objects around the same window, no reset.
+    fn drop_gpu(&mut self) {
+        self.surface = None;
+        self.pipeline = None;
+        self.bind_group = None;
+        self.uni_buf = None;
+        self.sampler = None;
+        self.tex_view = None;
+        self.tex = None;
+        self.queue = None;
+        self.device = None;
+        self.config = None;
+        self.surface_ok = false;
+        self.full_upload = true;
+        self.scene_dirty = true;
+    }
+
+    /// (Re)configure the live surface at a physical size and record
+    /// whether it succeeded (via the handler flag - configure errors
+    /// are delivered synchronously to the device uncaptured handler).
+    /// Zero sizes (fold/split transitions) and the suspended state are
+    /// skipped; the caller has already recorded the size for letterbox.
+    fn configure_surface(&mut self, w: u32, h: u32) {
+        if !should_configure_surface(w, h, self.surface.is_some()) {
+            return;
+        }
+        if let (Some(s), Some(cfg), Some(dev)) = (&self.surface, &mut self.config, &self.device) {
+            cfg.width = w;
+            cfg.height = h;
+            self.configure_failed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            s.configure(dev, cfg);
+            self.surface_ok = !self
+                .configure_failed
+                .load(std::sync::atomic::Ordering::SeqCst);
+            // (failure detail already logged by the uncaptured handler)
+        }
+    }
+
+    /// Recreate ONLY the wgpu Surface object against the current window
+    /// and reconfigure. Needed when the native window was swapped under
+    /// us (rotation during startup, fold to another display): the old
+    /// Surface object stays "Invalid surface" forever, re-configuring
+    /// it never recovers. Device/pipeline/state are untouched.
+    fn recreate_surface(&mut self) {
+        let (Some(win), Some(mut cfg)) = (self.window.clone(), self.config.clone()) else {
+            return;
+        };
+        let size = win.inner_size();
+        if size.width > 0 && size.height > 0 {
+            cfg.width = size.width;
+            cfg.height = size.height;
+            self.set_win_size(size.width as f64, size.height as f64);
+        }
+        // Drop the old Surface BEFORE creating the new one: two live
+        // wgpu surfaces on one ANativeWindow abort inside hal with
+        // ERROR_NATIVE_WINDOW_IN_USE_KHR (emulator repro).
+        self.surface = None;
+        self.surface_ok = false;
+        let Some(instance) = &self.instance else {
+            eprintln!("hs-app: surface recreation skipped (no instance)");
+            return;
+        };
+        match instance.create_surface(win) {
+            Ok(s) => {
+                self.surface = Some(s);
+                self.configure_surface(cfg.width, cfg.height);
+            }
+            Err(e) => eprintln!("hs-app: surface recreation failed ({e})"),
+        }
+    }
+
     fn ensure_surface(&mut self, window: Arc<Window>) {
         let size = window.inner_size();
+        // (size recorded for letterbox; failures surface via handler)
         self.set_win_size(size.width as f64, size.height as f64);
         let instance = wgpu::Instance::default();
         let surface = match instance.create_surface(window.clone()) {
@@ -1647,13 +1760,28 @@ impl App {
                 return;
             }
         };
+        // Non-fatal wgpu errors: with panic=abort a validation error
+        // (e.g. configuring a surface whose window is mid-rotation at
+        // launch) aborts the whole process. Forward to a log handler
+        // instead - transient surface errors self-heal via the draw()
+        // rebuild path. Desktop visuals verified unchanged (handler
+        // only fires on errors that previously crashed).
+        let failed_flag = self.configure_failed.clone();
+        device.on_uncaptured_error(Box::new(move |e| {
+            let msg = format!("{e}");
+            if msg.contains("Surface::configure") {
+                failed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            eprintln!("hs-app: wgpu uncaptured error (non-fatal): {e}");
+        }));
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
             .iter()
             .copied()
             .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -1672,7 +1800,12 @@ impl App {
             view_formats: vec![],
             desired_maximum_frame_latency: 1, // cont789 NEW-80a: 2->1 A/B on device only (pixels identical)
         };
+        self.configure_failed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         surface.configure(&device, &config);
+        let initial_ok = !self
+            .configure_failed
+            .load(std::sync::atomic::Ordering::SeqCst);
 
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("fb"),
@@ -1788,11 +1921,12 @@ impl App {
         });
 
         self.surface = Some(surface);
+        self.instance = Some(instance);
         self.device = Some(device);
         self.queue = Some(queue);
         self.config = Some(config);
         self.tex = Some(tex);
-        self.tex_view = Some(tex_view);
+        self.surface_ok = initial_ok;
         self.pipeline = Some(pipeline);
         self.bind_group = Some(bind_group);
         self.uni_buf = Some(uni_buf);
@@ -1801,28 +1935,69 @@ impl App {
     }
 
     fn draw(&mut self) {
-        let Some(surface) = &self.surface else { return };
-        let Some(queue) = &self.queue else { return };
-        let Some(config) = &self.config else { return };
-        let Some(pipeline) = &self.pipeline else {
-            return;
-        };
-        let Some(bind_group) = &self.bind_group else {
-            return;
-        };
-        let frame = match surface.get_current_texture() {
-            Ok(f) => f,
-            Err(_) => {
-                // Surface lost/outdated (sleep, display reconfig): re-configure
-                // or every later frame fails silently forever (cont559).
-                if let (Some(cfg), Some(dev)) = (&self.config, &self.device) {
-                    let mut cfg = cfg.clone();
-                    cfg.width = cfg.width.max(1);
-                    cfg.height = cfg.height.max(1);
-                    surface.configure(dev, &cfg);
+        // Never acquire from a surface whose last configure failed:
+        // wgpu's fatal-panic path (sink missing) aborts the process.
+        // Retry configure at the last known size and skip this frame;
+        // the next Resized/Redraw retries. Game state untouched.
+        // Recovery ladder for a failed configure: (1) re-configure the
+        // same Surface at the current window size; (2) if that still
+        // fails, the native window was swapped under us - recreate the
+        // Surface object. Keep requesting redraws so retries continue
+        // at frame cadence until one succeeds (transient at launch /
+        // during rotation settle). Game state untouched throughout.
+        if !self.surface_ok {
+            if self.surface.is_some() {
+                let (w, h) = self.win_size;
+                self.configure_surface(w as u32, h as u32);
+                if !self.surface_ok {
+                    self.recreate_surface();
                 }
-                return;
             }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            return;
+        }
+        // Scoped acquire: the error path must be able to drop_gpu()
+        // (surface lost), which needs &mut self - refs can't outlive it.
+        let frame = {
+            let (Some(surface), Some(_queue), Some(_config), Some(_pipeline), Some(_bind)) = (
+                &self.surface,
+                &self.queue,
+                &self.config,
+                &self.pipeline,
+                &self.bind_group,
+            ) else {
+                return;
+            };
+            match surface.get_current_texture() {
+                Ok(f) => f,
+                Err(e) => {
+                    // Surface lost/outdated (sleep, display reconfig, fold):
+                    // NEVER re-configure a suspect surface - on Android a
+                    // stale wgpu surface aborts with "Invalid surface"
+                    // (emulator repro). Drop GPU objects and immediately
+                    // rebuild around the retained window (self-heals a
+                    // launch-race configure failure; no Resumed needed).
+                    // Game state untouched.
+                    eprintln!("hs-app: surface lost ({e:?}); rebuilding GPU objects");
+                    let win = self.window.clone();
+                    self.drop_gpu();
+                    if let Some(w) = win {
+                        self.ensure_surface(w);
+                    }
+                    return;
+                }
+            }
+        };
+        let (Some(_surface), Some(queue), Some(config), Some(pipeline), Some(bind_group)) = (
+            &self.surface,
+            &self.queue,
+            &self.config,
+            &self.pipeline,
+            &self.bind_group,
+        ) else {
+            return;
         };
         // cont789 NEW-47a: uniform values only change on resize; skip the
         // 32B write_buffer when (width,height) match the last upload.
@@ -1958,7 +2133,7 @@ const BLIT_IR: &[u8] = include_bytes!("../../../assets/blit.ir.postcard");
 const SHADER: &str = r#"
 @group(0) @binding(0) var t: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
-struct View { surface: vec2<f32>, game: vec2<f32>, pad: vec2<f32> }
+struct View { surface: vec2<f32>, game: vec2<f32>, pad: vec4<f32> }
 @group(0) @binding(2) var<uniform> view: View;
 @vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     var p = array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0), vec2<f32>(3.0,-1.0), vec2<f32>(-1.0,3.0));
@@ -1978,14 +2153,31 @@ struct View { surface: vec2<f32>, game: vec2<f32>, pad: vec2<f32> }
 
 impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        // Mobile lifecycle: flush save before possible process kill (SWF flush-on-unload analog).
+        // Mobile lifecycle: flush save before possible process kill (SWF
+        // flush-on-unload analog), then drop the GPU surface (Android
+        // destroyed the SurfaceView; iOS resigned active). Sim/pack/fb
+        // survive - resumed() rebuilds GPU objects, no state reset.
         store_save(&self.sim);
         self.dirty_save = false;
+        self.drop_gpu();
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
+        match resume_action(self.window.is_some(), self.surface.is_some()) {
+            ResumeAction::None => return,
+            ResumeAction::CreateSurface => {
+                // Window retained by winit across suspend; rebuild only
+                // the surface around it (never a second window).
+                let window = self.window.clone().expect("window retained");
+                self.ensure_surface(window);
+                self.scene_dirty = true;
+                self.full_upload = true;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                return;
+            }
+            ResumeAction::CreateWindowAndSurface => {}
         }
         let (init_w, init_h) = self.mode_window_size(None);
         let fixed_init = {
@@ -2065,28 +2257,27 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 self.scene_dirty = true;
                 self.full_upload = true; // cont686: resize repaints (letterbox change)
-                self.set_win_size(size.width as f64, size.height as f64);
-                if let (Some(s), Some(cfg), Some(dev)) =
-                    (&self.surface, &mut self.config, &self.device)
-                {
-                    cfg.width = size.width.max(1);
-                    cfg.height = size.height.max(1);
-                    s.configure(dev, cfg);
+                                         // Rotate/fold/resize: always track the size for input
+                                         // letterbox, but only configure a live non-zero surface
+                                         // (0x0 occurs mid-fold; suspended has no surface).
+                if size.width > 0 && size.height > 0 {
+                    self.set_win_size(size.width as f64, size.height as f64);
+                }
+                self.configure_surface(size.width, size.height);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                // DPI change (monitor move) without a Resized on some platforms:
-                // adopt the window's new physical inner size (re-letterbox mapping).
+                // DPI change (monitor move / fold to another display)
+                // without a Resized on some platforms: adopt the
+                // window's new physical inner size (re-letterbox mapping).
                 if let Some(w) = &self.window {
                     let sz = w.inner_size();
-                    self.set_win_size(sz.width as f64, sz.height as f64);
-                    if let (Some(s), Some(cfg), Some(dev)) =
-                        (&self.surface, &mut self.config, &self.device)
-                    {
-                        cfg.width = sz.width.max(1);
-                        cfg.height = sz.height.max(1);
-                        s.configure(dev, cfg);
+                    if sz.width > 0 && sz.height > 0 {
+                        self.set_win_size(sz.width as f64, sz.height as f64);
                     }
+                    self.configure_surface(sz.width, sz.height);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -2460,8 +2651,11 @@ fn default_app() -> App {
         window: None,
         surface: None,
         device: None,
+        instance: None,
         queue: None,
         config: None,
+        surface_ok: false,
+        configure_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         tex: None,
         tex_view: None,
         pipeline: None,
@@ -2853,5 +3047,46 @@ mod cloud_tests {
         assert_eq!(cfg.access_token, "ya29.token");
         // a save code is not a setup line
         assert!(!apply_google_setup_line(&mut cfg, "HS1.abc"));
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    // Mobile rotate/fold regression (emulator repro 2026-12-15):
+    // `resumed()` early-returned whenever a window existed, so after
+    // Android destroyed the SurfaceView (Suspended) the stale wgpu
+    // surface was reused and `Surface::configure` aborted the process
+    // ("Invalid surface", SIGABRT in android_main). State must survive
+    // suspend/resume untouched; only GPU objects are rebuilt.
+    #[test]
+    fn resume_rebuilds_surface_when_missing_but_keeps_window() {
+        // Fresh start: create window + surface.
+        assert_eq!(
+            resume_action(false, false),
+            ResumeAction::CreateWindowAndSurface
+        );
+        // After Suspended (surface dropped, window retained by winit):
+        // rebuild ONLY the surface - never a second window, never a
+        // state reset.
+        assert_eq!(resume_action(true, false), ResumeAction::CreateSurface);
+        // Redundant back-to-back Resumed (winit docs: handle gracefully):
+        // no-op.
+        assert_eq!(resume_action(true, true), ResumeAction::None);
+    }
+
+    #[test]
+    fn fold_resize_skips_zero_and_missing_surface() {
+        // Foldable / split-screen transitions pass through 0x0; configuring
+        // a 0-size surface is a validation error. And with no surface
+        // (suspended), a resize must be remembered, not configured.
+        assert!(!should_configure_surface(0, 2400, true));
+        assert!(!should_configure_surface(2400, 0, true));
+        assert!(!should_configure_surface(0, 0, true));
+        assert!(!should_configure_surface(2400, 1080, false));
+        // Normal rotate: new physical size, live surface -> configure.
+        assert!(should_configure_surface(2400, 1080, true));
+        assert!(should_configure_surface(1080, 2400, true));
     }
 }

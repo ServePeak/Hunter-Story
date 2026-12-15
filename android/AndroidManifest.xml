@@ -13,6 +13,9 @@
         <activity
             android:name="android.app.NativeActivity"
             android:label="HunterStory"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
             android:exported="true">
             <meta-data
                 android:name="android.app.lib_name"
