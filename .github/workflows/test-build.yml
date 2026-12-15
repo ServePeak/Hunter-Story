@@ -1,0 +1,79 @@
+name: Test Build
+
+# Sideload/test builds for mobile testing (Android + iOS), built from the
+# current branch/commit and uploaded as workflow artifacts — no tag or
+# GitHub Release required. Use Release (v* tag) for versioned downloads.
+#
+# Android: debug-signed APK, installable directly on a device.
+#          adb install HunterStory.apk
+# iOS:     unsigned Payload/ zip; re-sign with your own team in Xcode
+#          (or sideload tool) before installing on a device.
+#
+# Manual runs only, from the Actions tab -> Test Build -> Run workflow.
+# Optionally pick a platform.
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to build
+        required: true
+        type: choice
+        options:
+          - all
+          - android
+          - ios
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Test Android APK
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'android' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install Android SDK packages
+        run: |
+          # Runner image provides cmdline-tools + ANDROID_SDK_ROOT (sdkmanager is
+          # NOT on PATH - resolve it explicitly); setup-android@v3 is broken (removed "tools" pkg).
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/27.0.12077973" >> "$GITHUB_ENV"
+      - name: Build APK
+        run: tools/build_apk.sh HunterStory.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HunterStory-android-test-apk
+          path: HunterStory.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  ios:
+    name: Test iOS (unsigned)
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'ios' }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Build HunterStory-ios.zip
+        run: tools/build_ios.sh HunterStory-ios.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HunterStory-ios-test
+          path: HunterStory-ios.zip
+          if-no-files-found: error
+          retention-days: 30
