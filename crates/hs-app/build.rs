@@ -50,8 +50,8 @@ fn embed_icon_windows() {
     let version = r#"
 #include <windows.h>
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
 FILEOS VOS__WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -61,11 +61,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ServePeak"
             VALUE "FileDescription", "HunterStory"
-            VALUE "FileVersion", "1.1.0.0"
+            VALUE "FileVersion", "1.2.0.0"
             VALUE "InternalName", "HunterStory"
             VALUE "OriginalFilename", "HunterStory.exe"
             VALUE "ProductName", "HunterStory"
-            VALUE "ProductVersion", "1.1.0"
+            VALUE "ProductVersion", "1.2.0"
         END
     END
     BLOCK "VarFileInfo"

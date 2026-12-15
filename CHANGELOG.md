@@ -9,6 +9,30 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
+## [1.2.0] — 2026-12-15
+
+### Changed
+
+- **Binary and memory diet** (no gameplay or visual change):
+  desktop executable 12.9 MB → 5.4 MB (−58%), web wasm
+  5.8 MB → 3.4 MB raw (−41%), sprite atlas RAM 41 MB → ~10.6 MB.
+  Highlights: font subsetting, brotli-embedded asset pack,
+  palette-indexed atlas, `panic=abort`, stripped binaries,
+  split opt-level profile (dependencies at `s`, game crates at 3),
+  vendored wgpu with precompiled shader IR (no WGSL parser
+  shipped), ring TLS provider, hand-rolled HTTP client.
+- **Windows icon:** the GNU cross-built `.exe` now embeds the app
+  icon and version resource (`#[cfg(windows)]` in the build
+  script keyed on the host OS, so macOS/Linux cross builds
+  silently shipped icon-less executables).
+
+### Verified
+
+- Bit-exact against v1.1.2: all 10 frame dumps and 11 panel
+  dumps byte-identical (SHA-256), 120 tests green. A retain-gids
+  bold-font fix restored exact kern parity after subsetting
+  briefly drifted two panels by ≤5 LSB.
+
 ## [1.1.2] — 2026-12-14
 
 ### Added
