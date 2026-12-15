@@ -63,7 +63,9 @@ jobs:
   ios:
     name: Test iOS (unsigned)
     if: ${{ inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: macos-latest
+    # Intel runner: arm64 macos-latest queue starved 15m (2026-12-15).
+    # Cross-compiles aarch64-apple-ios identically via Xcode.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
