@@ -9,7 +9,7 @@
     <application
         android:label="HunterStory"
         android:icon="@mipmap/ic_launcher"
-        android:hasCode="false">
+        android:hasCode="true">
         <activity
             android:name="android.app.NativeActivity"
             android:label="HunterStory"
@@ -23,6 +23,20 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".OAuthTrampoline"
+            android:label="HunterStory"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:exported="true"
+            android:noHistory="true"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="hunterstory" android:host="oauth2callback" />
             </intent-filter>
         </activity>
     </application>

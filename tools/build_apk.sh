@@ -53,6 +53,19 @@ trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/stage/lib/arm64-v8a"
 cp "$SO" "$TMP/stage/lib/arm64-v8a/libhs_mobile.so"
 
+echo ">> javac + d8 OAuth trampoline (classes.dex)"
+JAVA_HOME="${JAVA_HOME:-}"
+if [[ -z "$JAVA_HOME" ]]; then
+  JAVA_HOME="$(/usr/libexec/java_home 2>/dev/null || true)"
+fi
+JAVAC="${JAVA_HOME:+$JAVA_HOME/bin/}javac"
+command -v "$JAVAC" >/dev/null 2>&1 || command -v javac >/dev/null 2>&1 \
+  || { echo "error: javac not found (set JAVA_HOME)" >&2; exit 1; }
+command -v javac >/dev/null 2>&1 && [[ "$JAVAC" != */javac || -x "$JAVAC" ]] || JAVAC=javac
+mkdir -p "$TMP/javac-out"
+"$JAVAC" -source 8 -target 8 -cp "$PLATFORM" -d "$TMP/javac-out" tools/OAuthTrampoline.java
+"$BT/d8" --lib "$PLATFORM" --output "$TMP/stage" "$TMP/javac-out/com/servepeak/hunterstory/OAuthTrampoline.class"
+
 echo ">> aapt2 compile + link (manifest + icons)"
 "$BT/aapt2" compile --dir android/res -o "$TMP/res.zip"
 "$BT/aapt2" link -o "$TMP/unsigned.apk" -I "$PLATFORM" \
@@ -60,15 +73,16 @@ echo ">> aapt2 compile + link (manifest + icons)"
   --auto-add-overlay \
   "$TMP/res.zip"
 
-echo ">> insert .so, zipalign, debug-sign"
-python3 - "$TMP/unsigned.apk" "$TMP/stage/lib/arm64-v8a/libhs_mobile.so" "$TMP/withso.apk" <<'PY'
+echo ">> insert .so + classes.dex, zipalign, debug-sign"
+python3 - "$TMP/unsigned.apk" "$TMP/stage/lib/arm64-v8a/libhs_mobile.so" "$TMP/stage/classes.dex" "$TMP/withso.apk" <<'PY'
 import sys, zipfile
-src, so_path, dst = sys.argv[1:4]
+src, so_path, dex_path, dst = sys.argv[1:5]
 zin = zipfile.ZipFile(src)
 zout = zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED)
 for item in zin.infolist():
     zout.writestr(item, zin.read(item.filename))
 zout.write(so_path, 'lib/arm64-v8a/libhs_mobile.so')
+zout.write(dex_path, 'classes.dex')
 zout.close()
 PY
 "$BT/zipalign" -f 4 "$TMP/withso.apk" "$TMP/aligned.apk"

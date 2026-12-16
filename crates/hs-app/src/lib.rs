@@ -31,6 +31,13 @@ const STEP: f64 = 1.0 / 30.0;
 /// read-only). Set before first save access; see android_main/run().
 static MOBILE_SAVE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// Blit-uniform upload cache key: (surface w,h, viewport w,h, res_scale).
+/// Module-level (not fn-local) so `drop_gpu` can reset it — a rebuilt
+/// uniform buffer is zeroed, and an unchanged key would otherwise skip
+/// the re-upload forever (stage drawn at wrong size/offset).
+static LAST_UNI: std::sync::Mutex<(u32, u32, u32, u32, u8)> =
+    std::sync::Mutex::new((0, 0, 0, 0, 255));
+
 fn save_path() -> std::path::PathBuf {
     // cont789 NEW-37a: resolve once (env read at first call - same semantics);
     // was create_dir_all + 2 exists() stats per edge-triggered save.
@@ -272,12 +279,23 @@ const DESKTOP_GOOGLE_CLIENT_ID: &str =
     "678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv.apps.googleusercontent.com";
 /// iOS OAuth client id (Bundle ID com.servepeak.hunterstory), built in
 /// as the default on iOS only; same override rules as desktop.
-/// Android client id (package com.servepeak.hunterstory):
-/// 678024842729-it3esct4i4rcmdgtcubbo06rv8ak7bna.apps.googleusercontent.com
-/// (pasted GOOGLE_CLIENT line on Android until in-app browser flow lands).
 #[cfg(target_os = "ios")]
 const PLATFORM_GOOGLE_CLIENT_ID: &str =
     "678024842729-kat6j21j03ekekihvq5g10nmmmphh14c.apps.googleusercontent.com";
+/// Android OAuth client id (package com.servepeak.hunterstory + debug-key
+/// SHA-1), built in as the Android default. Android sign-in uses PKCE
+/// with the custom-scheme deep link below (loopback is impossible:
+/// NativeActivity has no listener surface).
+#[cfg(any(target_os = "android", test))]
+const ANDROID_GOOGLE_CLIENT_ID: &str =
+    "678024842729-it3esct4i4rcmdgtcubbo06rv8ak7bna.apps.googleusercontent.com";
+/// Custom-scheme redirect for Android OAuth. The trampoline activity
+/// (tools/OAuthTrampoline.java, declared in the manifest) catches
+/// hunterstory://oauth2callback?code=...&state=..., writes the URI to
+/// oauth_callback.txt in the app files dir, and returns to the game;
+/// the cloud worker polls that file.
+#[cfg(any(target_os = "android", test))]
+const ANDROID_REDIRECT_URI: &str = "hunterstory://oauth2callback";
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -297,11 +315,13 @@ struct CloudConfig {
 }
 
 fn load_cloud_config() -> CloudConfig {
-    // Built-in platform client id (desktop, or iOS on iOS); a pasted
+    // Built-in platform client id (desktop, iOS, or Android); a pasted
     // GOOGLE_CLIENT line / env / config file may still override below.
     #[cfg(target_os = "ios")]
     let default_client_id = PLATFORM_GOOGLE_CLIENT_ID;
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    let default_client_id = ANDROID_GOOGLE_CLIENT_ID;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let default_client_id = DESKTOP_GOOGLE_CLIENT_ID;
     let mut cfg = CloudConfig {
         client_id: default_client_id.to_string(),
@@ -710,12 +730,113 @@ fn google_sign_in_desktop(
     Ok(())
 }
 
+/// Android OAuth: PKCE + custom-scheme deep link. Opens the system
+/// browser (JNI VIEW intent); Google redirects to
+/// hunterstory://oauth2callback, caught by the trampoline activity,
+/// which writes the full URI to oauth_callback.txt and returns here.
+/// This worker polls that file (10 ms with cancel checks, 180 s bound
+/// like desktop) instead of a loopback listener.
 #[cfg(target_os = "android")]
 fn google_sign_in_desktop(
-    _cfg: &mut CloudConfig,
-    _cancel: &std::sync::atomic::AtomicBool,
+    cfg: &mut CloudConfig,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
-    Err("Browser sign-in is available on desktop/web. On Android paste 'GOOGLE_CLIENT <id>' + 'TOKEN <access-token>' setup lines via Import code (see README).".into())
+    use sha2::Digest as _;
+    use std::time::{Duration, Instant};
+
+    let verifier = {
+        let mut seed: Vec<u8> = Vec::new();
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 32];
+            if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
+                seed = buf.to_vec();
+            }
+        }
+        if seed.is_empty() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut h = sha2::Sha256::new();
+            h.update(nanos.to_le_bytes());
+            h.update(std::process::id().to_le_bytes());
+            h.update(cfg.client_id.as_bytes());
+            seed = h.finalize().to_vec();
+        }
+        b64url_no_pad(&seed)
+    };
+    let challenge = b64url_no_pad(&sha2::Sha256::digest(verifier.as_bytes()));
+    let state = b64url_no_pad(&challenge.as_bytes()[..16.min(challenge.len())]);
+
+    let cb_path = oauth_callback_path();
+    let _ = std::fs::remove_file(&cb_path);
+    let auth_url = format!(
+        "{GOOGLE_AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={challenge}&code_challenge_method=S256&state={state}",
+        url_encode(&cfg.client_id),
+        url_encode(ANDROID_REDIRECT_URI),
+        url_encode(DRIVE_SCOPE),
+    );
+    android_open_browser(&auth_url)
+        .map_err(|e| format!("could not open browser ({e}); sign in at: {auth_url}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let uri = loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Google sign-in cancelled.".into());
+        }
+        if let Ok(text) = std::fs::read_to_string(&cb_path) {
+            let text = text.trim().to_string();
+            if !text.is_empty() {
+                break text;
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("Google sign-in timed out waiting for the browser callback.".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let _ = std::fs::remove_file(&cb_path);
+
+    let (code, error, got_state) = parse_oauth_callback(&uri);
+    if let Some(e) = error {
+        return Err(format!("Google sign-in was cancelled ({e})."));
+    }
+    if got_state.as_deref() != Some(state.as_str()) {
+        return Err("Google sign-in state mismatch (possible stale callback).".into());
+    }
+    let code = code.ok_or_else(|| "Google sign-in callback had no code.".to_string())?;
+    let v = google_token_request(&[
+        ("code", &code),
+        ("client_id", &cfg.client_id),
+        ("redirect_uri", ANDROID_REDIRECT_URI),
+        ("grant_type", "authorization_code"),
+        ("code_verifier", &verifier),
+    ])?;
+    store_token_response(cfg, &v);
+    if cfg.access_token.is_empty() {
+        return Err("Google sign-in returned no access token.".into());
+    }
+    Ok(())
+}
+
+/// Pure callback-URI parser for the Android deep-link flow (unit-tested
+/// without a device): extracts code/error/state from
+/// hunterstory://oauth2callback?... URIs.
+#[cfg(any(target_os = "android", test))]
+fn parse_oauth_callback(uri: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let query = uri.split_once('?').map(|(_, q)| q).unwrap_or_default();
+    let (mut code, mut error, mut state) = (None, None, None);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "code" => code = Some(percent_decode(v)),
+                "error" => error = Some(percent_decode(v)),
+                "state" => state = Some(percent_decode(v)),
+                _ => {}
+            }
+        }
+    }
+    (code, error, state)
 }
 
 fn drive_find_file(token: &str) -> Result<Option<String>, String> {
@@ -1208,13 +1329,286 @@ fn drive_cloud_download(
     Ok(text.trim().to_string())
 }
 
+// ---------------------------------------------------------------------------
+// Android JNI bridge: clipboard (ClipboardManager), browser intent, and
+// the OAuth deep-link callback file. State captured in android_main
+// before the event loop starts (vm/activity raw pointers + files dir).
+// All calls attach the current thread; exceptions are cleared so a
+// failed JNI call degrades to the same user-facing errors desktop sees
+// instead of aborting the process (panic=abort in release).
+#[cfg(target_os = "android")]
+struct AndroidBridge {
+    vm: *mut jni::sys::JavaVM,
+    activity: *mut std::ffi::c_void,
+    files_dir: std::path::PathBuf,
+}
+// SAFETY: raw vm/activity pointers are process-lifetime JNI globals for
+// the single NativeActivity; the bridge is set once in android_main and
+// read from the event-loop/cloud threads thereafter.
+#[cfg(target_os = "android")]
+unsafe impl Send for AndroidBridge {}
+#[cfg(target_os = "android")]
+unsafe impl Sync for AndroidBridge {}
+#[cfg(target_os = "android")]
+static ANDROID_BRIDGE: std::sync::OnceLock<AndroidBridge> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn android_with_env<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut jni::Env) -> Result<T, String>,
+{
+    use jni::JavaVM;
+    let bridge = ANDROID_BRIDGE
+        .get()
+        .ok_or_else(|| "Android JNI bridge not initialized".to_string())?;
+    // SAFETY: vm_as_ptr() from the live AndroidApp in android_main.
+    let vm = unsafe { JavaVM::from_raw(bridge.vm) };
+    let mut out: Result<T, String> = Err("jni attach failed".into());
+    let r = vm.attach_current_thread_for_scope(|env| -> Result<(), jni::errors::Error> {
+        out = f(env);
+        Ok(())
+    });
+    match r {
+        Ok(()) => out,
+        Err(e) => Err(format!("jni attach: {e}")),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn jni_clear(env: &mut jni::Env) {
+    if env.exception_check() {
+        let _ = env.exception_occurred();
+        env.exception_clear();
+    }
+}
+
+#[cfg(target_os = "android")]
+fn jni_name(s: &str) -> jni::strings::JNIString {
+    jni::strings::JNIString::from(s)
+}
+
+#[cfg(target_os = "android")]
+fn jni_sig(s: &str) -> jni::signature::RuntimeMethodSignature {
+    jni::signature::RuntimeMethodSignature::from_str(s)
+        .unwrap_or_else(|_| jni::signature::RuntimeMethodSignature::from_str("()V").unwrap())
+}
+
+/// Borrowed cast of the NativeActivity (unowned global). Callers pass
+/// `&*cast` (Global derefs to JObject) — never take ownership, or the
+/// global ref would be deleted on drop.
+#[cfg(target_os = "android")]
+fn android_activity<'e>(env: &mut jni::Env<'e>) -> Result<jni::objects::JObject<'e>, String> {
+    use jni::objects::JObject;
+    let bridge = ANDROID_BRIDGE.get().ok_or("bridge not set")?;
+    let raw: jni::sys::jobject = bridge.activity.cast();
+    if raw.is_null() {
+        return Err("activity pointer is null".into());
+    }
+    // SAFETY: activity_as_ptr() is an unowned *global* ref for the current
+    // NativeActivity (android-activity contract), valid for the process
+    // lifetime. Wrap it transiently (forgetting the wrapper so the global
+    // is never deleted), then take a proper owned local ref.
+    let global_wrap = unsafe { JObject::from_raw(env, raw) };
+    let local = env
+        .new_local_ref(&global_wrap)
+        .map_err(|e| format!("activity local ref: {e}"))?;
+    std::mem::forget(global_wrap);
+    Ok(local)
+}
+
+/// Run `f` with the system ClipboardManager object.
+#[cfg(target_os = "android")]
+fn android_clipboard_manager<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut jni::Env, &jni::objects::JObject) -> Result<T, String>,
+{
+    use jni::{objects::JObject, JValue};
+    android_with_env(|env| {
+        let activity = android_activity(env)?;
+        let svc = env
+            .new_string("clipboard")
+            .map_err(|e| format!("svc name: {e}"))?;
+        let svc_obj: JObject = svc.into();
+        let sig = jni_sig("(Ljava/lang/String;)Ljava/lang/Object;");
+        let mgr = env
+            .call_method(
+                &activity,
+                jni_name("getSystemService"),
+                sig.method_signature(),
+                &[JValue::Object(&svc_obj)],
+            )
+            .map_err(|e| format!("getSystemService: {e}"))?
+            .l()
+            .map_err(|e| format!("manager cast: {e}"))?;
+        if mgr.as_raw().is_null() {
+            jni_clear(env);
+            return Err("no clipboard service".into());
+        }
+        let r = f(env, &mgr);
+        jni_clear(env);
+        r
+    })
+}
+
+#[cfg(target_os = "android")]
+fn android_clipboard_set(text: &str) -> Result<(), String> {
+    use jni::{objects::JObject, JValue};
+    android_clipboard_manager(|env, mgr| {
+        let clip_data = env
+            .find_class(jni_name("android/content/ClipData"))
+            .map_err(|e| format!("ClipData class: {e}"))?;
+        let label = env
+            .new_string("HunterStory save code")
+            .map_err(|e| format!("label: {e}"))?;
+        let body = env.new_string(text).map_err(|e| format!("body: {e}"))?;
+        let label_obj: JObject = label.into();
+        let body_obj: JObject = body.into();
+        let sig =
+            jni_sig("(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;");
+        let clip = env
+            .call_static_method(
+                &clip_data,
+                jni_name("newPlainText"),
+                sig.method_signature(),
+                &[JValue::Object(&label_obj), JValue::Object(&body_obj)],
+            )
+            .map_err(|e| format!("newPlainText: {e}"))?
+            .l()
+            .map_err(|e| format!("clip cast: {e}"))?;
+        let sig2 = jni_sig("(Landroid/content/ClipData;)V");
+        env.call_method(
+            mgr,
+            jni_name("setPrimaryClip"),
+            sig2.method_signature(),
+            &[JValue::Object(&clip)],
+        )
+        .map_err(|e| format!("setPrimaryClip: {e}"))?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "android")]
+fn android_clipboard_get() -> Result<String, String> {
+    use jni::JValue;
+    android_clipboard_manager(|env, mgr| {
+        let sig = jni_sig("()Landroid/content/ClipData;");
+        let clip = env
+            .call_method(mgr, jni_name("getPrimaryClip"), sig.method_signature(), &[])
+            .map_err(|e| format!("getPrimaryClip: {e}"))?
+            .l()
+            .map_err(|e| format!("clip cast: {e}"))?;
+        if clip.as_raw().is_null() {
+            return Err("clipboard is empty".into());
+        }
+        let sig_item = jni_sig("(I)Landroid/content/ClipData$Item;");
+        let item = env
+            .call_method(
+                &clip,
+                jni_name("getItemAt"),
+                sig_item.method_signature(),
+                &[JValue::Int(0)],
+            )
+            .map_err(|e| format!("getItemAt: {e}"))?
+            .l()
+            .map_err(|e| format!("item cast: {e}"))?;
+        let activity = android_activity(env)?;
+        let sig_text = jni_sig("(Landroid/content/Context;)Ljava/lang/CharSequence;");
+        let text_obj = env
+            .call_method(
+                &item,
+                jni_name("coerceToText"),
+                sig_text.method_signature(),
+                &[JValue::Object(&activity)],
+            )
+            .map_err(|e| format!("coerceToText: {e}"))?
+            .l()
+            .map_err(|e| format!("text cast: {e}"))?;
+        if text_obj.as_raw().is_null() {
+            return Err("clipboard has no text".into());
+        }
+        let jstr = env
+            .as_cast::<jni::objects::JString>(&text_obj)
+            .map_err(|e| format!("string cast: {e}"))?;
+        let chars = env
+            .get_string(&jstr)
+            .map_err(|e| format!("get_string: {e}"))?;
+        Ok(chars.to_string())
+    })
+}
+
+#[cfg(target_os = "android")]
+fn android_open_browser(url: &str) -> Result<(), String> {
+    use jni::{objects::JObject, JValue};
+    android_with_env(|env| {
+        let activity = android_activity(env)?;
+        let uri_cls = env
+            .find_class(jni_name("android/net/Uri"))
+            .map_err(|e| format!("Uri class: {e}"))?;
+        let url_s = env.new_string(url).map_err(|e| format!("url: {e}"))?;
+        let url_obj: JObject = url_s.into();
+        let sig = jni_sig("(Ljava/lang/String;)Landroid/net/Uri;");
+        let uri = env
+            .call_static_method(
+                &uri_cls,
+                jni_name("parse"),
+                sig.method_signature(),
+                &[JValue::Object(&url_obj)],
+            )
+            .map_err(|e| format!("Uri.parse: {e}"))?
+            .l()
+            .map_err(|e| format!("uri cast: {e}"))?;
+        let intent_cls = env
+            .find_class(jni_name("android/content/Intent"))
+            .map_err(|e| format!("Intent class: {e}"))?;
+        let action = env
+            .new_string("android.intent.action.VIEW")
+            .map_err(|e| format!("action: {e}"))?;
+        let action_obj: JObject = action.into();
+        let sig_ctor = jni_sig("(Ljava/lang/String;Landroid/net/Uri;)V");
+        let intent = env
+            .new_object(
+                &intent_cls,
+                sig_ctor.method_signature(),
+                &[JValue::Object(&action_obj), JValue::Object(&uri)],
+            )
+            .map_err(|e| format!("Intent ctor: {e}"))?;
+        let sig_start = jni_sig("(Landroid/content/Intent;)V");
+        env.call_method(
+            &activity,
+            jni_name("startActivity"),
+            sig_start.method_signature(),
+            &[JValue::Object(&intent)],
+        )
+        .map_err(|e| format!("startActivity: {e}"))?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "android")]
+fn oauth_callback_path() -> std::path::PathBuf {
+    let dir = ANDROID_BRIDGE
+        .get()
+        .map(|b| b.files_dir.clone())
+        .unwrap_or_default();
+    dir.join("oauth_callback.txt")
+}
+
 fn clipboard_set(text: &str) -> Result<(), String> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
         cb.set_text(text.to_string()).map_err(|e| e.to_string())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        android_clipboard_set(text)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android"
+    )))]
     {
         Err("clipboard unavailable in this shell; use file/cloud export".into())
     }
@@ -1226,7 +1620,16 @@ fn clipboard_get() -> Result<String, String> {
         let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
         cb.get_text().map_err(|e| e.to_string())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        android_clipboard_get()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android"
+    )))]
     {
         Err("clipboard unavailable in this shell; use file/cloud import".into())
     }
@@ -1689,6 +2092,12 @@ impl App {
         self.surface_ok = false;
         self.full_upload = true;
         self.scene_dirty = true;
+        // Force the blit uniform re-upload on the rebuilt surface: the
+        // key (surface size + viewport + res_scale) can be identical
+        // across a suspend/resume, but the new uni_buf is zeroed.
+        if let Ok(mut last) = LAST_UNI.lock() {
+            *last = (0, 0, 0, 0, 255);
+        }
     }
 
     /// (Re)configure the live surface at a physical size and record
@@ -2038,12 +2447,10 @@ impl App {
         // cont789 NEW-47a: uniform values only change on resize; skip the
         // 32B write_buffer when (width,height) match the last upload.
         {
-            static LAST_UNI: std::sync::Mutex<(u32, u32, u32, u32, u8)> =
-                std::sync::Mutex::new((0, 0, 0, 0, 255));
             let mut last = LAST_UNI.lock().unwrap();
             // Viewport-aware key: res-mode changes at the same surface size
             // must re-upload (fixed modes shrink the drawn stage rect).
-            let (vdw, vdh, _, _) = surface_viewport(
+            let (vdw, vdh, vox, voy) = surface_viewport(
                 config.width as f64,
                 config.height as f64,
                 self.sim.save.res_scale,
@@ -2062,8 +2469,8 @@ impl App {
                         config.height as f32,
                         vdw as f32,
                         vdh as f32,
-                        self.lb_ox as f32,
-                        self.lb_oy as f32,
+                        vox as f32,
+                        voy as f32,
                         0.0,
                         0.0,
                     ];
@@ -2767,7 +3174,14 @@ pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidA
     // App-private writable dir (cwd "/" is read-only; save must never be
     // cwd-relative on Android). Set before default_app()/load_save().
     if let Some(dir) = app.internal_data_path() {
-        let _ = MOBILE_SAVE_DIR.set(dir);
+        let _ = MOBILE_SAVE_DIR.set(dir.clone());
+        // JNI bridge for clipboard/browser/OAuth (set once, before any
+        // transfer action can run).
+        let _ = ANDROID_BRIDGE.set(AndroidBridge {
+            vm: app.vm_as_ptr().cast(),
+            activity: app.activity_as_ptr().cast(),
+            files_dir: dir,
+        });
     }
     let mut hs = default_app();
     let mut builder = winit::event_loop::EventLoopBuilder::<()>::new();
@@ -3127,6 +3541,40 @@ mod cloud_tests {
         assert_eq!(cfg.access_token, "ya29.token");
         // a save code is not a setup line
         assert!(!apply_google_setup_line(&mut cfg, "HS1.abc"));
+    }
+    #[test]
+    fn android_cloud_defaults_use_android_client_and_deeplink() {
+        // Bug: on Android the default client id was the DESKTOP one and
+        // browser sign-in was an always-error stub, so Cloud always
+        // answered "no client id / paste setup lines" — and pasting was
+        // impossible (clipboard stubbed). Android must default to the
+        // Android client id and use the custom-scheme deep-link flow.
+        let cfg = load_cloud_config();
+        if cfg!(target_os = "android") {
+            assert_eq!(
+                cfg.client_id, ANDROID_GOOGLE_CLIENT_ID,
+                "android default must be the Android client"
+            );
+            assert_eq!(ANDROID_REDIRECT_URI, "hunterstory://oauth2callback");
+        } else {
+            assert_eq!(cfg.client_id, DESKTOP_GOOGLE_CLIENT_ID);
+        }
+        let _ = cfg;
+    }
+    #[test]
+    fn oauth_callback_uri_parses_code_error_state() {
+        let (code, err, state) = parse_oauth_callback(
+            "hunterstory://oauth2callback?code=4%2F0AfJoh%20x&state=abc123&scope=x",
+        );
+        assert_eq!(code.as_deref(), Some("4/0AfJoh x"));
+        assert_eq!(err, None);
+        assert_eq!(state.as_deref(), Some("abc123"));
+        let (code, err, _) =
+            parse_oauth_callback("hunterstory://oauth2callback?error=access_denied&state=abc123");
+        assert_eq!(code, None);
+        assert_eq!(err.as_deref(), Some("access_denied"));
+        let (code, err, state) = parse_oauth_callback("hunterstory://oauth2callback");
+        assert_eq!((code, err, state), (None, None, None));
     }
 }
 

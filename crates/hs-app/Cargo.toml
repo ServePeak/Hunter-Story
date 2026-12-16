@@ -58,6 +58,12 @@ arboard = "3"
 # gtk3 backend (libgtk-3-dev etc.) is never pulled in.
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 
+# Android JNI bridge (clipboard + browser intent + OAuth deep-link poll):
+# android-activity already pulls jni 0.22 transitively; depend directly
+# so the API version is pinned by hs-app, not by winit's transitive pick.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+
 # Shipped desktop binary name: HunterStory (HunterStory.exe on Windows).
 [[bin]]
 name = "HunterStory"
