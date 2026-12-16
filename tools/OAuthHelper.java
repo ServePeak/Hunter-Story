@@ -139,6 +139,21 @@ public class OAuthHelper extends Activity {
             // successful account pick report "user cancelled".
             // Parse the Intent first; only if that yields nothing do
             // we look at resultCode (cancel vs error).
+            // Diagnostic: dump the raw status extra FIRST. When GMS
+            // fails after the account pick it returns an error Status
+            // in the Intent (e.g. 8:[28405]); its message/setup names
+            // the real cause. Without this we only see the code.
+            try {
+                android.os.Parcelable p = data == null ? null
+                        : data.getParcelableExtra("status");
+                if (p instanceof com.google.android.gms.common.api.Status) {
+                    com.google.android.gms.common.api.Status st =
+                            (com.google.android.gms.common.api.Status) p;
+                    android.util.Log.w("OAuthHelper", "consent status="
+                            + st.getStatusCode() + " msg=" + st.getStatusMessage());
+                }
+            } catch (Throwable ignored) {
+            }
             AuthorizationResult result = null;
             Throwable parseErr = null;
             try {

@@ -84,11 +84,11 @@ download_jar() { # <destfile> <url>
 }
 # Pinned closure verified warning-free through d8 (only JVM-only
 # kotlin-stdlib types remain undexed, never loaded on Android).
-download_aar com/google/android/gms play-services-auth 21.3.0
-download_aar com/google/android/gms play-services-auth-base 18.0.10
-download_aar com/google/android/gms play-services-base 18.5.0
-download_aar com/google/android/gms play-services-basement 18.4.0
-download_aar com/google/android/gms play-services-tasks 18.2.0
+download_aar com/google/android/gms play-services-auth 22.0.0
+download_aar com/google/android/gms play-services-auth-base 18.3.4
+download_aar com/google/android/gms play-services-base 18.11.1
+download_aar com/google/android/gms play-services-basement 18.12.1
+download_aar com/google/android/gms play-services-tasks 18.4.1
 download_aar androidx/fragment fragment 1.5.7
 download_aar androidx/core core 1.12.0
 download_aar androidx/loader loader 1.1.0
