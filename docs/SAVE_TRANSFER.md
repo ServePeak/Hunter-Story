@@ -69,9 +69,12 @@ everyone else with the same internal-error symptom). Registration
 takes ~5 minutes to propagate. Paste that platform's
 `GOOGLE_CLIENT <id>` + `TOKEN`/`REFRESH` lines via Import code
 on the device if your clients differ from the built-ins.
-Symptom key: picker works but sign-in then fails `8: [28405]` =
-missing/mismatched Android client or consent-screen test-user
-setup, not an app bug.
+setup, not an app bug. The registered Android client in project
+`678024842729` is
+`678024842729-it3esct4i4rcmdgtcubbo06rv8ak7bna.apps.googleusercontent.com`
+(created 2026-12-13; its ID is never sent to GMS — Play services
+resolves the binding from package + signing SHA-1 — but keep it
+recorded here so the registration is findable).
 
 Importing always replaces the current save (the confirmation line
 shows the imported level/mesos afterwards).
