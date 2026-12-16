@@ -130,18 +130,57 @@ public class OAuthHelper extends Activity {
         if (requestCode != REQ_AUTHORIZE) {
             return;
         }
-        if (resultCode != RESULT_OK) {
-            writeResult("error=user cancelled Google sign-in\n");
-            finishAndReturn();
-            return;
-        }
         try {
-            AuthorizationResult result = authClient.getAuthorizationResultFromIntent(data);
-            writeFromResult(result);
+            // CRITICAL: do NOT gate on resultCode == RESULT_OK. The
+            // Identity consent activity (AuthorizationActivity)
+            // returns RESULT_CANCELED (0) even on success in current
+            // Play services builds; the AuthorizationResult rides in
+            // the Intent extras. Gating on resultCode made every
+            // successful account pick report "user cancelled".
+            // Parse the Intent first; only if that yields nothing do
+            // we look at resultCode (cancel vs error).
+            AuthorizationResult result = null;
+            Throwable parseErr = null;
+            try {
+                result = authClient.getAuthorizationResultFromIntent(data);
+            } catch (Throwable t) {
+                parseErr = t;
+            }
+            if (result != null && !result.hasResolution()) {
+                writeFromResult(result);
+            } else if (result != null && result.hasResolution()) {
+                // A second resolution round (rare: consent granted but
+                // a further step needs UI). Re-launch it; the next
+                // onActivityResult carries the final result.
+                final PendingIntent pending2 = result.getPendingIntent();
+                try {
+                    startIntentSenderForResult(
+                            pending2.getIntentSender(), REQ_AUTHORIZE,
+                            new Intent(), 0, 0, 0);
+                    return;
+                } catch (android.content.IntentSender.SendIntentException e) {
+                    writeResult("error=second resolution launch failed: " + e + "\n");
+                }
+            } else if (resultCode == RESULT_OK) {
+                writeResult("error=consent returned OK but no parseable result"
+                        + " (data=" + data + ")\n");
+            } else if (parseErr != null) {
+                writeError(unwrap(parseErr));
+            } else {
+                // No result in the Intent and not OK: genuine cancel
+                // (user backed out of the picker/consent), or GMS
+                // returned an empty Intent. Distinguish by data==null.
+                writeResult("error=user cancelled Google sign-in (resultCode="
+                        + resultCode + ", data=" + (data != null) + ")\n");
+            }
         } catch (Throwable t) {
             writeError(unwrap(t));
         } finally {
-            finishAndReturn();
+            // Only finish when we wrote a result (the re-launch branch
+            // returns above without finishing).
+            if (!isFinishing()) {
+                finishAndReturn();
+            }
         }
     }
 
