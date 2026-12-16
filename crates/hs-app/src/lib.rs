@@ -274,10 +274,13 @@ struct App {
 const DRIVE_SAVE_NAME: &str = "hunterstory_save_code.txt";
 /// Desktop (installed-app) OAuth client id, built in (public identifier,
 /// not a secret; restrictions live in the Google Cloud client config).
-/// Same client as the web/server client: desktop loopback PKCE uses it
-/// directly, Android passes it to AuthorizationClient as the server
-/// client id. Env/config/pasted GOOGLE_CLIENT lines override it.
-const DESKTOP_GOOGLE_CLIENT_ID: &str = WEB_GOOGLE_CLIENT_ID;
+/// This is a Desktop-app client for loopback PKCE — deliberately NOT
+/// the Web client below. Android's server-client parameter must be a
+/// Web client; substituting this desktop client there makes Play
+/// services fail after account selection with INTERNAL_ERROR [28405].
+/// Env/config/pasted GOOGLE_CLIENT lines override it.
+const DESKTOP_GOOGLE_CLIENT_ID: &str =
+    "678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv.apps.googleusercontent.com";
 /// iOS OAuth client id (Bundle ID com.servepeak.hunterstory), built in
 /// as the default on iOS only; same override rules as desktop.
 #[cfg(target_os = "ios")]
@@ -294,10 +297,14 @@ const PLATFORM_GOOGLE_CLIENT_ID: &str =
 /// env/config/pasted GOOGLE_CLIENT lines override it.
 #[cfg(any(target_os = "android", test))]
 const ANDROID_GOOGLE_CLIENT_ID: &str = WEB_GOOGLE_CLIENT_ID;
-/// Web OAuth client id (also the Android AuthorizationClient server
-/// client). Public identifier, not a secret.
+/// Web application OAuth client id (also the Android
+/// AuthorizationClient server client). Public identifier, not a
+/// secret. Created/configured for the web build; unlike the desktop
+/// loopback client above, this is the client type GMS expects in
+/// AuthorizationRequest.Builder.requestOfflineAccess(serverClientId).
+#[cfg(any(target_os = "android", test))]
 const WEB_GOOGLE_CLIENT_ID: &str =
-    "678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv.apps.googleusercontent.com";
+    "678024842729-c5v0lgq13sj7tl1gj715bu12kmu0msca.apps.googleusercontent.com";
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -3634,13 +3641,15 @@ mod cloud_tests {
     }
     #[test]
     fn android_cloud_defaults_use_web_server_client() {
-        // Android native sign-in (Play services AuthorizationClient)
-        // requests offline access against the WEB server client id;
-        // the scope grant is bound to the Android app (package +
-        // signing SHA-1) at runtime. Google rejects custom-scheme /
-        // loopback browser redirects for Android clients outright
-        // (400 "doesn't comply with Google's OAuth 2.0 policy"), so
-        // there is no redirect URI and no browser on Android.
+        // Regression test for ApiException 8:[28405]: the original
+        // client IDs were supplied as web=c5v0..., desktop=dfcb...,
+        // but code aliased both to dfcb... and passed that Desktop
+        // client to AuthorizationClient.requestOfflineAccess().
+        // Android native sign-in must use the distinct Web client;
+        // desktop loopback must retain the Desktop client.
+        assert_ne!(DESKTOP_GOOGLE_CLIENT_ID, WEB_GOOGLE_CLIENT_ID);
+        assert!(DESKTOP_GOOGLE_CLIENT_ID.contains("dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv"));
+        assert!(WEB_GOOGLE_CLIENT_ID.contains("c5v0lgq13sj7tl1gj715bu12kmu0msca"));
         let cfg = load_cloud_config();
         if cfg!(target_os = "android") {
             assert_eq!(

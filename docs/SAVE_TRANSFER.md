@@ -36,14 +36,18 @@ browser `localStorage` (web). To move it between devices, open
   beside the save file. The Drive app-data folder only ever holds
   your `HS1.…` code text.
 
-Built-in OAuth clients: **iOS** (`678024842729-kat6j21j03ekekihvq5g10nmmmphh14c…`),
-**Desktop/Web** (`678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv…`)
-clients are built into the app as defaults. Desktop builds have a
-built-in Desktop-app client id, so first Cloud upload just opens
-your browser (no setup). Android uses that same Web client id as
-its Play-services server client id — the Drive grant is bound to
-the Android app at runtime (package + signing SHA-1), so the
-consent UI needs no redirect URI (Google rejects custom-scheme/
+Built-in OAuth clients: **iOS**
+(`678024842729-kat6j21j03ekekihvq5g10nmmmphh14c…`), **Desktop**
+(`678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv…`), and **Web/server**
+(`678024842729-c5v0lgq13sj7tl1gj715bu12kmu0msca…`) clients are built
+into the app as defaults. Desktop builds use the Desktop-app client
+for browser loopback sign-in. Android uses the Web client as its
+Play-services server client id in
+`AuthorizationRequest.Builder.requestOfflineAccess(webClientId)` —
+using the Desktop client there causes Play services to fail after
+account selection with `ApiException 8: [28405]`. The Drive grant is
+bound to the Android app at runtime (package + signing SHA-1), so
+the consent UI needs no redirect URI (Google rejects custom-scheme/
 loopback redirects for Android clients with a "doesn't comply"
 400). **But the binding still requires an Android OAuth client
 registered in the same Cloud project** (see below): without it,
