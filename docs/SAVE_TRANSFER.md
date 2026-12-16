@@ -42,18 +42,36 @@ clients are built into the app as defaults. Desktop builds have a
 built-in Desktop-app client id, so first Cloud upload just opens
 your browser (no setup). Android uses that same Web client id as
 its Play-services server client id — the Drive grant is bound to
-the Android app at runtime, so no separate Android redirect client
-is needed for sign-in.
+the Android app at runtime (package + signing SHA-1), so the
+consent UI needs no redirect URI (Google rejects custom-scheme/
+loopback redirects for Android clients with a "doesn't comply"
+400). **But the binding still requires an Android OAuth client
+registered in the same Cloud project** (see below): without it,
+Play services fails after the account pick with
+`ApiException 8: [28405]` (`INTERNAL_ERROR`) — the picker shows,
+consent appears to succeed, and no code/token is ever minted.
+The Android build has no env var override at runtime; paste
+`GOOGLE_CLIENT <id>` via Import code if your project differs
+from the built-in defaults.
 
-**iOS/Android clients:** create additional OAuth clients in the
-  same Cloud project — iOS: application type **`iOS`**, Bundle ID
-  **`com.servepeak.hunterstory`**; Android: application type **`Android`**,
-package name **`com.servepeak.hunterstory`** plus the **SHA-1 fingerprint
-of your signing key** (debug keystore default:
+**iOS/Android clients (required for native sign-in):** create
+additional OAuth clients in the same Cloud project as the Web
+client above — iOS: application type **`iOS`**, Bundle ID
+**`com.servepeak.hunterstory`**; Android: application type
+**`Android`**, package name **`com.servepeak.hunterstory`** plus
+the **SHA-1 fingerprint of your signing key** (the debug-signed
+test/release APKs use:
 `BA:E2:B8:22:61:CC:13:C5:B2:4D:12:E7:6C:E5:0C:5B:AA:58:3C:68`).
-Paste that platform's `GOOGLE_CLIENT <id>` + `TOKEN`/`REFRESH` lines
-  via Import code on the device — mobile shells have no in-app
-  browser sign-in yet.
+Also required in that project: **Google Drive API enabled**, and
+the **OAuth consent screen** either published or with your
+Google account listed under **Test users** (Testing mode blocks
+everyone else with the same internal-error symptom). Registration
+takes ~5 minutes to propagate. Paste that platform's
+`GOOGLE_CLIENT <id>` + `TOKEN`/`REFRESH` lines via Import code
+on the device if your clients differ from the built-ins.
+Symptom key: picker works but sign-in then fails `8: [28405]` =
+missing/mismatched Android client or consent-screen test-user
+setup, not an app bug.
 
 Importing always replaces the current save (the confirmation line
 shows the imported level/mesos afterwards).
