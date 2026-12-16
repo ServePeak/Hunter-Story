@@ -1372,7 +1372,13 @@ where
         Ok(())
     });
     match r {
-        Ok(()) => out,
+        Ok(()) => match out {
+            Ok(v) => Ok(v),
+            Err(e) => match java_detail {
+                Some(d) => Err(format!("{e}; java: {d}")),
+                None => Err(e),
+            },
+        },
         Err(e) => match java_detail {
             Some(d) => Err(format!("jni attach: {e}; java: {d}")),
             None => Err(format!("jni attach: {e}")),
@@ -1596,23 +1602,35 @@ fn android_launch_oauth_helper(server_client_id: &str, scope: &str) -> Result<()
     use jni::{objects::JObject, JValue};
     android_with_env(|env| {
         let activity = android_activity(env)?;
-        // Intent(Context, Class) via Class.forName on our own dex class.
+        // Load via the Activity's classloader, NOT Class.forName(name):
+        // forName without a loader uses the CALLER's classloader, and
+        // the caller here is a native-attached thread (bootstrap
+        // loader) -> ClassNotFoundException for any app-dex class.
+        // activity.getClassLoader() is the APK PathClassLoader.
         let helper_name = env
             .new_string("com.servepeak.hunterstory.OAuthHelper")
             .map_err(|e| format!("helper name: {e}"))?;
         let helper_name_obj: JObject = helper_name.into();
-        let class_cls = env
-            .find_class(jni_name("java/lang/Class"))
-            .map_err(|e| format!("Class class: {e}"))?;
-        let sig_forname = jni_sig("(Ljava/lang/String;)Ljava/lang/Class;");
+        let sig_getloader = jni_sig("()Ljava/lang/ClassLoader;");
+        let loader = env
+            .call_method(
+                &activity,
+                jni_name("getClassLoader"),
+                sig_getloader.method_signature(),
+                &[],
+            )
+            .map_err(|e| format!("activity classloader: {e}"))?
+            .l()
+            .map_err(|e| format!("classloader cast: {e}"))?;
+        let sig_load = jni_sig("(Ljava/lang/String;)Ljava/lang/Class;");
         let helper_cls = env
-            .call_static_method(
-                &class_cls,
-                jni_name("forName"),
-                sig_forname.method_signature(),
+            .call_method(
+                &loader,
+                jni_name("loadClass"),
+                sig_load.method_signature(),
                 &[JValue::Object(&helper_name_obj)],
             )
-            .map_err(|e| format!("Class.forName OAuthHelper: {e}"))?
+            .map_err(|e| format!("classloader loadClass OAuthHelper: {e}"))?
             .l()
             .map_err(|e| format!("helper class cast: {e}"))?;
         let intent_cls = env
