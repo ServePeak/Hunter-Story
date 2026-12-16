@@ -1358,13 +1358,69 @@ where
     // SAFETY: vm_as_ptr() from the live AndroidApp in android_main.
     let vm = unsafe { JavaVM::from_raw(bridge.vm) };
     let mut out: Result<T, String> = Err("jni attach failed".into());
+    let mut java_detail: Option<String> = None;
     let r = vm.attach_current_thread_for_scope(|env| -> Result<(), jni::errors::Error> {
         out = f(env);
+        // jni-rs returns a bare JavaException error on a failed call
+        // and leaves the exception pending; its Display drops the
+        // actual exception. Capture class+message here (while still
+        // attached) so failures are diagnosable, then clear it.
+        if env.exception_check() {
+            java_detail = Some(jni_exception_detail(env));
+            env.exception_clear();
+        }
         Ok(())
     });
     match r {
         Ok(()) => out,
-        Err(e) => Err(format!("jni attach: {e}")),
+        Err(e) => match java_detail {
+            Some(d) => Err(format!("jni attach: {e}; java: {d}")),
+            None => Err(format!("jni attach: {e}")),
+        },
+    }
+}
+
+/// Describe the pending Java exception as "ClassName: message"
+/// (best effort; clears nothing — caller clears).
+#[cfg(target_os = "android")]
+fn jni_exception_detail(env: &mut jni::Env) -> String {
+    let Some(t) = env.exception_occurred() else {
+        return "<no pending exception>".into();
+    };
+    let msg = t
+        .get_message(env)
+        .ok()
+        .and_then(|j| env.get_string(&j).ok().map(|g| g.to_string()))
+        .unwrap_or_default();
+    let class_name = env
+        .call_method(
+            &t,
+            jni_name("getClass"),
+            jni_sig("()Ljava/lang/Class;").method_signature(),
+            &[],
+        )
+        .ok()
+        .and_then(|v| v.l().ok())
+        .and_then(|cls| {
+            env.call_method(
+                &cls,
+                jni_name("getName"),
+                jni_sig("()Ljava/lang/String;").method_signature(),
+                &[],
+            )
+            .ok()
+            .and_then(|v| v.l().ok())
+            .and_then(|n| {
+                env.as_cast::<jni::objects::JString>(&n)
+                    .ok()
+                    .and_then(|j| env.get_string(&j).ok().map(|g| g.to_string()))
+            })
+        })
+        .unwrap_or_else(|| "java.lang.Throwable".into());
+    if msg.is_empty() {
+        class_name
+    } else {
+        format!("{class_name}: {msg}")
     }
 }
 

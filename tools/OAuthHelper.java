@@ -86,8 +86,16 @@ public class OAuthHelper extends Activity {
                                     return;
                                 }
                                 try {
-                                    pending.send(OAuthHelper.this, REQ_AUTHORIZE, new Intent());
-                                } catch (PendingIntent.CanceledException e) {
+                                    // startIntentSenderForResult (NOT
+                                    // PendingIntent.send): send() launches
+                                    // as a background/new-task start and
+                                    // Android BAL-blocks the consent
+                                    // activity (result code 102); this
+                                    // attributes the launch to us.
+                                    OAuthHelper.this.startIntentSenderForResult(
+                                            pending.getIntentSender(), REQ_AUTHORIZE,
+                                            new Intent(), 0, 0, 0);
+                                } catch (android.content.IntentSender.SendIntentException e) {
                                     writeResult("error=resolution intent cancelled\n");
                                     finishAndReturn();
                                 }
