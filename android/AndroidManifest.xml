@@ -26,18 +26,12 @@
             </intent-filter>
         </activity>
         <activity
-            android:name=".OAuthTrampoline"
+            android:name=".OAuthHelper"
             android:label="HunterStory"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
-            android:exported="true"
+            android:exported="false"
             android:noHistory="true"
             android:excludeFromRecents="true">
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="hunterstory" android:host="oauth2callback" />
-            </intent-filter>
         </activity>
     </application>
 </manifest>

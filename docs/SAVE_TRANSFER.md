@@ -24,20 +24,26 @@ browser `localStorage` (web). To move it between devices, open
   (b) each player pastes `GOOGLE_CLIENT <your-client-id>…` as the
   first line via Import code. Desktop then opens your browser for
   loopback + PKCE sign-in; web uses Google Identity Services. On
-  Android/iOS paste `GOOGLE_CLIENT <id>` plus a `TOKEN <access-token>`
+  Android, Cloud sign-in is native: the app asks Play services for
+  offline Drive access against the Web client id (no browser, no
+  redirect URI - Google rejects custom-scheme/loopback redirects for
+  Android clients with a "doesn't comply" 400), shows the system
+  consent sheet, and stores the refresh token on-device. On iOS
+  paste `GOOGLE_CLIENT <id>` plus a `TOKEN <access-token>`
   (or `REFRESH <token>`) line via Import code. Native shells also
   accept `HS_GOOGLE_CLIENT_ID` / `HS_GOOGLE_ACCESS_TOKEN` /
   `HS_GOOGLE_REFRESH_TOKEN` env vars or a `hunterstory_cloud.json`
   beside the save file. The Drive app-data folder only ever holds
   your `HS1.…` code text.
 
-Built-in OAuth clients: **iOS** (`678024842729-kat6j21j03ekekihvq5g10nmmmphh14c…`) and
-**Desktop** (`678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv…`)
-clients are built into the app as defaults; the **Android**
-  client (`678024842729-it3esct4i4rcmdgtcubbo06rv8ak7bna…`) is
-pasted via `GOOGLE_CLIENT` line on Android for now.
-Desktop builds have a built-in Desktop-app client id, so first
-  Cloud upload just opens your browser (no setup).
+Built-in OAuth clients: **iOS** (`678024842729-kat6j21j03ekekihvq5g10nmmmphh14c…`),
+**Desktop/Web** (`678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv…`)
+clients are built into the app as defaults. Desktop builds have a
+built-in Desktop-app client id, so first Cloud upload just opens
+your browser (no setup). Android uses that same Web client id as
+its Play-services server client id — the Drive grant is bound to
+the Android app at runtime, so no separate Android redirect client
+is needed for sign-in.
 
 **iOS/Android clients:** create additional OAuth clients in the
   same Cloud project — iOS: application type **`iOS`**, Bundle ID

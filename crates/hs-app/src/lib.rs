@@ -274,28 +274,30 @@ struct App {
 const DRIVE_SAVE_NAME: &str = "hunterstory_save_code.txt";
 /// Desktop (installed-app) OAuth client id, built in (public identifier,
 /// not a secret; restrictions live in the Google Cloud client config).
-/// Env/config/pasted GOOGLE_CLIENT lines override it.
-const DESKTOP_GOOGLE_CLIENT_ID: &str =
-    "678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv.apps.googleusercontent.com";
+/// Same client as the web/server client: desktop loopback PKCE uses it
+/// directly, Android passes it to AuthorizationClient as the server
+/// client id. Env/config/pasted GOOGLE_CLIENT lines override it.
+const DESKTOP_GOOGLE_CLIENT_ID: &str = WEB_GOOGLE_CLIENT_ID;
 /// iOS OAuth client id (Bundle ID com.servepeak.hunterstory), built in
 /// as the default on iOS only; same override rules as desktop.
 #[cfg(target_os = "ios")]
 const PLATFORM_GOOGLE_CLIENT_ID: &str =
     "678024842729-kat6j21j03ekekihvq5g10nmmmphh14c.apps.googleusercontent.com";
-/// Android OAuth client id (package com.servepeak.hunterstory + debug-key
-/// SHA-1), built in as the Android default. Android sign-in uses PKCE
-/// with the custom-scheme deep link below (loopback is impossible:
-/// NativeActivity has no listener surface).
+/// Android OAuth: the WEB (server) client id is the default on
+/// Android, because native sign-in uses Play services'
+/// AuthorizationClient.requestOfflineAccess(webClientId) — the scope
+/// grant is bound to the Android app (package + signing SHA-1) at
+/// runtime, and the server auth code is exchanged against this web
+/// client. There is no Android redirect URI: native GMS handles the
+/// consent UI itself (custom-scheme/loopback redirects are rejected
+/// by Google policy for Android clients). Built-in default below;
+/// env/config/pasted GOOGLE_CLIENT lines override it.
 #[cfg(any(target_os = "android", test))]
-const ANDROID_GOOGLE_CLIENT_ID: &str =
-    "678024842729-it3esct4i4rcmdgtcubbo06rv8ak7bna.apps.googleusercontent.com";
-/// Custom-scheme redirect for Android OAuth. The trampoline activity
-/// (tools/OAuthTrampoline.java, declared in the manifest) catches
-/// hunterstory://oauth2callback?code=...&state=..., writes the URI to
-/// oauth_callback.txt in the app files dir, and returns to the game;
-/// the cloud worker polls that file.
-#[cfg(any(target_os = "android", test))]
-const ANDROID_REDIRECT_URI: &str = "hunterstory://oauth2callback";
+const ANDROID_GOOGLE_CLIENT_ID: &str = WEB_GOOGLE_CLIENT_ID;
+/// Web OAuth client id (also the Android AuthorizationClient server
+/// client). Public identifier, not a secret.
+const WEB_GOOGLE_CLIENT_ID: &str =
+    "678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv.apps.googleusercontent.com";
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -730,113 +732,105 @@ fn google_sign_in_desktop(
     Ok(())
 }
 
-/// Android OAuth: PKCE + custom-scheme deep link. Opens the system
-/// browser (JNI VIEW intent); Google redirects to
-/// hunterstory://oauth2callback, caught by the trampoline activity,
-/// which writes the full URI to oauth_callback.txt and returns here.
-/// This worker polls that file (10 ms with cancel checks, 180 s bound
-/// like desktop) instead of a loopback listener.
+/// Android OAuth: native Play-services AuthorizationClient (no
+/// browser redirect — Google rejects custom-scheme/loopback redirects
+/// for Android clients with a 400 "doesn't comply" policy page).
+/// Launches OAuthHelper (tools/OAuthHelper.java, dexed into
+/// classes.dex with the GMS auth AARs by tools/build_apk.sh), which
+/// runs Identity.getAuthorizationClient().authorize(...) for the
+/// Drive app-data scope with offline access against the WEB server
+/// client id, shows the system consent UI if needed, then writes
+/// oauth_result.txt (code=... / access_token=... / error=...) in the
+/// app files dir. This worker polls that file (cancel checks, 180 s
+/// bound like desktop) and exchanges any server auth code for tokens
+/// itself.
 #[cfg(target_os = "android")]
 fn google_sign_in_desktop(
     cfg: &mut CloudConfig,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
-    use sha2::Digest as _;
     use std::time::{Duration, Instant};
-
-    let verifier = {
-        let mut seed: Vec<u8> = Vec::new();
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            let mut buf = [0u8; 32];
-            if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
-                seed = buf.to_vec();
-            }
-        }
-        if seed.is_empty() {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let mut h = sha2::Sha256::new();
-            h.update(nanos.to_le_bytes());
-            h.update(std::process::id().to_le_bytes());
-            h.update(cfg.client_id.as_bytes());
-            seed = h.finalize().to_vec();
-        }
-        b64url_no_pad(&seed)
-    };
-    let challenge = b64url_no_pad(&sha2::Sha256::digest(verifier.as_bytes()));
-    let state = b64url_no_pad(&challenge.as_bytes()[..16.min(challenge.len())]);
-
-    let cb_path = oauth_callback_path();
-    let _ = std::fs::remove_file(&cb_path);
-    let auth_url = format!(
-        "{GOOGLE_AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={challenge}&code_challenge_method=S256&state={state}",
-        url_encode(&cfg.client_id),
-        url_encode(ANDROID_REDIRECT_URI),
-        url_encode(DRIVE_SCOPE),
-    );
-    android_open_browser(&auth_url)
-        .map_err(|e| format!("could not open browser ({e}); sign in at: {auth_url}"))?;
-
+    let result_path = oauth_result_path();
+    let _ = std::fs::remove_file(&result_path);
+    android_launch_oauth_helper(&cfg.client_id, DRIVE_SCOPE)?;
     let deadline = Instant::now() + Duration::from_secs(180);
-    let uri = loop {
+    let text = loop {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Google sign-in cancelled.".into());
         }
-        if let Ok(text) = std::fs::read_to_string(&cb_path) {
-            let text = text.trim().to_string();
-            if !text.is_empty() {
-                break text;
+        if let Ok(t) = std::fs::read_to_string(&result_path) {
+            let t = t.trim().to_string();
+            if !t.is_empty() {
+                break t;
             }
         }
         if Instant::now() >= deadline {
-            return Err("Google sign-in timed out waiting for the browser callback.".into());
+            return Err("Google sign-in timed out waiting for the system sign-in screen.".into());
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    let _ = std::fs::remove_file(&cb_path);
-
-    let (code, error, got_state) = parse_oauth_callback(&uri);
-    if let Some(e) = error {
-        return Err(format!("Google sign-in was cancelled ({e})."));
+    let _ = std::fs::remove_file(&result_path);
+    let parsed = parse_oauth_result(&text);
+    if let Some(e) = parsed.error {
+        return Err(format!("Google sign-in failed: {e}"));
     }
-    if got_state.as_deref() != Some(state.as_str()) {
-        return Err("Google sign-in state mismatch (possible stale callback).".into());
+    if let Some(code) = parsed.code {
+        let v = google_token_request(&[
+            ("code", &code),
+            ("client_id", &cfg.client_id),
+            ("grant_type", "authorization_code"),
+        ])?;
+        store_token_response(cfg, &v);
+    } else if let Some(token) = parsed.access_token {
+        cfg.access_token = token;
+        cfg.access_expires_at = now_epoch_secs() + 3600;
+    } else {
+        return Err("Google sign-in returned no code or token.".into());
     }
-    let code = code.ok_or_else(|| "Google sign-in callback had no code.".to_string())?;
-    let v = google_token_request(&[
-        ("code", &code),
-        ("client_id", &cfg.client_id),
-        ("redirect_uri", ANDROID_REDIRECT_URI),
-        ("grant_type", "authorization_code"),
-        ("code_verifier", &verifier),
-    ])?;
-    store_token_response(cfg, &v);
     if cfg.access_token.is_empty() {
         return Err("Google sign-in returned no access token.".into());
     }
     Ok(())
 }
 
-/// Pure callback-URI parser for the Android deep-link flow (unit-tested
-/// without a device): extracts code/error/state from
-/// hunterstory://oauth2callback?... URIs.
+/// Parsed native sign-in result file written by OAuthHelper
+/// (tools/OAuthHelper.java): line-based `code=...`,
+/// `access_token=...`, `error=...` (plus trailing status info in the
+/// error text). Pure and unit-tested without a device.
 #[cfg(any(target_os = "android", test))]
-fn parse_oauth_callback(uri: &str) -> (Option<String>, Option<String>, Option<String>) {
-    let query = uri.split_once('?').map(|(_, q)| q).unwrap_or_default();
-    let (mut code, mut error, mut state) = (None, None, None);
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "code" => code = Some(percent_decode(v)),
-                "error" => error = Some(percent_decode(v)),
-                "state" => state = Some(percent_decode(v)),
-                _ => {}
+struct OAuthResult {
+    code: Option<String>,
+    access_token: Option<String>,
+    error: Option<String>,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn parse_oauth_result(text: &str) -> OAuthResult {
+    let mut r = OAuthResult {
+        code: None,
+        access_token: None,
+        error: None,
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("code=") {
+            let v = v.trim();
+            if !v.is_empty() {
+                r.code = Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("access_token=") {
+            let v = v.trim();
+            if !v.is_empty() {
+                r.access_token = Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("error=") {
+            let v = v.trim();
+            if !v.is_empty() {
+                r.error = Some(v.to_string());
             }
         }
     }
-    (code, error, state)
+    r
 }
 
 fn drive_find_file(token: &str) -> Result<Option<String>, String> {
@@ -1536,42 +1530,64 @@ fn android_clipboard_get() -> Result<String, String> {
     })
 }
 
+/// Launch OAuthHelper (declared in the manifest, dexed into classes.dex)
+/// with the web server client id + Drive scope extras. The helper
+/// runs Play services AuthorizationClient, shows the system consent
+/// sheet if needed, and writes oauth_result.txt; the cloud worker
+/// polls that file.
 #[cfg(target_os = "android")]
-fn android_open_browser(url: &str) -> Result<(), String> {
+fn android_launch_oauth_helper(server_client_id: &str, scope: &str) -> Result<(), String> {
     use jni::{objects::JObject, JValue};
     android_with_env(|env| {
         let activity = android_activity(env)?;
-        let uri_cls = env
-            .find_class(jni_name("android/net/Uri"))
-            .map_err(|e| format!("Uri class: {e}"))?;
-        let url_s = env.new_string(url).map_err(|e| format!("url: {e}"))?;
-        let url_obj: JObject = url_s.into();
-        let sig = jni_sig("(Ljava/lang/String;)Landroid/net/Uri;");
-        let uri = env
+        // Intent(Context, Class) via Class.forName on our own dex class.
+        let helper_name = env
+            .new_string("com.servepeak.hunterstory.OAuthHelper")
+            .map_err(|e| format!("helper name: {e}"))?;
+        let helper_name_obj: JObject = helper_name.into();
+        let class_cls = env
+            .find_class(jni_name("java/lang/Class"))
+            .map_err(|e| format!("Class class: {e}"))?;
+        let sig_forname = jni_sig("(Ljava/lang/String;)Ljava/lang/Class;");
+        let helper_cls = env
             .call_static_method(
-                &uri_cls,
-                jni_name("parse"),
-                sig.method_signature(),
-                &[JValue::Object(&url_obj)],
+                &class_cls,
+                jni_name("forName"),
+                sig_forname.method_signature(),
+                &[JValue::Object(&helper_name_obj)],
             )
-            .map_err(|e| format!("Uri.parse: {e}"))?
+            .map_err(|e| format!("Class.forName OAuthHelper: {e}"))?
             .l()
-            .map_err(|e| format!("uri cast: {e}"))?;
+            .map_err(|e| format!("helper class cast: {e}"))?;
         let intent_cls = env
             .find_class(jni_name("android/content/Intent"))
             .map_err(|e| format!("Intent class: {e}"))?;
-        let action = env
-            .new_string("android.intent.action.VIEW")
-            .map_err(|e| format!("action: {e}"))?;
-        let action_obj: JObject = action.into();
-        let sig_ctor = jni_sig("(Ljava/lang/String;Landroid/net/Uri;)V");
+        let sig_ctor = jni_sig("(Landroid/content/Context;Ljava/lang/Class;)V");
         let intent = env
             .new_object(
                 &intent_cls,
                 sig_ctor.method_signature(),
-                &[JValue::Object(&action_obj), JValue::Object(&uri)],
+                &[JValue::Object(&activity), JValue::Object(&helper_cls)],
             )
             .map_err(|e| format!("Intent ctor: {e}"))?;
+        let put_extra =
+            |env: &mut jni::Env, intent: &JObject, key: &str, val: &str| -> Result<(), String> {
+                let k = env.new_string(key).map_err(|e| format!("key: {e}"))?;
+                let v = env.new_string(val).map_err(|e| format!("value: {e}"))?;
+                let k_obj: JObject = k.into();
+                let v_obj: JObject = v.into();
+                let sig = jni_sig("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
+                env.call_method(
+                    intent,
+                    jni_name("putExtra"),
+                    sig.method_signature(),
+                    &[JValue::Object(&k_obj), JValue::Object(&v_obj)],
+                )
+                .map_err(|e| format!("putExtra {key}: {e}"))?;
+                Ok(())
+            };
+        put_extra(env, &intent, "server_client_id", server_client_id)?;
+        put_extra(env, &intent, "scope", scope)?;
         let sig_start = jni_sig("(Landroid/content/Intent;)V");
         env.call_method(
             &activity,
@@ -1579,18 +1595,18 @@ fn android_open_browser(url: &str) -> Result<(), String> {
             sig_start.method_signature(),
             &[JValue::Object(&intent)],
         )
-        .map_err(|e| format!("startActivity: {e}"))?;
+        .map_err(|e| format!("startActivity OAuthHelper: {e}"))?;
         Ok(())
     })
 }
 
 #[cfg(target_os = "android")]
-fn oauth_callback_path() -> std::path::PathBuf {
+fn oauth_result_path() -> std::path::PathBuf {
     let dir = ANDROID_BRIDGE
         .get()
         .map(|b| b.files_dir.clone())
         .unwrap_or_default();
-    dir.join("oauth_callback.txt")
+    dir.join("oauth_result.txt")
 }
 
 fn clipboard_set(text: &str) -> Result<(), String> {
@@ -3543,38 +3559,41 @@ mod cloud_tests {
         assert!(!apply_google_setup_line(&mut cfg, "HS1.abc"));
     }
     #[test]
-    fn android_cloud_defaults_use_android_client_and_deeplink() {
-        // Bug: on Android the default client id was the DESKTOP one and
-        // browser sign-in was an always-error stub, so Cloud always
-        // answered "no client id / paste setup lines" — and pasting was
-        // impossible (clipboard stubbed). Android must default to the
-        // Android client id and use the custom-scheme deep-link flow.
+    fn android_cloud_defaults_use_web_server_client() {
+        // Android native sign-in (Play services AuthorizationClient)
+        // requests offline access against the WEB server client id;
+        // the scope grant is bound to the Android app (package +
+        // signing SHA-1) at runtime. Google rejects custom-scheme /
+        // loopback browser redirects for Android clients outright
+        // (400 "doesn't comply with Google's OAuth 2.0 policy"), so
+        // there is no redirect URI and no browser on Android.
         let cfg = load_cloud_config();
         if cfg!(target_os = "android") {
             assert_eq!(
-                cfg.client_id, ANDROID_GOOGLE_CLIENT_ID,
-                "android default must be the Android client"
+                cfg.client_id, WEB_GOOGLE_CLIENT_ID,
+                "android default must be the web server client id"
             );
-            assert_eq!(ANDROID_REDIRECT_URI, "hunterstory://oauth2callback");
+            assert_eq!(ANDROID_GOOGLE_CLIENT_ID, WEB_GOOGLE_CLIENT_ID);
         } else {
             assert_eq!(cfg.client_id, DESKTOP_GOOGLE_CLIENT_ID);
         }
         let _ = cfg;
     }
     #[test]
-    fn oauth_callback_uri_parses_code_error_state() {
-        let (code, err, state) = parse_oauth_callback(
-            "hunterstory://oauth2callback?code=4%2F0AfJoh%20x&state=abc123&scope=x",
-        );
-        assert_eq!(code.as_deref(), Some("4/0AfJoh x"));
-        assert_eq!(err, None);
-        assert_eq!(state.as_deref(), Some("abc123"));
-        let (code, err, _) =
-            parse_oauth_callback("hunterstory://oauth2callback?error=access_denied&state=abc123");
-        assert_eq!(code, None);
-        assert_eq!(err.as_deref(), Some("access_denied"));
-        let (code, err, state) = parse_oauth_callback("hunterstory://oauth2callback");
-        assert_eq!((code, err, state), (None, None, None));
+    fn oauth_result_file_parses_code_token_error() {
+        let r = parse_oauth_result("code=4/0AfJoh x\nerror=\n");
+        assert_eq!(r.code.as_deref(), Some("4/0AfJoh x"));
+        assert_eq!(r.access_token, None);
+        assert_eq!(r.error, None);
+        let r = parse_oauth_result("access_token=ya29.token\n");
+        assert_eq!(r.access_token.as_deref(), Some("ya29.token"));
+        assert_eq!(r.code, None);
+        let r =
+            parse_oauth_result("error=ApiException status=12501 user cancelled Google sign-in\n");
+        assert_eq!(r.code, None);
+        assert!(r.error.unwrap().contains("12501"));
+        let r = parse_oauth_result("");
+        assert_eq!((r.code, r.access_token, r.error), (None, None, None));
     }
 }
 
