@@ -6,10 +6,20 @@
 
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
 
+    <!-- Play-services AuthorizationClient (native cloud sign-in).
+         These entries mirror the GMS library manifests; without the
+         merged activities Play services cannot show its consent UI. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <queries>
+        <package android:name="com.google.android.gms" />
+    </queries>
+
     <application
         android:label="HunterStory"
         android:icon="@mipmap/ic_launcher"
-        android:hasCode="false">
+        android:hasCode="true">
         <activity
             android:name="android.app.NativeActivity"
             android:label="HunterStory"
@@ -25,5 +35,30 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".OAuthHelper"
+            android:label="HunterStory"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:exported="false"
+            android:noHistory="true"
+            android:excludeFromRecents="true">
+        </activity>
+        <activity
+            android:name="com.google.android.gms.common.api.GoogleApiActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <activity
+            android:name="com.google.android.gms.auth.api.signin.internal.SignInHubActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <service
+            android:name="com.google.android.gms.auth.api.signin.RevocationBoundService"
+            android:exported="true"
+            android:permission="com.google.android.gms.auth.api.signin.permission.REVOCATION_NOTIFICATION"
+            android:visibleToInstantApps="true" />
+        <meta-data
+            android:name="com.google.android.gms.version"
+            android:value="12451000" />
     </application>
 </manifest>

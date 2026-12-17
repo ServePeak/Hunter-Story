@@ -6,6 +6,11 @@
 #![allow(clippy::collapsible_if)] // nested badge gates are not collapsible (cont913)
 
 use hs_assets::AssetPack;
+use hs_core::cloud::{
+    drive_create_body, drive_download_url, drive_error_detail, drive_find_save_file,
+    drive_list_url, drive_upload_url, is_sign_in_cancel, url_encode, DRIVE_SCOPE,
+    SIGN_IN_CANCELLED,
+};
 use hs_core::{Phase, Save, Sim};
 use hs_render::{hit_test, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
 use std::sync::Arc;
@@ -26,6 +31,18 @@ use winit::window::{Window, WindowId};
 
 const STEP: f64 = 1.0 / 30.0;
 
+/// App-private writable directory set at startup on Android/iOS (where
+/// cwd is unwritable: Android NativeActivity cwd is "/", iOS app cwd is
+/// read-only). Set before first save access; see android_main/run().
+static MOBILE_SAVE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Blit-uniform upload cache key: (surface w,h, viewport w,h, res_scale).
+/// Module-level (not fn-local) so `drop_gpu` can reset it — a rebuilt
+/// uniform buffer is zeroed, and an unchanged key would otherwise skip
+/// the re-upload forever (stage drawn at wrong size/offset).
+static LAST_UNI: std::sync::Mutex<(u32, u32, u32, u32, u8)> =
+    std::sync::Mutex::new((0, 0, 0, 0, 255));
+
 fn save_path() -> std::path::PathBuf {
     // cont789 NEW-37a: resolve once (env read at first call - same semantics);
     // was create_dir_all + 2 exists() stats per edge-triggered save.
@@ -33,10 +50,26 @@ fn save_path() -> std::path::PathBuf {
         std::sync::LazyLock::new(resolve_save_path);
     CACHED.clone()
 }
+
+/// is the desktop path; the mobile_save_path_is_absolute test asserts the
+/// injected-dir branch yields an absolute path (the Android/iOS bug was a
+/// cwd-relative fallthrough into a read-only "/").
+#[cfg(test)]
+fn save_path_for_test() -> std::path::PathBuf {
+    resolve_save_path_with(None)
+}
 fn resolve_save_path() -> std::path::PathBuf {
+    resolve_save_path_with(MOBILE_SAVE_DIR.get().map(|p| p.as_path()))
+}
+fn resolve_save_path_with(mobile_dir: Option<&std::path::Path>) -> std::path::PathBuf {
     // HS_SAVE_DIR override (tests/automation)
     if let Ok(d) = std::env::var("HS_SAVE_DIR") {
         return std::path::PathBuf::from(d).join("hunterstory_save.json");
+    }
+    // Android/iOS: app-private dir injected at startup (cwd is read-only).
+    if let Some(dir) = mobile_dir {
+        let _ = std::fs::create_dir_all(dir);
+        return dir.join("hunterstory_save.json");
     }
     // macOS .app: ~/Library/Application Support/HunterStory/hunterstory_save.json
     #[cfg(target_os = "macos")]
@@ -58,6 +91,9 @@ fn resolve_save_path() -> std::path::PathBuf {
             return app_save;
         }
     }
+    // Desktop (Windows/Linux dev runs): cwd-relative, writable there.
+    // Mobile never reaches here: MOBILE_SAVE_DIR is set in android_main /
+    // run() before the first save access.
     std::path::PathBuf::from("hunterstory_save.json")
 }
 
@@ -240,24 +276,41 @@ struct App {
 // ("GOOGLE_CLIENT ...", "TOKEN ...", "REFRESH ...") work everywhere.
 // ---------------------------------------------------------------------------
 
-const DRIVE_SAVE_NAME: &str = "hunterstory_save_code.txt";
 /// Desktop (installed-app) OAuth client id, built in (public identifier,
 /// not a secret; restrictions live in the Google Cloud client config).
+/// This is a Desktop-app client for loopback PKCE — deliberately NOT
+/// the Web client below. Android's server-client parameter must be a
+/// Web client; substituting this desktop client there makes Play
+/// services fail after account selection with INTERNAL_ERROR [28405].
 /// Env/config/pasted GOOGLE_CLIENT lines override it.
 const DESKTOP_GOOGLE_CLIENT_ID: &str =
     "678024842729-dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv.apps.googleusercontent.com";
 /// iOS OAuth client id (Bundle ID com.servepeak.hunterstory), built in
 /// as the default on iOS only; same override rules as desktop.
-/// Android client id (package com.servepeak.hunterstory):
-/// 678024842729-it3esct4i4rcmdgtcubbo06rv8ak7bna.apps.googleusercontent.com
-/// (pasted GOOGLE_CLIENT line on Android until in-app browser flow lands).
 #[cfg(target_os = "ios")]
 const PLATFORM_GOOGLE_CLIENT_ID: &str =
     "678024842729-kat6j21j03ekekihvq5g10nmmmphh14c.apps.googleusercontent.com";
-const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+/// Android OAuth: the WEB (server) client id is the default on
+/// Android, because native sign-in uses Play services'
+/// AuthorizationClient.requestOfflineAccess(webClientId) — the scope
+/// grant is bound to the Android app (package + signing SHA-1) at
+/// runtime, and the server auth code is exchanged against this web
+/// client. There is no Android redirect URI: native GMS handles the
+/// consent UI itself (custom-scheme/loopback redirects are rejected
+/// by Google policy for Android clients). Built-in default below;
+/// env/config/pasted GOOGLE_CLIENT lines override it.
+#[cfg(any(target_os = "android", test))]
+const ANDROID_GOOGLE_CLIENT_ID: &str = WEB_GOOGLE_CLIENT_ID;
+/// Web application OAuth client id (also the Android
+/// AuthorizationClient server client). Public identifier, not a
+/// secret. Created/configured for the web build; unlike the desktop
+/// loopback client above, this is the client type GMS expects in
+/// AuthorizationRequest.Builder.requestOfflineAccess(serverClientId).
+#[cfg(any(target_os = "android", test))]
+const WEB_GOOGLE_CLIENT_ID: &str =
+    "678024842729-c5v0lgq13sj7tl1gj715bu12kmu0msca.apps.googleusercontent.com";
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 
 fn cloud_config_path() -> std::path::PathBuf {
     save_path().with_file_name("hunterstory_cloud.json")
@@ -266,6 +319,15 @@ fn cloud_config_path() -> std::path::PathBuf {
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct CloudConfig {
     client_id: String,
+    /// Web application client secret. Google REQUIRES it to exchange a
+    /// Play-services server auth code (probed: without it the token
+    /// endpoint answers "client_secret is missing."). It is NOT a
+    /// hardcoded constant: the user supplies it at runtime
+    /// (`CLIENT_SECRET <value>` setup line / HS_GOOGLE_CLIENT_SECRET);
+    /// the alternative is using the access token GMS returns directly,
+    /// which needs no secret at all.
+    #[serde(default)]
+    client_secret: String,
     access_token: String,
     refresh_token: String,
     /// Epoch seconds when access_token expires (0 = unknown/pasted).
@@ -273,11 +335,13 @@ struct CloudConfig {
 }
 
 fn load_cloud_config() -> CloudConfig {
-    // Built-in platform client id (desktop, or iOS on iOS); a pasted
+    // Built-in platform client id (desktop, iOS, or Android); a pasted
     // GOOGLE_CLIENT line / env / config file may still override below.
     #[cfg(target_os = "ios")]
     let default_client_id = PLATFORM_GOOGLE_CLIENT_ID;
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    let default_client_id = ANDROID_GOOGLE_CLIENT_ID;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let default_client_id = DESKTOP_GOOGLE_CLIENT_ID;
     let mut cfg = CloudConfig {
         client_id: default_client_id.to_string(),
@@ -292,9 +356,13 @@ fn load_cloud_config() -> CloudConfig {
     if let Ok(v) = std::env::var("HS_GOOGLE_REFRESH_TOKEN") {
         cfg.refresh_token = v;
     }
+    if let Ok(v) = std::env::var("HS_GOOGLE_CLIENT_SECRET") {
+        cfg.client_secret = v;
+    }
     if cfg.client_id.is_empty()
         || cfg.client_id == default_client_id
         || cfg.refresh_token.is_empty()
+        || cfg.client_secret.is_empty()
     {
         if let Ok(text) = std::fs::read_to_string(cloud_config_path()) {
             if let Ok(file_cfg) = serde_json::from_str::<CloudConfig>(&text) {
@@ -302,6 +370,9 @@ fn load_cloud_config() -> CloudConfig {
                     && !file_cfg.client_id.is_empty()
                 {
                     cfg.client_id = file_cfg.client_id;
+                }
+                if cfg.client_secret.is_empty() {
+                    cfg.client_secret = file_cfg.client_secret;
                 }
                 if cfg.access_token.is_empty() {
                     cfg.access_token = file_cfg.access_token;
@@ -325,13 +396,16 @@ fn save_cloud_config(cfg: &CloudConfig) {
 }
 
 /// One `KEY value` setup line pasted ahead of a save code via Import
-/// code: GOOGLE_CLIENT <id>, TOKEN <access token>, REFRESH <token>.
-/// True when the line was consumed as setup (even if value empty).
+/// code: GOOGLE_CLIENT <id>, CLIENT_SECRET <secret>, TOKEN <access
+/// token>, REFRESH <token>. True when the line was consumed as setup
+/// (even if value empty). The secret is only needed for the server
+/// auth code exchange; a GMS access token needs no secret.
 fn apply_google_setup_line(cfg: &mut CloudConfig, line: &str) -> bool {
     let t = line.trim_start();
     for (prefix, slot) in [
         ("GOOGLE_CLIENT_ID ", 0usize),
         ("GOOGLE_CLIENT ", 0),
+        ("CLIENT_SECRET ", 3),
         ("TOKEN ", 1),
         ("REFRESH ", 2),
     ] {
@@ -344,7 +418,8 @@ fn apply_google_setup_line(cfg: &mut CloudConfig, line: &str) -> bool {
                         cfg.access_token = v.to_string();
                         cfg.access_expires_at = 0;
                     }
-                    _ => cfg.refresh_token = v.to_string(),
+                    2 => cfg.refresh_token = v.to_string(),
+                    _ => cfg.client_secret = v.to_string(),
                 }
             }
             return true;
@@ -358,20 +433,6 @@ fn now_epoch_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// Percent-encode for query/form values (unreserved bytes pass through).
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 fn percent_decode(s: &str) -> String {
@@ -412,30 +473,6 @@ fn b64url_no_pad(data: &[u8]) -> String {
         }
     }
     out
-}
-
-fn drive_list_query() -> String {
-    format!("'appDataFolder' in parents and name = '{DRIVE_SAVE_NAME}' and trashed=false")
-}
-
-fn drive_upload_url(file_id: Option<&str>) -> String {
-    // Resumable/simple media uploads live on the /upload/ host prefix.
-    const UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3/files";
-    match file_id {
-        Some(id) if !id.trim().is_empty() => {
-            format!("{UPLOAD_BASE}/{}?uploadType=media", id.trim())
-        }
-        _ => format!("{UPLOAD_BASE}?uploadType=media"),
-    }
-}
-
-fn drive_find_save_file(list: &serde_json::Value) -> Option<String> {
-    list.get("files")?
-        .as_array()?
-        .iter()
-        .find(|f| f.get("name").and_then(|n| n.as_str()) == Some(DRIVE_SAVE_NAME))
-        .and_then(|f| f.get("id").and_then(|i| i.as_str()))
-        .map(|s| s.to_string())
 }
 
 fn google_token_request(form: &[(&str, &str)]) -> Result<serde_json::Value, String> {
@@ -669,6 +706,9 @@ fn google_sign_in_desktop(
         }
     }
     if let Some(e) = error {
+        if is_sign_in_cancel(&e) {
+            return Err(SIGN_IN_CANCELLED.into());
+        }
         return Err(format!("Google sign-in was cancelled ({e})."));
     }
     let code = code.ok_or_else(|| "Google sign-in callback had no code.".to_string())?;
@@ -686,19 +726,120 @@ fn google_sign_in_desktop(
     Ok(())
 }
 
+/// Android OAuth: native Play-services AuthorizationClient (no
+/// browser redirect — Google rejects custom-scheme/loopback redirects
+/// for Android clients with a 400 "doesn't comply" policy page).
+/// Launches OAuthHelper (tools/OAuthHelper.java, dexed into
+/// classes.dex with the GMS auth AARs by tools/build_apk.sh), which
+/// runs Identity.getAuthorizationClient().authorize(...) for the
+/// Drive app-data scope with offline access against the WEB server
+/// client id, shows the system consent UI if needed, then writes
+/// oauth_result.txt (code=... / access_token=... / error=...) in the
+/// app files dir. This worker polls that file (cancel checks, 180 s
+/// bound like desktop) and exchanges any server auth code for tokens
+/// itself.
 #[cfg(target_os = "android")]
 fn google_sign_in_desktop(
-    _cfg: &mut CloudConfig,
-    _cancel: &std::sync::atomic::AtomicBool,
+    cfg: &mut CloudConfig,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
-    Err("Browser sign-in is available on desktop/web. On Android paste 'GOOGLE_CLIENT <id>' + 'TOKEN <access-token>' setup lines via Import code (see README).".into())
+    use std::time::{Duration, Instant};
+    let result_path = oauth_result_path();
+    let _ = std::fs::remove_file(&result_path);
+    android_launch_oauth_helper(&cfg.client_id, DRIVE_SCOPE, !cfg.client_secret.is_empty())?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let text = loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Google sign-in cancelled.".into());
+        }
+        if let Ok(t) = std::fs::read_to_string(&result_path) {
+            let t = t.trim().to_string();
+            if !t.is_empty() {
+                break t;
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("Google sign-in timed out waiting for the system sign-in screen.".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let _ = std::fs::remove_file(&result_path);
+    let parsed = parse_oauth_result(&text);
+    if let Some(e) = parsed.error {
+        if is_sign_in_cancel(&e) {
+            return Err(SIGN_IN_CANCELLED.into());
+        }
+        return Err(format!("Google sign-in failed: {e}"));
+    }
+    if let Some(token) = parsed.access_token {
+        // Play services already minted a usable access token: use it
+        // directly. Exchanging the server auth code instead would
+        // REQUIRE the web client secret (Google: "client_secret is
+        // missing."), which the app deliberately does not embed.
+        cfg.access_token = token;
+        cfg.access_expires_at = now_epoch_secs() + 3600;
+    } else if let Some(code) = parsed.code {
+        if cfg.client_secret.is_empty() {
+            return Err("Google returned a server auth code, but exchanging it needs the Web client secret: paste 'CLIENT_SECRET <secret>' via Import code (Cloud Console -> Credentials -> Web client), or retry so Play services returns an access token directly.".into());
+        }
+        let v = google_token_request(&[
+            ("code", &code),
+            ("client_id", &cfg.client_id),
+            ("client_secret", &cfg.client_secret),
+            ("grant_type", "authorization_code"),
+        ])?;
+        store_token_response(cfg, &v);
+    } else {
+        return Err("Google sign-in returned no code or token.".into());
+    }
+    if cfg.access_token.is_empty() {
+        return Err("Google sign-in returned no access token.".into());
+    }
+    Ok(())
+}
+
+/// Parsed native sign-in result file written by OAuthHelper
+/// (tools/OAuthHelper.java): line-based `code=...`,
+/// `access_token=...`, `error=...` (plus trailing status info in the
+/// error text). Pure and unit-tested without a device.
+#[cfg(any(target_os = "android", test))]
+struct OAuthResult {
+    code: Option<String>,
+    access_token: Option<String>,
+    error: Option<String>,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn parse_oauth_result(text: &str) -> OAuthResult {
+    let mut r = OAuthResult {
+        code: None,
+        access_token: None,
+        error: None,
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("code=") {
+            let v = v.trim();
+            if !v.is_empty() {
+                r.code = Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("access_token=") {
+            let v = v.trim();
+            if !v.is_empty() {
+                r.access_token = Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("error=") {
+            let v = v.trim();
+            if !v.is_empty() {
+                r.error = Some(v.to_string());
+            }
+        }
+    }
+    r
 }
 
 fn drive_find_file(token: &str) -> Result<Option<String>, String> {
-    let url = format!(
-        "{DRIVE_FILES_URL}?spaces=appDataFolder&q={}&fields=files(id,name)",
-        url_encode(&drive_list_query())
-    );
+    let url = drive_list_url();
     let auth = format!("Bearer {token}");
     let text = http_get(&url, &[("Authorization", &auth)])
         .map_err(|e| format!("Google Drive lookup failed: {e}"))?;
@@ -1047,6 +1188,19 @@ fn http_post(
     hs.push(("Content-Type", content_type));
     http_do("POST", url, &hs, Some(body))
 }
+/// PATCH with a content type and string body; returns the body text on 2xx.
+/// Drive's files.update endpoint accepts PATCH only (a POST there is
+/// answered 404 Not Found).
+fn http_patch(
+    url: &str,
+    headers: &[(&str, &str)],
+    content_type: &str,
+    body: &str,
+) -> Result<String, String> {
+    let mut hs: Vec<(&str, &str)> = headers.to_vec();
+    hs.push(("Content-Type", content_type));
+    http_do("PATCH", url, &hs, Some(body))
+}
 
 fn http_do(
     method: &str,
@@ -1089,7 +1243,18 @@ fn http_do(
                 return String::from_utf8(resp.body)
                     .map_err(|e| format!("response body is not UTF-8: {e}"));
             }
-            status => return Err(format!("HTTP {status}")),
+            status => {
+                // Google puts the cause in the body ("client_secret is
+                // missing.", "insufficient permissions", ...); format it
+                // with the same helper the web shell uses.
+                let body = String::from_utf8_lossy(&resp.body);
+                let detail = drive_error_detail(&body);
+                return Err(if detail.is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {detail}")
+                });
+            }
         }
     }
     Err("too many redirects".into())
@@ -1142,27 +1307,27 @@ fn drive_cloud_upload(
     }
     let existing = drive_find_file(&token)?;
     let auth = format!("Bearer {token}");
-    let (url, body, ctype) = match &existing {
-        Some(id) => (
-            drive_upload_url(Some(id)),
-            code.to_string(),
-            "text/plain; charset=utf-8".to_string(),
+    // Update an existing file with PATCH (files.update); only a create
+    // is a POST. A POST to the file resource answers 404 Not Found -
+    // the second upload after a successful first one.
+    let result = match &existing {
+        Some(id) => http_patch(
+            &drive_upload_url(Some(id)),
+            &[("Authorization", &auth)],
+            "text/plain; charset=utf-8",
+            code,
         ),
         None => {
-            const BOUNDARY: &str = "hs_drive_boundary_42";
-            let meta = format!(r#"{{"name":"{DRIVE_SAVE_NAME}","parents":["appDataFolder"]}}"#);
-            let body = format!(
-                "--{BOUNDARY}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{BOUNDARY}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{code}\r\n--{BOUNDARY}--\r\n"
-            );
-            (
-                drive_upload_url(None),
-                body,
-                format!("multipart/related; boundary={BOUNDARY}"),
+            let (body, ctype) = drive_create_body(code);
+            http_post(
+                &drive_upload_url(None),
+                &[("Authorization", &auth)],
+                &ctype,
+                &body,
             )
         }
     };
-    http_post(&url, &[("Authorization", &auth)], &ctype, &body)
-        .map_err(|e| format!("Google Drive upload failed: {e}"))?;
+    result.map_err(|e| format!("Google Drive upload failed: {e}"))?;
     Ok(())
 }
 
@@ -1177,11 +1342,389 @@ fn drive_cloud_download(
     let id = drive_find_file(&token)?.ok_or_else(|| {
         "No cloud save in your Google Drive app data yet. Cloud upload first.".to_string()
     })?;
-    let url = format!("{DRIVE_FILES_URL}/{id}?alt=media");
+    let url = drive_download_url(&id);
     let auth = format!("Bearer {token}");
     let text = http_get(&url, &[("Authorization", &auth)])
         .map_err(|e| format!("Google Drive download failed: {e}"))?;
     Ok(text.trim().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Android JNI bridge: clipboard (ClipboardManager), browser intent, and
+// the OAuth deep-link callback file. State captured in android_main
+// before the event loop starts (vm/activity raw pointers + files dir).
+// All calls attach the current thread; exceptions are cleared so a
+// failed JNI call degrades to the same user-facing errors desktop sees
+// instead of aborting the process (panic=abort in release).
+#[cfg(target_os = "android")]
+struct AndroidBridge {
+    vm: *mut jni::sys::JavaVM,
+    activity: *mut std::ffi::c_void,
+    files_dir: std::path::PathBuf,
+}
+// SAFETY: raw vm/activity pointers are process-lifetime JNI globals for
+// the single NativeActivity; the bridge is set once in android_main and
+// read from the event-loop/cloud threads thereafter.
+#[cfg(target_os = "android")]
+unsafe impl Send for AndroidBridge {}
+#[cfg(target_os = "android")]
+unsafe impl Sync for AndroidBridge {}
+#[cfg(target_os = "android")]
+static ANDROID_BRIDGE: std::sync::OnceLock<AndroidBridge> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn android_with_env<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut jni::Env) -> Result<T, String>,
+{
+    use jni::JavaVM;
+    let bridge = ANDROID_BRIDGE
+        .get()
+        .ok_or_else(|| "Android JNI bridge not initialized".to_string())?;
+    // SAFETY: vm_as_ptr() from the live AndroidApp in android_main.
+    let vm = unsafe { JavaVM::from_raw(bridge.vm) };
+    let mut out: Result<T, String> = Err("jni attach failed".into());
+    let mut java_detail: Option<String> = None;
+    let r = vm.attach_current_thread_for_scope(|env| -> Result<(), jni::errors::Error> {
+        out = f(env);
+        // jni-rs returns a bare JavaException error on a failed call
+        // and leaves the exception pending; its Display drops the
+        // actual exception. Capture class+message here (while still
+        // attached) so failures are diagnosable, then clear it.
+        if env.exception_check() {
+            java_detail = Some(jni_exception_detail(env));
+            env.exception_clear();
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => match out {
+            Ok(v) => Ok(v),
+            Err(e) => match java_detail {
+                Some(d) => Err(format!("{e}; java: {d}")),
+                None => Err(e),
+            },
+        },
+        Err(e) => match java_detail {
+            Some(d) => Err(format!("jni attach: {e}; java: {d}")),
+            None => Err(format!("jni attach: {e}")),
+        },
+    }
+}
+
+/// Describe the pending Java exception as "ClassName: message"
+/// (best effort; clears nothing — caller clears).
+#[cfg(target_os = "android")]
+fn jni_exception_detail(env: &mut jni::Env) -> String {
+    let Some(t) = env.exception_occurred() else {
+        return "<no pending exception>".into();
+    };
+    let msg = t
+        .get_message(env)
+        .ok()
+        .and_then(|j| env.get_string(&j).ok().map(|g| g.to_string()))
+        .unwrap_or_default();
+    let class_name = env
+        .call_method(
+            &t,
+            jni_name("getClass"),
+            jni_sig("()Ljava/lang/Class;").method_signature(),
+            &[],
+        )
+        .ok()
+        .and_then(|v| v.l().ok())
+        .and_then(|cls| {
+            env.call_method(
+                &cls,
+                jni_name("getName"),
+                jni_sig("()Ljava/lang/String;").method_signature(),
+                &[],
+            )
+            .ok()
+            .and_then(|v| v.l().ok())
+            .and_then(|n| {
+                env.as_cast::<jni::objects::JString>(&n)
+                    .ok()
+                    .and_then(|j| env.get_string(&j).ok().map(|g| g.to_string()))
+            })
+        })
+        .unwrap_or_else(|| "java.lang.Throwable".into());
+    if msg.is_empty() {
+        class_name
+    } else {
+        format!("{class_name}: {msg}")
+    }
+}
+
+#[cfg(target_os = "android")]
+fn jni_clear(env: &mut jni::Env) {
+    if env.exception_check() {
+        let _ = env.exception_occurred();
+        env.exception_clear();
+    }
+}
+
+#[cfg(target_os = "android")]
+fn jni_name(s: &str) -> jni::strings::JNIString {
+    jni::strings::JNIString::from(s)
+}
+
+#[cfg(target_os = "android")]
+fn jni_sig(s: &str) -> jni::signature::RuntimeMethodSignature {
+    jni::signature::RuntimeMethodSignature::from_str(s)
+        .unwrap_or_else(|_| jni::signature::RuntimeMethodSignature::from_str("()V").unwrap())
+}
+
+/// Borrowed cast of the NativeActivity (unowned global). Callers pass
+/// `&*cast` (Global derefs to JObject) — never take ownership, or the
+/// global ref would be deleted on drop.
+#[cfg(target_os = "android")]
+fn android_activity<'e>(env: &mut jni::Env<'e>) -> Result<jni::objects::JObject<'e>, String> {
+    use jni::objects::JObject;
+    let bridge = ANDROID_BRIDGE.get().ok_or("bridge not set")?;
+    let raw: jni::sys::jobject = bridge.activity.cast();
+    if raw.is_null() {
+        return Err("activity pointer is null".into());
+    }
+    // SAFETY: activity_as_ptr() is an unowned *global* ref for the current
+    // NativeActivity (android-activity contract), valid for the process
+    // lifetime. Wrap it transiently (forgetting the wrapper so the global
+    // is never deleted), then take a proper owned local ref.
+    let global_wrap = unsafe { JObject::from_raw(env, raw) };
+    let local = env
+        .new_local_ref(&global_wrap)
+        .map_err(|e| format!("activity local ref: {e}"))?;
+    std::mem::forget(global_wrap);
+    Ok(local)
+}
+
+/// Run `f` with the system ClipboardManager object.
+#[cfg(target_os = "android")]
+fn android_clipboard_manager<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut jni::Env, &jni::objects::JObject) -> Result<T, String>,
+{
+    use jni::{objects::JObject, JValue};
+    android_with_env(|env| {
+        let activity = android_activity(env)?;
+        let svc = env
+            .new_string("clipboard")
+            .map_err(|e| format!("svc name: {e}"))?;
+        let svc_obj: JObject = svc.into();
+        let sig = jni_sig("(Ljava/lang/String;)Ljava/lang/Object;");
+        let mgr = env
+            .call_method(
+                &activity,
+                jni_name("getSystemService"),
+                sig.method_signature(),
+                &[JValue::Object(&svc_obj)],
+            )
+            .map_err(|e| format!("getSystemService: {e}"))?
+            .l()
+            .map_err(|e| format!("manager cast: {e}"))?;
+        if mgr.as_raw().is_null() {
+            jni_clear(env);
+            return Err("no clipboard service".into());
+        }
+        let r = f(env, &mgr);
+        jni_clear(env);
+        r
+    })
+}
+
+#[cfg(target_os = "android")]
+fn android_clipboard_set(text: &str) -> Result<(), String> {
+    use jni::{objects::JObject, JValue};
+    android_clipboard_manager(|env, mgr| {
+        let clip_data = env
+            .find_class(jni_name("android/content/ClipData"))
+            .map_err(|e| format!("ClipData class: {e}"))?;
+        let label = env
+            .new_string("HunterStory save code")
+            .map_err(|e| format!("label: {e}"))?;
+        let body = env.new_string(text).map_err(|e| format!("body: {e}"))?;
+        let label_obj: JObject = label.into();
+        let body_obj: JObject = body.into();
+        let sig =
+            jni_sig("(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;");
+        let clip = env
+            .call_static_method(
+                &clip_data,
+                jni_name("newPlainText"),
+                sig.method_signature(),
+                &[JValue::Object(&label_obj), JValue::Object(&body_obj)],
+            )
+            .map_err(|e| format!("newPlainText: {e}"))?
+            .l()
+            .map_err(|e| format!("clip cast: {e}"))?;
+        let sig2 = jni_sig("(Landroid/content/ClipData;)V");
+        env.call_method(
+            mgr,
+            jni_name("setPrimaryClip"),
+            sig2.method_signature(),
+            &[JValue::Object(&clip)],
+        )
+        .map_err(|e| format!("setPrimaryClip: {e}"))?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "android")]
+fn android_clipboard_get() -> Result<String, String> {
+    use jni::JValue;
+    android_clipboard_manager(|env, mgr| {
+        let sig = jni_sig("()Landroid/content/ClipData;");
+        let clip = env
+            .call_method(mgr, jni_name("getPrimaryClip"), sig.method_signature(), &[])
+            .map_err(|e| format!("getPrimaryClip: {e}"))?
+            .l()
+            .map_err(|e| format!("clip cast: {e}"))?;
+        if clip.as_raw().is_null() {
+            return Err("clipboard is empty".into());
+        }
+        let sig_item = jni_sig("(I)Landroid/content/ClipData$Item;");
+        let item = env
+            .call_method(
+                &clip,
+                jni_name("getItemAt"),
+                sig_item.method_signature(),
+                &[JValue::Int(0)],
+            )
+            .map_err(|e| format!("getItemAt: {e}"))?
+            .l()
+            .map_err(|e| format!("item cast: {e}"))?;
+        let activity = android_activity(env)?;
+        let sig_text = jni_sig("(Landroid/content/Context;)Ljava/lang/CharSequence;");
+        let text_obj = env
+            .call_method(
+                &item,
+                jni_name("coerceToText"),
+                sig_text.method_signature(),
+                &[JValue::Object(&activity)],
+            )
+            .map_err(|e| format!("coerceToText: {e}"))?
+            .l()
+            .map_err(|e| format!("text cast: {e}"))?;
+        if text_obj.as_raw().is_null() {
+            return Err("clipboard has no text".into());
+        }
+        let jstr = env
+            .as_cast::<jni::objects::JString>(&text_obj)
+            .map_err(|e| format!("string cast: {e}"))?;
+        let chars = env
+            .get_string(&jstr)
+            .map_err(|e| format!("get_string: {e}"))?;
+        Ok(chars.to_string())
+    })
+}
+
+/// Launch OAuthHelper (declared in the manifest, dexed into classes.dex)
+/// with the web server client id + Drive scope extras. The helper
+/// runs Play services AuthorizationClient, shows the system consent
+/// sheet if needed, and writes oauth_result.txt; the cloud worker
+/// polls that file.
+#[cfg(target_os = "android")]
+fn android_launch_oauth_helper(
+    server_client_id: &str,
+    scope: &str,
+    offline: bool,
+) -> Result<(), String> {
+    use jni::{objects::JObject, JValue};
+    android_with_env(|env| {
+        let activity = android_activity(env)?;
+        // Load via the Activity's classloader, NOT Class.forName(name):
+        // forName without a loader uses the CALLER's classloader, and
+        // the caller here is a native-attached thread (bootstrap
+        // loader) -> ClassNotFoundException for any app-dex class.
+        // activity.getClassLoader() is the APK PathClassLoader.
+        let helper_name = env
+            .new_string("com.servepeak.hunterstory.OAuthHelper")
+            .map_err(|e| format!("helper name: {e}"))?;
+        let helper_name_obj: JObject = helper_name.into();
+        let sig_getloader = jni_sig("()Ljava/lang/ClassLoader;");
+        let loader = env
+            .call_method(
+                &activity,
+                jni_name("getClassLoader"),
+                sig_getloader.method_signature(),
+                &[],
+            )
+            .map_err(|e| format!("activity classloader: {e}"))?
+            .l()
+            .map_err(|e| format!("classloader cast: {e}"))?;
+        let sig_load = jni_sig("(Ljava/lang/String;)Ljava/lang/Class;");
+        let helper_cls = env
+            .call_method(
+                &loader,
+                jni_name("loadClass"),
+                sig_load.method_signature(),
+                &[JValue::Object(&helper_name_obj)],
+            )
+            .map_err(|e| format!("classloader loadClass OAuthHelper: {e}"))?
+            .l()
+            .map_err(|e| format!("helper class cast: {e}"))?;
+        let intent_cls = env
+            .find_class(jni_name("android/content/Intent"))
+            .map_err(|e| format!("Intent class: {e}"))?;
+        let sig_ctor = jni_sig("(Landroid/content/Context;Ljava/lang/Class;)V");
+        let intent = env
+            .new_object(
+                &intent_cls,
+                sig_ctor.method_signature(),
+                &[JValue::Object(&activity), JValue::Object(&helper_cls)],
+            )
+            .map_err(|e| format!("Intent ctor: {e}"))?;
+        let put_extra =
+            |env: &mut jni::Env, intent: &JObject, key: &str, val: &str| -> Result<(), String> {
+                let k = env.new_string(key).map_err(|e| format!("key: {e}"))?;
+                let v = env.new_string(val).map_err(|e| format!("value: {e}"))?;
+                let k_obj: JObject = k.into();
+                let v_obj: JObject = v.into();
+                let sig = jni_sig("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
+                env.call_method(
+                    intent,
+                    jni_name("putExtra"),
+                    sig.method_signature(),
+                    &[JValue::Object(&k_obj), JValue::Object(&v_obj)],
+                )
+                .map_err(|e| format!("putExtra {key}: {e}"))?;
+                Ok(())
+            };
+        put_extra(env, &intent, "server_client_id", server_client_id)?;
+        put_extra(env, &intent, "scope", scope)?;
+        if offline {
+            // Boolean extra (primitive overload), only when a client
+            // secret exists so the code can actually be exchanged.
+            let sig_bool = jni_sig("(Ljava/lang/String;Z)Landroid/content/Intent;");
+            let k = env.new_string("offline").map_err(|e| format!("key: {e}"))?;
+            let k_obj: JObject = k.into();
+            env.call_method(
+                &intent,
+                jni_name("putExtra"),
+                sig_bool.method_signature(),
+                &[JValue::Object(&k_obj), JValue::Bool(true)],
+            )
+            .map_err(|e| format!("putExtra offline: {e}"))?;
+        }
+        let sig_start = jni_sig("(Landroid/content/Intent;)V");
+        env.call_method(
+            &activity,
+            jni_name("startActivity"),
+            sig_start.method_signature(),
+            &[JValue::Object(&intent)],
+        )
+        .map_err(|e| format!("startActivity OAuthHelper: {e}"))?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "android")]
+fn oauth_result_path() -> std::path::PathBuf {
+    let dir = ANDROID_BRIDGE
+        .get()
+        .map(|b| b.files_dir.clone())
+        .unwrap_or_default();
+    dir.join("oauth_result.txt")
 }
 
 fn clipboard_set(text: &str) -> Result<(), String> {
@@ -1190,7 +1733,16 @@ fn clipboard_set(text: &str) -> Result<(), String> {
         let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
         cb.set_text(text.to_string()).map_err(|e| e.to_string())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        android_clipboard_set(text)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android"
+    )))]
     {
         Err("clipboard unavailable in this shell; use file/cloud export".into())
     }
@@ -1202,7 +1754,16 @@ fn clipboard_get() -> Result<String, String> {
         let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
         cb.get_text().map_err(|e| e.to_string())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        android_clipboard_get()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android"
+    )))]
     {
         Err("clipboard unavailable in this shell; use file/cloud import".into())
     }
@@ -1458,16 +2019,26 @@ impl App {
     }
     fn set_win_size(&mut self, ww: f64, wh: f64) {
         self.win_size = (ww, wh);
-        // Input letterbox ALWAYS plain-fits the physical surface size —
-        // it must match the blit shader, which letterbox-fits too.
-        // Resolution modes only drive the window's logical size +
-        // resizable lock (see apply_res_mode); at 1x on a 2x display
-        // the surface is 1280x600 physical for a 640x300 window and
-        // the fit maps input correctly. Mobile always fits as well.
-        let (scale, ox, oy) = hs_render::letterbox_fit(ww, wh);
+        // Input letterbox must match the blit viewport exactly.
+        // Dynamic: plain-fit the surface. Fixed 1x/2x: stage at exactly
+        // factor*stage px centered (clamped to fit small screens) — the
+        // same css_fit_size math the web shell uses, so mobile/web/desktop
+        // modes behave identically. (Desktop fixed modes also resize the
+        // window to the exact size, where this degenerates to plain-fit.)
+        let (dw, _dh, ox, oy) = surface_viewport(ww, wh, self.sim.save.res_scale);
+        let scale = if dw > 0.0 { dw / W as f64 } else { 1.0 };
         self.lb_scale = scale.max(0.01);
         self.lb_ox = ox;
         self.lb_oy = oy;
+    }
+    /// Recompute letterbox after a res-mode change (mobile: the mode now
+    /// takes effect via surface_viewport; desktop handled by apply_res_mode).
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn refresh_letterbox(&mut self) {
+        let (ww, wh) = self.win_size;
+        self.set_win_size(ww, wh);
+        self.scene_dirty = true;
+        self.full_upload = true;
     }
     /// Window inner size (logical px) for a resolution mode + optional
     /// current size. Fixed modes size the window to the exact stage
@@ -1587,8 +2158,10 @@ impl App {
             }
             #[cfg(any(target_os = "ios", target_os = "android"))]
             {
-                // Mobile: mode is inert (always fits screen).
-                self.set_win_size(self.win_size.0, self.win_size.1);
+                // Mobile: fixed modes letterbox the stage at exactly
+                // factor*stage px inside the surface (surface_viewport);
+                // Dynamic plain-fits. Takes effect immediately.
+                self.refresh_letterbox();
             }
         }
     }
@@ -1653,6 +2226,12 @@ impl App {
         self.surface_ok = false;
         self.full_upload = true;
         self.scene_dirty = true;
+        // Force the blit uniform re-upload on the rebuilt surface: the
+        // key (surface size + viewport + res_scale) can be identical
+        // across a suspend/resume, but the new uni_buf is zeroed.
+        if let Ok(mut last) = LAST_UNI.lock() {
+            *last = (0, 0, 0, 0, 255);
+        }
     }
 
     /// (Re)configure the live surface at a physical size and record
@@ -2002,23 +2581,36 @@ impl App {
         // cont789 NEW-47a: uniform values only change on resize; skip the
         // 32B write_buffer when (width,height) match the last upload.
         {
-            static LAST_UNI: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
             let mut last = LAST_UNI.lock().unwrap();
-            if *last != (config.width, config.height) {
+            // Viewport-aware key: res-mode changes at the same surface size
+            // must re-upload (fixed modes shrink the drawn stage rect).
+            let (vdw, vdh, vox, voy) = surface_viewport(
+                config.width as f64,
+                config.height as f64,
+                self.sim.save.res_scale,
+            );
+            let key = (
+                config.width,
+                config.height,
+                vdw as u32,
+                vdh as u32,
+                self.sim.save.res_scale,
+            );
+            if *last != key {
                 if let Some(buf) = &self.uni_buf {
                     let data: [f32; 8] = [
                         config.width as f32,
                         config.height as f32,
-                        W as f32,
-                        H as f32,
-                        0.0,
-                        0.0,
+                        vdw as f32,
+                        vdh as f32,
+                        vox as f32,
+                        voy as f32,
                         0.0,
                         0.0,
                     ];
                     queue.write_buffer(buf, 0, bytemuck::cast_slice(&data));
                 }
-                *last = (config.width, config.height);
+                *last = key;
             }
         }
         // cont686 H1: upload only the dirty scanline band when possible.
@@ -2125,29 +2717,47 @@ impl App {
     }
 }
 
+/// Display rect (w, h, ox, oy) of the 640x300 stage inside a (sw, sh)
+/// physical surface for a resolution mode. Dynamic (factor 0) plain-fits
+/// the surface; fixed 1x/2x shows the stage at exactly factor*stage px,
+/// centered, clamped to fit smaller surfaces (aspect preserved) — the
+/// same math as hs_render::css_fit_size (web). Pure: unit-tested.
+fn surface_viewport(sw: f64, sh: f64, res_scale: u8) -> (f64, f64, f64, f64) {
+    let f = hs_core::res_scale_factor(res_scale);
+    let (dw, dh) = if f > 0 {
+        let dw = W as f64 * f as f64;
+        let dh = H as f64 * f as f64;
+        let k = (sw.max(1.0) / dw).min(sh.max(1.0) / dh).min(1.0);
+        (dw * k, dh * k)
+    } else {
+        let (scale, _, _) = hs_render::letterbox_fit(sw, sh);
+        (W as f64 * scale, H as f64 * scale)
+    };
+    (dw, dh, (sw - dw) * 0.5, (sh - dh) * 0.5)
+}
+
 const BLIT_IR: &[u8] = include_bytes!("../../../assets/blit.ir.postcard");
 
 /// WGSL source of BLIT_IR (readable source of truth; never parsed at
 /// runtime). After editing, run `python3 tools/regen_shader.py`.
+/// view.game is the DISPLAY size (px) of the stage rect chosen by
+/// surface_viewport; view.off is its top-left offset in the surface.
 #[allow(dead_code)] // source-of-truth for tools/regen_shader.py, intentionally unreferenced
 const SHADER: &str = r#"
 @group(0) @binding(0) var t: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
-struct View { surface: vec2<f32>, game: vec2<f32>, pad: vec4<f32> }
+struct View { surface: vec2<f32>, game: vec2<f32>, off: vec2<f32>, pad: vec2<f32> }
 @group(0) @binding(2) var<uniform> view: View;
 @vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     var p = array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0), vec2<f32>(3.0,-1.0), vec2<f32>(-1.0,3.0));
     return vec4<f32>(p[i], 0.0, 1.0);
 }
 @fragment fn fs_main(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
-    let scale = min(view.surface.x / view.game.x, view.surface.y / view.game.y);
-    let disp = view.game * scale;
-    let off = (view.surface - disp) * 0.5;
-    let local = fc.xy - off;
-    if (local.x < 0.0 || local.y < 0.0 || local.x >= disp.x || local.y >= disp.y) {
+    let local = fc.xy - view.off;
+    if (local.x < 0.0 || local.y < 0.0 || local.x >= view.game.x || local.y >= view.game.y) {
         return vec4<f32>(0.0784, 0.0863, 0.1098, 1.0);
     }
-    return textureSample(t, samp, local / disp);
+    return textureSample(t, samp, local / view.game);
 }
 "#;
 
@@ -2678,6 +3288,12 @@ fn default_app() -> App {
 /// Desktop (macOS/Windows/Linux) entry point. Also the iOS entry point:
 /// winit's iOS platform calls `main` via its UIApplicationMain bootstrap.
 pub fn run() {
+    // iOS: cwd is the app bundle (read-only). HOME points at the app
+    // sandbox; save under its Documents dir.
+    #[cfg(target_os = "ios")]
+    if let Ok(home) = std::env::var("HOME") {
+        let _ = MOBILE_SAVE_DIR.set(std::path::PathBuf::from(home).join("Documents"));
+    }
     let mut app = default_app();
     let event_loop = EventLoop::new().expect("event loop");
     let _ = event_loop.run_app(&mut app);
@@ -2689,6 +3305,18 @@ pub fn run() {
 #[no_mangle]
 pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
+    // App-private writable dir (cwd "/" is read-only; save must never be
+    // cwd-relative on Android). Set before default_app()/load_save().
+    if let Some(dir) = app.internal_data_path() {
+        let _ = MOBILE_SAVE_DIR.set(dir.clone());
+        // JNI bridge for clipboard/browser/OAuth (set once, before any
+        // transfer action can run).
+        let _ = ANDROID_BRIDGE.set(AndroidBridge {
+            vm: app.vm_as_ptr().cast(),
+            activity: app.activity_as_ptr().cast(),
+            files_dir: dir,
+        });
+    }
     let mut hs = default_app();
     let mut builder = winit::event_loop::EventLoopBuilder::<()>::new();
     builder.with_android_app(app);
@@ -2765,45 +3393,6 @@ pub fn main_entry() {
 #[cfg(test)]
 mod cloud_tests {
     use super::*;
-
-    #[test]
-    fn drive_file_query_targets_appdata_name() {
-        // Drive download must locate our fixed file inside appDataFolder
-        // (no gist-id-style plumbing for players).
-        let q = drive_list_query();
-        assert!(q.contains("appDataFolder"), "query {q}");
-        assert!(q.contains(DRIVE_SAVE_NAME), "query {q}");
-        assert!(q.contains("trashed=false"), "query {q}");
-    }
-
-    #[test]
-    fn drive_upload_url_patches_known_file_and_creates_unknown() {
-        assert_eq!(
-            drive_upload_url(Some("FILE123")),
-            "https://www.googleapis.com/upload/drive/v3/files/FILE123?uploadType=media"
-        );
-        assert_eq!(
-            drive_upload_url(None),
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=media"
-        );
-        assert_eq!(
-            drive_upload_url(Some("  ")),
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=media"
-        );
-    }
-
-    #[test]
-    fn drive_find_save_file_picks_named_file() {
-        let v: serde_json::Value = serde_json::json!({
-            "files": [
-                {"id": "other", "name": "notes.txt"},
-                {"id": "save42", "name": DRIVE_SAVE_NAME}
-            ]
-        });
-        assert_eq!(drive_find_save_file(&v).as_deref(), Some("save42"));
-        let empty: serde_json::Value = serde_json::json!({"files": []});
-        assert_eq!(drive_find_save_file(&empty), None);
-    }
 
     #[test]
     fn callback_wait_times_out_cleanly_when_tab_closed() {
@@ -3048,6 +3637,49 @@ mod cloud_tests {
         // a save code is not a setup line
         assert!(!apply_google_setup_line(&mut cfg, "HS1.abc"));
     }
+    #[test]
+    fn android_cloud_defaults_use_web_server_client() {
+        // Regression test for ApiException 8:[28405]: the original
+        // client IDs were supplied as web=c5v0..., desktop=dfcb...,
+        // but code aliased both to dfcb... and passed that Desktop
+        // client to AuthorizationClient.requestOfflineAccess().
+        // Android native sign-in must use the distinct Web client;
+        // desktop loopback must retain the Desktop client.
+        assert_ne!(DESKTOP_GOOGLE_CLIENT_ID, WEB_GOOGLE_CLIENT_ID);
+        assert!(DESKTOP_GOOGLE_CLIENT_ID.contains("dfcbvd3s0hvv4d3h0iu59ntv12hfuvbv"));
+        assert!(WEB_GOOGLE_CLIENT_ID.contains("c5v0lgq13sj7tl1gj715bu12kmu0msca"));
+        let cfg = load_cloud_config();
+        if cfg!(target_os = "android") {
+            assert_eq!(
+                cfg.client_id, WEB_GOOGLE_CLIENT_ID,
+                "android default must be the web server client id"
+            );
+            assert_eq!(ANDROID_GOOGLE_CLIENT_ID, WEB_GOOGLE_CLIENT_ID);
+        } else {
+            assert_eq!(cfg.client_id, DESKTOP_GOOGLE_CLIENT_ID);
+        }
+        let _ = cfg;
+    }
+    #[test]
+    fn oauth_result_file_parses_code_token_error() {
+        let r = parse_oauth_result("code=4/0AfJoh x\nerror=\n");
+        assert_eq!(r.code.as_deref(), Some("4/0AfJoh x"));
+        assert_eq!(r.access_token, None);
+        assert_eq!(r.error, None);
+        let r = parse_oauth_result("access_token=ya29.token\n");
+        assert_eq!(r.access_token.as_deref(), Some("ya29.token"));
+        assert_eq!(r.code, None);
+        let r =
+            parse_oauth_result("error=ApiException status=12501 user cancelled Google sign-in\n");
+        assert_eq!(r.code, None);
+        // Raw text keeps the status for logs; the user-facing path maps
+        // any cancel wording to one plain message.
+        let e = r.error.unwrap();
+        assert!(e.contains("12501"));
+        assert!(hs_core::cloud::is_sign_in_cancel(&e));
+        let r = parse_oauth_result("");
+        assert_eq!((r.code, r.access_token, r.error), (None, None, None));
+    }
 }
 
 #[cfg(test)]
@@ -3088,5 +3720,37 @@ mod lifecycle_tests {
         // Normal rotate: new physical size, live surface -> configure.
         assert!(should_configure_surface(2400, 1080, true));
         assert!(should_configure_surface(1080, 2400, true));
+    }
+
+    #[test]
+    fn mobile_save_path_is_absolute() {
+        // Bug: on Android resolve_save_path fell through to cwd-relative
+        // "hunterstory_save.json"; NativeActivity cwd is "/" (read-only),
+        // so every store_save write failed silently. The injected
+        // app-private dir branch must yield an absolute path verbatim.
+        let dir = std::path::Path::new("/data/user/0/com.servepeak.hunterstory/files");
+        let p = resolve_save_path_with(Some(dir));
+        assert!(p.is_absolute(), "save path must be absolute: {p:?}");
+        assert_eq!(p, dir.join("hunterstory_save.json"));
+        // And the plain resolved path (what this host uses) is well-formed.
+        let p = save_path_for_test();
+        assert_eq!(p.file_name().unwrap(), "hunterstory_save.json");
+    }
+
+    #[test]
+    fn fixed_res_modes_letterbox_into_surface() {
+        // Bug: on mobile CycleResScale was inert (comment: "mode is inert").
+        // Fixed modes must letterbox the stage at exactly factor*stage px
+        // inside the surface; Dynamic fits the whole surface.
+        // Surface 2400x1080: fit scale would be 3.6.
+        let vp = surface_viewport(2400.0, 1080.0, hs_core::RES_1X);
+        assert_eq!(vp, (640.0, 300.0, 880.0, 390.0));
+        let vp = surface_viewport(2400.0, 1080.0, hs_core::RES_2X);
+        assert_eq!(vp, (1280.0, 600.0, 560.0, 240.0));
+        let vp = surface_viewport(2400.0, 1080.0, hs_core::RES_DYNAMIC);
+        assert_eq!(vp, (2304.0, 1080.0, 48.0, 0.0));
+        // Small fold cover screen: 2x clamps to fit, aspect kept.
+        let vp = surface_viewport(800.0, 600.0, hs_core::RES_2X);
+        assert_eq!(vp, (800.0, 375.0, 0.0, 112.5));
     }
 }

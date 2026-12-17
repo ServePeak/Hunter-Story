@@ -9,6 +9,29 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
+## [1.2.0] — 2026-12-17
+
+### Fixed
+
+- **Android Google sign-in** now works end to end: Play services returns
+  the access token directly (used as-is), the server auth code is only
+  exchanged when a Web client secret is configured, and the helper loads
+  through the Activity classloader with Resource IDs bound at runtime.
+- **Google Drive save transfer** shares one implementation across every
+  platform: creating the cloud save uploads to the multipart endpoint
+  (the file lands in the app data folder instead of the Drive root, which
+  caused `403 insufficient permissions`), updating an existing save uses
+  `PATCH`, and the browser build now checks the HTTP status instead of
+  reporting a failed upload as success.
+- **Cancelling sign-in** shows one plain "User cancelled connection"
+  message on every platform instead of raw debug output.
+- **Mobile display**: rotation, resize and fold changes keep state;
+  resolution scaling (1x / 2x / Dynamic) applies uniformly; long decimal
+  values are capped at hundredths.
+- Save-transfer status text is drawn on screen, wraps with a visible
+  `...` when it runs out of room, and the Google error body is included
+  in failure messages.
+
 ## [1.1.3] — 2026-12-15
 
 ### Changed

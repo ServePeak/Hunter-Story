@@ -2941,10 +2941,13 @@ impl Renderer {
             let (bw, bh) = self.draw_game_button(fb, 24.0, y, label, [0, 153, 255]);
             Self::zone(zones, 24.0, y, bw, bh, action.clone(), "transfer");
         }
-        // Feedback / exported code (wrapped). Message may be a full code.
-        let msg_y = 48 + 6 * 40 + 8;
+        // Feedback / exported code: right-hand column beside the button
+        // rows, clipped above the back button. The old layout started at
+        // y=296 on a 300px stage — any message (worst: the exported HS1
+        // code fallback) drew off-screen. Clip at y=230 so text can never
+        // spill past the panel; HS1 codes hard-break across lines.
         if !sim.transfer_msg.is_empty() {
-            self.draw_text_wrapped(fb, 24, msg_y, 14.0, BLACK, &sim.transfer_msg, 592);
+            self.draw_text_wrapped_clipped(fb, 340, 52, 14.0, BLACK, &sim.transfer_msg, 288, 216);
         }
         let (bw, bh) = self.draw_game_button(fb, 457.95, 237.25, "More Options", [204, 102, 51]);
         Self::zone(
@@ -3820,6 +3823,26 @@ impl Renderer {
         s: &str,
         maxw: i32,
     ) {
+        self.draw_text_wrapped_clipped(fb, x, y, size, color, s, maxw, i32::MAX);
+    }
+
+    /// Like `draw_text_wrapped`, but stops before a line whose top is at
+    /// or below `clip_bottom` (stage coords). Used by the transfer panel,
+    /// whose message area is a few lines at the bottom of the screen:
+    /// overflowing text must clip, never draw past the clip edge.
+    /// A single word wider than `maxw` (e.g. an HS1 save code with no
+    /// spaces) is hard-broken across lines instead of overflowing.
+    fn draw_text_wrapped_clipped(
+        &self,
+        fb: &mut Framebuffer,
+        x: i32,
+        y: i32,
+        size: f32,
+        color: [u8; 3],
+        s: &str,
+        maxw: i32,
+        clip_bottom: i32,
+    ) {
         // Float-cumulative line pitch (cont349). cont789 #8: incremental
         // candidate width with snapshot/rollback over text_width arithmetic
         // (Regular slot, same kern/advance op order) - O(n) instead of O(n^2)
@@ -3862,44 +3885,136 @@ impl Renderer {
             };
             *prev = Some((eff_gid, use_full));
         };
+        let pitch = size * 1.25;
         let mut cy = y as f32;
         let mut line = String::new();
-        let mut total;
-        let mut prev: Option<(ab_glyph::GlyphId, bool)>;
+        let mut total: f32 = 0.0;
+        let mut prev: Option<(ab_glyph::GlyphId, bool)> = None;
+        // Flush current line; returns true when clipped (stop drawing).
+        macro_rules! flush_line {
+            () => {{
+                if cy >= clip_bottom as f32 {
+                    return;
+                }
+                let mut out = line.clone();
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                // Last line that fits gets "..." so clipped text reads
+                // as cut, not as if it ended there.
+                if cy + pitch >= clip_bottom as f32 && !out.is_empty() {
+                    out.push_str("...");
+                }
+                self.draw_text_font(fb, &self.font, x as f32, cy, size, color, &out, 1.0);
+                cy += pitch;
+                line.clear();
+                total = 0.0;
+                prev = None;
+            }};
+        }
         for part in s.split('\n') {
-            total = 0.0;
-            prev = None;
             for word in part.split(' ') {
-                let snap_prev = prev;
-                if !line.is_empty() {
-                    fold(&mut total, &mut prev, ' ');
-                    line.push(' ');
+                if word.is_empty() {
+                    continue;
                 }
-                for c in word.chars() {
-                    fold(&mut total, &mut prev, c);
-                }
-                if total > maxw as f32 && snap_prev.is_some() {
-                    let mut prior = line.clone();
-                    if prior.ends_with(' ') {
-                        prior.pop();
+                // Hard-break path: the word alone exceeds the line width
+                // (HS1 codes are one spaceless token). Emit full chunks as
+                // their own lines; the tail becomes the current line.
+                let mut word_total: f32 = 0.0;
+                {
+                    let mut p: Option<(ab_glyph::GlyphId, bool)> = None;
+                    for c in word.chars() {
+                        fold(&mut word_total, &mut p, c);
                     }
-                    self.draw_text_font(fb, &self.font, x as f32, cy, size, color, &prior, 1.0);
-                    cy += size * 1.25;
-                    line = word.to_string();
-                    total = 0.0;
-                    prev = None;
+                }
+                if word_total > maxw as f32 {
+                    if !line.is_empty() {
+                        flush_line!();
+                    }
+                    let mut rest = word;
+                    while !rest.is_empty() {
+                        let mut t: f32 = 0.0;
+                        let mut p: Option<(ab_glyph::GlyphId, bool)> = None;
+                        let mut n = 0usize;
+                        for c in rest.chars() {
+                            let mut cand = t;
+                            let mut cand_p = p;
+                            fold(&mut cand, &mut cand_p, c);
+                            if cand > maxw as f32 {
+                                break;
+                            }
+                            fold(&mut t, &mut p, c);
+                            n += c.len_utf8();
+                        }
+                        if n == 0 {
+                            n = rest.chars().next().unwrap().len_utf8();
+                        }
+                        let (chunk, tail) = rest.split_at(n);
+                        if tail.is_empty() {
+                            line.push_str(chunk);
+                            for c in chunk.chars() {
+                                fold(&mut total, &mut prev, c);
+                            }
+                            rest = tail;
+                        } else {
+                            if cy >= clip_bottom as f32 {
+                                return;
+                            }
+                            // A chunk drawn on the last visible line is
+                            // followed by more code: mark the cut.
+                            let shown = if cy + pitch >= clip_bottom as f32 {
+                                let mut c = chunk.to_string();
+                                c.push_str("...");
+                                c
+                            } else {
+                                chunk.to_string()
+                            };
+                            self.draw_text_font(
+                                fb, &self.font, x as f32, cy, size, color, &shown, 1.0,
+                            );
+                            cy += pitch;
+                            rest = tail;
+                        }
+                    }
+                    continue;
+                }
+                // Ordinary word: greedy fit (original semantics).
+                let snap_prev_is_some = prev.is_some();
+                let mut cand = total;
+                {
+                    let mut cand_prev = prev;
+                    if !line.is_empty() {
+                        fold(&mut cand, &mut cand_prev, ' ');
+                    }
+                    for c in word.chars() {
+                        fold(&mut cand, &mut cand_prev, c);
+                    }
+                }
+                if cand > maxw as f32 && snap_prev_is_some {
+                    // Flush prior line (macro resets metrics; the reset
+                    // below then rebuilds them for `word` — clippy-clean
+                    // because the macro's assignments are the last write
+                    // on the paragraph-end flush path).
+                    flush_line!();
+                    line.push_str(word);
                     for c in word.chars() {
                         fold(&mut total, &mut prev, c);
                     }
                 } else {
+                    if !line.is_empty() {
+                        fold(&mut total, &mut prev, ' ');
+                        line.push(' ');
+                    }
+                    for c in word.chars() {
+                        fold(&mut total, &mut prev, c);
+                    }
                     line.push_str(word);
                 }
             }
             if !line.is_empty() {
-                self.draw_text_font(fb, &self.font, x as f32, cy, size, color, &line, 1.0);
-                line.clear();
+                flush_line!();
             }
-            cy += size * 1.25; // blank paragraph still occupies a line height (Flash)
+            cy += pitch; // blank paragraph still occupies a line height (Flash)
         }
     }
     /// Nag pages 2/3: draw at SWF-stored DefineText record offsets (1617/1618 in 1632 @ (16,8.9)).
@@ -4528,8 +4643,12 @@ fn fmt_num(v: f64) -> String {
     fmt_as2f(v)
 }
 fn fmt_as2f(v: f64) -> String {
-    // AS2 number-to-string: integers bare, else shortest decimal (e.g. 1.48, 12.5);
-    // Infinity/-Infinity/NaN spelled out per AS2 Number::toString.
+    // Number-to-string for the values this game actually displays:
+    // integers bare, everything else capped at hundredths with trailing
+    // zeros trimmed (83.3, 0.29, 12.5). Infinity/-Infinity/NaN spelled
+    // out. (Was raw shortest-repr: 833*0.1 printed "83.30000000000001";
+    // the values reaching here are already quantized to 1-2 decimals by
+    // their AS2 computations, so capping only removes binary noise.)
     if v.is_infinite() {
         return if v > 0.0 {
             "Infinity".into()
@@ -4540,16 +4659,17 @@ fn fmt_as2f(v: f64) -> String {
     if v.is_nan() {
         return "NaN".into();
     }
-    if (v - v.round()).abs() < 0.001 {
-        format!("{}", v.round() as i64)
+    let r = (v * 100.0).round() / 100.0;
+    if r == r.trunc() && r.abs() < 9.0e15 {
+        format!("{}", r as i64)
     } else {
-        format!("{}", v)
+        let s = format!("{:.2}", r);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 fn fmt_pct(v: f64) -> String {
-    // AS2: grader pre-rounds via Math.round(x*10)*0.1, then raw Number::toString
-    // (e.g. 833*0.1 prints "83.30000000000001" in Flash - shortest-repr artifacts
-    // are literal parity, cont447; was re-rounded to 1 decimal here)
+    // Accuracy/repel: AS2 computes Math.round(x*1000)*0.1 (tenths);
+    // fmt_as2f caps display at hundredths (see above).
     format!("{}%", fmt_as2f(v))
 }
 fn draw_damage_hi(
@@ -5598,17 +5718,51 @@ mod tests {
                 "transfer zone {label} missing"
             );
         }
-        // Feedback text ink present below the button rows.
-        let mut ink = 0u64;
-        for y in 230u32..285u32 {
-            for x in 24u32..620u32 {
-                let i = ((y * fb.w + x) * 4) as usize;
-                if fb.pixels[i] < 200 {
-                    ink += 1;
+        // Feedback text ink present in the message column (right of the
+        // button rows, clipped above the back button).
+        let ink_in = |fb: &Framebuffer, x0: u32, x1: u32, y0: u32, y1: u32| -> u64 {
+            // Near-black ink only: text is BLACK; button faces (blue/red)
+            // must not count.
+            let mut n = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * fb.w + x) * 4) as usize;
+                    if fb.pixels[i] < 200 && fb.pixels[i + 1] < 200 && fb.pixels[i + 2] < 200 {
+                        n += 1;
+                    }
                 }
             }
-        }
+            n
+        };
+        let ink = ink_in(&fb, 340, 616, 52, 230);
         assert!(ink > 50, "transfer feedback ink too sparse: {ink}");
+        // Long exported code (bug: "Clipboard failed (...). Code:\nHS1...."
+        // drew at y=296 off the bottom of the 300px stage): must hard-wrap
+        // into the message column and clip at y=230 — visible, on-screen.
+        let mut fb4 = Framebuffer::new();
+        let mut sim4 = Sim::new(hs_core::Save::default());
+        sim4.transfer_msg = format!("Clipboard failed (x). Code:\nHS1.{}", "Ab3_".repeat(200));
+        let _ = r.render(&sim4, &pack, Panel::Transfer, 0, &mut fb4);
+        let vis = ink_in(&fb4, 340, 616, 52, 230);
+        // (probe removed: ink below y237 was blue button faces, not text)
+        assert!(
+            vis > 200,
+            "wrapped code must render in message column: {vis}"
+        );
+        // Text must clip above the back button: ink at/below y237 in the
+        // message column must equal the empty-message control (panel
+        // furniture only — row-button edges/labels live there).
+        let mut fb5 = Framebuffer::new();
+        let sim5 = Sim::new(hs_core::Save::default());
+        let _ = r.render(&sim5, &pack, Panel::Transfer, 0, &mut fb5);
+        let below = ink_in(&fb4, 370, 450, 237, 300);
+        let below_ctl = ink_in(&fb5, 370, 450, 237, 300);
+        assert_eq!(
+            below, below_ctl,
+            "transfer text leaked below y237: {below} vs control {below_ctl}"
+        );
+        let strip = ink_in(&fb4, 24, 616, 296, 300);
+        assert_eq!(strip, 0, "no ink in the old off-screen strip: {strip}");
         // Options routes via More Options to Transfer + resolution.
         let mut fb2 = Framebuffer::new();
         let sim2 = Sim::new(hs_core::Save::default());
@@ -6877,5 +7031,39 @@ mod tests {
         ptr.blur(&mut sim, &mut down);
         assert!(!down && ptr.pending.is_none() && ptr.active.is_none());
         let _ = pack;
+    }
+    #[test]
+    fn score_pct_caps_at_hundredths() {
+        // Bug: 833*0.1 formatted via raw shortest-repr printed
+        // "83.30000000000001%" (and 3*0.1 -> "0.30000000000000004%").
+        // Display must cap at hundredths, trimming trailing zeros.
+        assert_eq!(fmt_pct(833.0 * 0.1), "83.3%");
+        assert_eq!(fmt_pct(3.0 * 0.1), "0.3%");
+        assert_eq!(fmt_pct(667.0 * 0.1), "66.7%");
+        assert_eq!(fmt_pct(100.0), "100%");
+        assert_eq!(fmt_pct(0.0), "0%");
+        assert_eq!(fmt_pct(12.5), "12.5%");
+        assert_eq!(fmt_pct(89.99), "89.99%");
+        assert_eq!(fmt_pct(83.333), "83.33%");
+    }
+
+    #[test]
+    fn gradepart_percent_caps_at_hundredths() {
+        // Mission-list type-2: gradepart = round(10000*s/gs)/100 is an exact
+        // hundredth by construction; formatting must never show digit noise.
+        for n in [1i64, 7, 29, 8330, 9999, 10000] {
+            let gp = n as f64 / 100.0;
+            let s = fmt_as2f(gp);
+            assert!(!s.contains("000000"), "n={n} gp={gp} -> {s:?}");
+            assert_eq!(
+                s,
+                format!("{:.*}", 2, gp)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+            );
+        }
+        assert_eq!(fmt_as2f(8330.0 / 100.0), "83.3");
+        assert_eq!(fmt_as2f(1.0 / 100.0), "0.01");
+        assert_eq!(fmt_as2f(10000.0 / 100.0), "100");
     }
 }

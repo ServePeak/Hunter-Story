@@ -61,11 +61,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ServePeak"
             VALUE "FileDescription", "HunterStory"
-            VALUE "FileVersion", "1.1.3.0"
+            VALUE "FileVersion", "1.2.0.0"
             VALUE "InternalName", "HunterStory"
             VALUE "OriginalFilename", "HunterStory.exe"
             VALUE "ProductName", "HunterStory"
-            VALUE "ProductVersion", "1.1.3"
+            VALUE "ProductVersion", "1.2.0"
         END
     END
     BLOCK "VarFileInfo"

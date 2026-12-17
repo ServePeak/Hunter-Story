@@ -25,7 +25,7 @@ pub fn default_res_scale() -> u8 {
     RES_DYNAMIC
 }
 /// Resolution scale modes persisted in the save (shell-applied on
-/// desktop native + web; mobile always letterbox-fits the screen):
+/// desktop native + web + mobile; see surface_viewport/css_fit_size):
 /// 0 = 1x (640x300 canvas px), 1 = 2x, 2 = Dynamic (fit the
 /// window/canvas box at any size; desktop window is resizable and
 /// the user drags its edges). (4x was removed; legacy saves with
