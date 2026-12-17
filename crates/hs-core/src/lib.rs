@@ -6,6 +6,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // deliberate NaN guards (cont357 parity)
 #![allow(clippy::collapsible_if)] // nested badge gates are not collapsible (cont913)
 
+pub mod cloud;
 pub mod data;
 pub mod data_generated;
 pub mod entities;

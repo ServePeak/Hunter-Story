@@ -6,6 +6,10 @@
 #![allow(clippy::collapsible_if)] // nested badge gates are not collapsible (cont913)
 
 use hs_assets::AssetPack;
+use hs_core::cloud::{
+    drive_create_body, drive_download_url, drive_error_detail, drive_find_save_file, drive_list_url,
+    drive_upload_url, url_encode as url_encode_form, DRIVE_SCOPE,
+};
 use hs_core::{Phase, Save, Sim};
 use hs_render::{hit_test, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
 use std::cell::RefCell;
@@ -171,32 +175,6 @@ fn ls_set(key: &str, val: &str) {
     }
 }
 
-const DRIVE_SAVE_NAME: &str = "hunterstory_save_code.txt";
-const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
-const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
-const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3/files";
-
-fn drive_list_query() -> String {
-    format!("'appDataFolder' in parents and name = '{DRIVE_SAVE_NAME}' and trashed=false")
-}
-
-fn drive_upload_url(file_id: Option<&str>) -> String {
-    match file_id {
-        Some(id) if !id.trim().is_empty() => {
-            format!("{DRIVE_UPLOAD_BASE}/{}?uploadType=media", id.trim())
-        }
-        _ => format!("{DRIVE_UPLOAD_BASE}?uploadType=media"),
-    }
-}
-
-fn drive_find_save_file(list: &serde_json::Value) -> Option<String> {
-    list.get("files")?
-        .as_array()?
-        .iter()
-        .find(|f| f.get("name").and_then(|n| n.as_str()) == Some(DRIVE_SAVE_NAME))
-        .and_then(|f| f.get("id").and_then(|i| i.as_str()))
-        .map(|s2| s2.to_string())
-}
 
 fn google_client_id() -> String {
     let stored = ls_get("hunterstory_google_client_id").unwrap_or_default();
@@ -495,19 +473,6 @@ where
     cb.forget();
 }
 
-fn url_encode_form(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 /// fetch with explicit Content-Type and text (non-JSON) response.
 fn fetch_request<F>(
     url: &str,
@@ -576,13 +541,24 @@ fn fetch_request<F>(
     let cb = Closure::wrap(Box::new(move |v: wasm_bindgen::JsValue| {
         let f = on_done.take();
         let cell = std::rc::Rc::new(std::cell::RefCell::new(f));
-        let cell_ok = cell.clone();
+        // fetch() resolves even for HTTP errors: check Response.ok so a
+        // failed Drive/OAuth call is reported, not printed as success
+        // (the native shell checks the status too - same behavior).
+        let ok = js_sys::Reflect::get(&v, &wasm_bindgen::JsValue::from_str("ok"))
+            .ok()
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true);
+        let status = js_sys::Reflect::get(&v, &wasm_bindgen::JsValue::from_str("status"))
+            .ok()
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0) as i32;
         let read = |resp: wasm_bindgen::JsValue,
+                    as_json: bool,
                     on_text: Box<dyn FnOnce(String)>|
          -> Result<(), String> {
             let resolve_fn = js_sys::Reflect::get(
                 &resp,
-                &wasm_bindgen::JsValue::from_str(if want_json { "json" } else { "text" }),
+                &wasm_bindgen::JsValue::from_str(if as_json { "json" } else { "text" }),
             )
             .ok()
             .and_then(|x| x.dyn_into::<js_sys::Function>().ok())
@@ -594,7 +570,7 @@ fn fetch_request<F>(
                 pv.dyn_into().map_err(|_| "body promise cast".to_string())?;
             let mut on_text = Some(on_text);
             let cb2 = Closure::wrap(Box::new(move |bv: wasm_bindgen::JsValue| {
-                let text = if want_json {
+                let text = if as_json {
                     js_sys::JSON::stringify(&bv)
                         .ok()
                         .and_then(|x| x.as_string())
@@ -610,18 +586,46 @@ fn fetch_request<F>(
             cb2.forget();
             Ok(())
         };
-        match read(
-            v,
-            Box::new(move |text| {
-                if let Some(g) = cell_ok.borrow_mut().take() {
-                    g(Ok(text));
+        if ok {
+            let cell_ok = cell.clone();
+            match read(
+                v,
+                want_json,
+                Box::new(move |text| {
+                    if let Some(g) = cell_ok.borrow_mut().take() {
+                        g(Ok(text));
+                    }
+                }),
+            ) {
+                Ok(()) => {}
+                Err(e) => {
+                    if let Some(g) = cell.borrow_mut().take() {
+                        g(Err(e));
+                    }
                 }
-            }),
-        ) {
-            Ok(()) => {}
-            Err(e) => {
-                if let Some(g) = cell.borrow_mut().take() {
-                    g(Err(e));
+            }
+        } else {
+            // Error responses carry the explanation in the body.
+            let cell_err = cell.clone();
+            match read(
+                v,
+                false,
+                Box::new(move |text| {
+                    if let Some(g) = cell_err.borrow_mut().take() {
+                        let detail = drive_error_detail(&text);
+                        g(Err(if detail.is_empty() {
+                            format!("HTTP {status}")
+                        } else {
+                            format!("HTTP {status}: {detail}")
+                        }));
+                    }
+                }),
+            ) {
+                Ok(()) => {}
+                Err(e) => {
+                    if let Some(g) = cell.borrow_mut().take() {
+                        g(Err(format!("HTTP {status}: {e}")));
+                    }
                 }
             }
         }
@@ -1084,10 +1088,7 @@ impl State {
         } else {
             String::new()
         };
-        let list_url = format!(
-            "{DRIVE_FILES_URL}?spaces=appDataFolder&q={}&fields=files(id,name)",
-            url_encode_form(&drive_list_query())
-        );
+        let list_url = drive_list_url();
         let list_token = token.clone();
         fetch_json(&list_url, "GET", list_token.trim(), None, move |result| {
             let mut s = state.borrow_mut();
@@ -1130,16 +1131,8 @@ impl State {
                 code.clone(),
             ),
             None => {
-                const BOUNDARY: &str = "hs_drive_boundary_42";
-                let meta = format!(r#"{{"name":"{DRIVE_SAVE_NAME}","parents":["appDataFolder"]}}"#);
-                let body = format!(
-                    "--{BOUNDARY}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{BOUNDARY}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{code}\r\n--{BOUNDARY}--\r\n"
-                );
-                (
-                    "POST",
-                    format!("multipart/related; boundary={BOUNDARY}"),
-                    body,
-                )
+                let (body, ctype) = drive_create_body(&code);
+                ("POST", ctype, body)
             }
         };
         fetch_raw(&url, method, token.trim(), &ctype, body, move |result| {
@@ -1157,7 +1150,7 @@ impl State {
             Some(st) => st,
             None => return,
         };
-        let url = format!("{DRIVE_FILES_URL}/{file_id}?alt=media");
+        let url = drive_download_url(&file_id);
         fetch_text(&url, token.trim(), move |result| {
             let mut s = state.borrow_mut();
             match result {

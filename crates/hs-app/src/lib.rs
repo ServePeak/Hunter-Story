@@ -6,6 +6,10 @@
 #![allow(clippy::collapsible_if)] // nested badge gates are not collapsible (cont913)
 
 use hs_assets::AssetPack;
+use hs_core::cloud::{
+    drive_create_body, drive_download_url, drive_error_detail, drive_find_save_file, drive_list_url,
+    drive_upload_url, url_encode, DRIVE_SCOPE,
+};
 use hs_core::{Phase, Save, Sim};
 use hs_render::{hit_test, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
 use std::sync::Arc;
@@ -271,7 +275,6 @@ struct App {
 // ("GOOGLE_CLIENT ...", "TOKEN ...", "REFRESH ...") work everywhere.
 // ---------------------------------------------------------------------------
 
-const DRIVE_SAVE_NAME: &str = "hunterstory_save_code.txt";
 /// Desktop (installed-app) OAuth client id, built in (public identifier,
 /// not a secret; restrictions live in the Google Cloud client config).
 /// This is a Desktop-app client for loopback PKCE — deliberately NOT
@@ -305,10 +308,8 @@ const ANDROID_GOOGLE_CLIENT_ID: &str = WEB_GOOGLE_CLIENT_ID;
 #[cfg(any(target_os = "android", test))]
 const WEB_GOOGLE_CLIENT_ID: &str =
     "678024842729-c5v0lgq13sj7tl1gj715bu12kmu0msca.apps.googleusercontent.com";
-const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 
 fn cloud_config_path() -> std::path::PathBuf {
     save_path().with_file_name("hunterstory_cloud.json")
@@ -433,19 +434,6 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Percent-encode for query/form values (unreserved bytes pass through).
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
 
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -485,30 +473,6 @@ fn b64url_no_pad(data: &[u8]) -> String {
         }
     }
     out
-}
-
-fn drive_list_query() -> String {
-    format!("'appDataFolder' in parents and name = '{DRIVE_SAVE_NAME}' and trashed=false")
-}
-
-fn drive_upload_url(file_id: Option<&str>) -> String {
-    // Resumable/simple media uploads live on the /upload/ host prefix.
-    const UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3/files";
-    match file_id {
-        Some(id) if !id.trim().is_empty() => {
-            format!("{UPLOAD_BASE}/{}?uploadType=media", id.trim())
-        }
-        _ => format!("{UPLOAD_BASE}?uploadType=media"),
-    }
-}
-
-fn drive_find_save_file(list: &serde_json::Value) -> Option<String> {
-    list.get("files")?
-        .as_array()?
-        .iter()
-        .find(|f| f.get("name").and_then(|n| n.as_str()) == Some(DRIVE_SAVE_NAME))
-        .and_then(|f| f.get("id").and_then(|i| i.as_str()))
-        .map(|s| s.to_string())
 }
 
 fn google_token_request(form: &[(&str, &str)]) -> Result<serde_json::Value, String> {
@@ -869,10 +833,7 @@ fn parse_oauth_result(text: &str) -> OAuthResult {
 }
 
 fn drive_find_file(token: &str) -> Result<Option<String>, String> {
-    let url = format!(
-        "{DRIVE_FILES_URL}?spaces=appDataFolder&q={}&fields=files(id,name)",
-        url_encode(&drive_list_query())
-    );
+    let url = drive_list_url();
     let auth = format!("Bearer {token}");
     let text = http_get(&url, &[("Authorization", &auth)])
         .map_err(|e| format!("Google Drive lookup failed: {e}"))?;
@@ -1264,12 +1225,11 @@ fn http_do(
                     .map_err(|e| format!("response body is not UTF-8: {e}"));
             }
             status => {
-                // Include the body: Google's OAuth/Drive errors explain
-                // the cause there ("client_secret is missing.",
-                // "invalid_grant", ...) - a bare status hid that.
-                let detail = String::from_utf8_lossy(&resp.body);
-                let detail = detail.trim();
-                let detail: String = detail.chars().take(400).collect();
+                // Google puts the cause in the body ("client_secret is
+                // missing.", "insufficient permissions", ...); format it
+                // with the same helper the web shell uses.
+                let body = String::from_utf8_lossy(&resp.body);
+                let detail = drive_error_detail(&body);
                 return Err(if detail.is_empty() {
                     format!("HTTP {status}")
                 } else {
@@ -1335,16 +1295,8 @@ fn drive_cloud_upload(
             "text/plain; charset=utf-8".to_string(),
         ),
         None => {
-            const BOUNDARY: &str = "hs_drive_boundary_42";
-            let meta = format!(r#"{{"name":"{DRIVE_SAVE_NAME}","parents":["appDataFolder"]}}"#);
-            let body = format!(
-                "--{BOUNDARY}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{BOUNDARY}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{code}\r\n--{BOUNDARY}--\r\n"
-            );
-            (
-                drive_upload_url(None),
-                body,
-                format!("multipart/related; boundary={BOUNDARY}"),
-            )
+            let (body, ctype) = drive_create_body(code);
+            (drive_upload_url(None), body, ctype)
         }
     };
     http_post(&url, &[("Authorization", &auth)], &ctype, &body)
@@ -1363,7 +1315,7 @@ fn drive_cloud_download(
     let id = drive_find_file(&token)?.ok_or_else(|| {
         "No cloud save in your Google Drive app data yet. Cloud upload first.".to_string()
     })?;
-    let url = format!("{DRIVE_FILES_URL}/{id}?alt=media");
+    let url = drive_download_url(&id);
     let auth = format!("Bearer {token}");
     let text = http_get(&url, &[("Authorization", &auth)])
         .map_err(|e| format!("Google Drive download failed: {e}"))?;
@@ -3414,45 +3366,6 @@ pub fn main_entry() {
 #[cfg(test)]
 mod cloud_tests {
     use super::*;
-
-    #[test]
-    fn drive_file_query_targets_appdata_name() {
-        // Drive download must locate our fixed file inside appDataFolder
-        // (no gist-id-style plumbing for players).
-        let q = drive_list_query();
-        assert!(q.contains("appDataFolder"), "query {q}");
-        assert!(q.contains(DRIVE_SAVE_NAME), "query {q}");
-        assert!(q.contains("trashed=false"), "query {q}");
-    }
-
-    #[test]
-    fn drive_upload_url_patches_known_file_and_creates_unknown() {
-        assert_eq!(
-            drive_upload_url(Some("FILE123")),
-            "https://www.googleapis.com/upload/drive/v3/files/FILE123?uploadType=media"
-        );
-        assert_eq!(
-            drive_upload_url(None),
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=media"
-        );
-        assert_eq!(
-            drive_upload_url(Some("  ")),
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=media"
-        );
-    }
-
-    #[test]
-    fn drive_find_save_file_picks_named_file() {
-        let v: serde_json::Value = serde_json::json!({
-            "files": [
-                {"id": "other", "name": "notes.txt"},
-                {"id": "save42", "name": DRIVE_SAVE_NAME}
-            ]
-        });
-        assert_eq!(drive_find_save_file(&v).as_deref(), Some("save42"));
-        let empty: serde_json::Value = serde_json::json!({"files": []});
-        assert_eq!(drive_find_save_file(&empty), None);
-    }
 
     #[test]
     fn callback_wait_times_out_cleanly_when_tab_closed() {

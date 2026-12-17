@@ -2947,7 +2947,7 @@ impl Renderer {
         // code fallback) drew off-screen. Clip at y=230 so text can never
         // spill past the panel; HS1 codes hard-break across lines.
         if !sim.transfer_msg.is_empty() {
-            self.draw_text_wrapped_clipped(fb, 340, 52, 14.0, BLACK, &sim.transfer_msg, 276, 216);
+            self.draw_text_wrapped_clipped(fb, 340, 52, 14.0, BLACK, &sim.transfer_msg, 288, 216);
         }
         let (bw, bh) = self.draw_game_button(fb, 457.95, 237.25, "More Options", [204, 102, 51]);
         Self::zone(
@@ -3900,6 +3900,11 @@ impl Renderer {
                 if out.ends_with(' ') {
                     out.pop();
                 }
+                // Last line that fits gets "..." so clipped text reads
+                // as cut, not as if it ended there.
+                if cy + pitch >= clip_bottom as f32 && !out.is_empty() {
+                    out.push_str("...");
+                }
                 self.draw_text_font(fb, &self.font, x as f32, cy, size, color, &out, 1.0);
                 cy += pitch;
                 line.clear();
@@ -3955,8 +3960,17 @@ impl Renderer {
                             if cy >= clip_bottom as f32 {
                                 return;
                             }
+                            // A chunk drawn on the last visible line is
+                            // followed by more code: mark the cut.
+                            let shown = if cy + pitch >= clip_bottom as f32 {
+                                let mut c = chunk.to_string();
+                                c.push_str("...");
+                                c
+                            } else {
+                                chunk.to_string()
+                            };
                             self.draw_text_font(
-                                fb, &self.font, x as f32, cy, size, color, chunk, 1.0,
+                                fb, &self.font, x as f32, cy, size, color, &shown, 1.0,
                             );
                             cy += pitch;
                             rest = tail;
