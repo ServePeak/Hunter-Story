@@ -344,9 +344,9 @@ fn self_state_clone() -> Option<Rc<RefCell<State>>> {
     STATE_KEY.with(|c| c.borrow().clone())
 }
 
-fn import_code_text(state: Rc<RefCell<State>>, text: &str) {
+fn import_code_text(state: Rc<RefCell<State>>, text: &str, source: &str) {
     let mut s = state.borrow_mut();
-    s.apply_import_code_text(text);
+    s.apply_import_code_text(text, source);
 }
 
 fn drive_then_json(
@@ -694,9 +694,8 @@ fn read_selected_file(state: Rc<RefCell<State>>) {
                 let mut s = st3.borrow_mut();
                 match Save::import_json(&text) {
                     Ok(save) => {
-                        s.sim.apply_imported_save(save);
-                        store_save(&s.sim);
-                        s.dirty = true;
+                        s.sim.begin_import(save, "Imported save file");
+                        s.panel = Panel::Compare;
                     }
                     Err(e) => s.sim.transfer_msg = format!("Import failed: {e}"),
                 }
@@ -817,7 +816,7 @@ impl State {
         };
         let cb = Closure::wrap(Box::new(move |v: wasm_bindgen::JsValue| {
             let text = v.as_string().unwrap_or_default();
-            import_code_text(state.clone(), &text);
+            import_code_text(state.clone(), &text, "Imported save code");
         }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
         let _ = promise.then(&cb);
         cb.forget();
@@ -829,13 +828,13 @@ impl State {
                 .prompt_with_message("Paste HS1 save code")
                 .unwrap_or(None);
             match v {
-                Some(text) => self.apply_import_code_text(&text),
+                Some(text) => self.apply_import_code_text(&text, "Imported save code"),
                 None => self.sim.transfer_msg = "Import cancelled.".to_string(),
             }
         }
     }
 
-    fn apply_import_code_text(&mut self, text: &str) {
+    fn apply_import_code_text(&mut self, text: &str, source: &str) {
         // Accept GOOGLE_CLIENT / TOKEN / REFRESH setup lines pasted
         // ahead of (or instead of) the save code.
         let mut changed = false;
@@ -862,9 +861,8 @@ impl State {
         } else {
             match hs_core::decode_save_code(&code_text) {
                 Ok(save) => {
-                    self.sim.apply_imported_save(save);
-                    store_save(&self.sim);
-                    self.dirty = true;
+                    self.sim.begin_import(save, source);
+                    self.panel = Panel::Compare;
                 }
                 Err(e) => self.sim.transfer_msg = format!("Import failed: {e}"),
             }
@@ -1169,7 +1167,7 @@ impl State {
                 Ok(text) => {
                     let code = text.trim().to_string();
                     drop(s);
-                    import_code_text(state, &code);
+                    import_code_text(state, &code, "Google Drive cloud save");
                 }
                 Err(e) => {
                     s.sim.transfer_msg = format!("Google Drive download failed: {e}");
@@ -1199,7 +1197,14 @@ fn load_save() -> Save {
     }
     Save::default()
 }
-fn store_save(sim: &Sim) {
+fn store_save(sim: &mut Sim) {
+    // Persist time = last local write; dates the "this device" compare
+    // card and drives newer-side detection. The wasm clock is fed from
+    // Date.now() each frame; 0 before boot must not erase a real stamp.
+    let now = hs_core::save::wall_now_ms();
+    if now > 0 {
+        sim.save.saved_at_ms = now;
+    }
     let win = web_sys::window().unwrap();
     if let Some(storage) = win.local_storage().ok().flatten() {
         if let Ok(s) = serde_json::to_string(&sim.save) {
@@ -1215,6 +1220,7 @@ impl State {
             return;
         }
         let is_res = matches!(a, UiAction::CycleResScale);
+        let accepted_import = matches!(a, UiAction::UseIncomingSave);
         hs_render::apply_action(
             &mut self.sim,
             &mut self.panel,
@@ -1222,6 +1228,12 @@ impl State {
             a,
             &mut self.dirty,
         );
+        // The compare dialog's accept applied the imported save: persist
+        // it exactly like the direct import paths used to.
+        if accepted_import && self.sim.pending_import.is_none() {
+            store_save(&mut self.sim);
+            self.dirty = true;
+        }
         if is_res {
             self.apply_res_mode();
         }
@@ -1296,7 +1308,7 @@ impl State {
     /// Combat charge cancels silently; menu pending runs only 1194/1460 setups.
     fn blur_release(&mut self) {
         self.ptr.blur(&mut self.sim, &mut self.renderer.mouse_down);
-        store_save(&self.sim);
+        store_save(&mut self.sim);
         self.dirty = false;
     }
     fn blit(&mut self) {
@@ -1701,8 +1713,8 @@ pub fn start() {
     {
         let st = state.clone();
         let f = Closure::wrap(Box::new(move |_e: web_sys::Event| {
-            let s = st.borrow();
-            store_save(&s.sim);
+            let mut s = st.borrow_mut();
+            store_save(&mut s.sim);
         }) as Box<dyn FnMut(web_sys::Event)>);
         web_sys::window()
             .unwrap()
@@ -1731,6 +1743,9 @@ pub fn start() {
                     s.acc -= STEP;
                     n += 1;
                 }
+                // wasm has no std clock: keep hs-core's shared clock
+                // current (save timestamps, compare dialog) from Date.now().
+                hs_core::save::set_wasm_now_ms(wall_now_ms_js());
                 if let Some(t) = t0 {
                     s.prof.tick_ms += perf_now_ms() - t;
                     s.prof.ticks += n as u64;
@@ -1746,7 +1761,7 @@ pub fn start() {
                 s.prev_phase = s.sim.phase;
                 if s.dirty {
                     let t0 = if s.prof.on { Some(perf_now_ms()) } else { None };
-                    store_save(&s.sim);
+                    store_save(&mut s.sim);
                     if let Some(t) = t0 {
                         s.prof.save_ms += perf_now_ms() - t;
                         s.prof.saves += 1;

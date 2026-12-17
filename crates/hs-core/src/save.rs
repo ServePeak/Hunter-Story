@@ -125,6 +125,10 @@ pub struct Save {
     pub quality: u8,
     #[serde(default = "default_res_scale")]
     pub res_scale: u8,
+    /// Wall-clock ms (epoch) the save was last persisted. Old saves
+    /// deserialize to 0 ("date unknown") via #[serde(default)]; the
+    /// transfer compare dialog uses it to tell which side is newer.
+    pub saved_at_ms: u64,
     pub oops: bool,
     pub keyconfig: [f64; 6],
     pub keyconfigskno: [String; 6],
@@ -220,6 +224,7 @@ impl Default for Save {
             dmggfx: true,
             quality: 2,
             res_scale: RES_DYNAMIC,
+            saved_at_ms: 0,
             oops: false,
             keyconfig: [1.0; 6],
             keyconfigskno: std::array::from_fn(|_| "00".to_string()),
@@ -255,9 +260,21 @@ impl Default for Save {
     }
 }
 
-/// Wall clock (ms since epoch) for the frame-1 boot migration. Native:
-/// `SystemTime`. Wasm32: 0 (no std clock; shells pass their own via
-/// `Sim::new_with_now`). Matches the SWF `Date.getTime()` semantics.
+/// Clock override for wasm shells: wasm32 has no std clock, so web
+/// stores `Date.now()` here once at boot and `wall_now_ms` reads it.
+/// Native never touches it (the real clock is always available).
+static WASM_NOW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Web shells: make `wall_now_ms` return real time (call at boot with
+/// `Date.now()`).
+pub fn set_wasm_now_ms(ms: u64) {
+    WASM_NOW_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Wall clock (ms since epoch) for the frame-1 boot migration and save
+/// timestamps. Native: `SystemTime`. Wasm32: the value web shells
+/// stored via [`set_wasm_now_ms`] (0 before boot registers it).
+/// Matches the SWF `Date.getTime()` semantics.
 pub fn wall_now_ms() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -268,7 +285,7 @@ pub fn wall_now_ms() -> u64 {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        0
+        WASM_NOW_MS.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -407,9 +424,19 @@ pub fn decode_save_code(code: &str) -> Result<Save, String> {
 
 impl Save {
     /// Exact persisted JSON (same bytes the shells write to disk /
-    /// localStorage). Used for file export/import.
+    /// localStorage) stamped with `now_ms` as the save time: every
+    /// persisted artifact carries when it was written, so a later
+    /// import can tell which side is newer (BTD6-style compare
+    /// dialog). `&self` stays untouched - the copy is what's written.
+    pub fn export_json_with_now(&self, now_ms: u64) -> String {
+        let mut copy = self.clone();
+        copy.saved_at_ms = now_ms;
+        serde_json::to_string(&copy).unwrap_or_default()
+    }
+
+    /// [`Self::export_json_with_now`] using the platform clock.
     pub fn export_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+        self.export_json_with_now(wall_now_ms())
     }
 
     /// Parse persisted JSON (file import). Errors on malformed input;
