@@ -101,6 +101,25 @@ pub fn drive_error_detail(body: &str) -> String {
     one_line.chars().take(200).collect()
 }
 
+/// User-facing sign-in cancel message (no debug detail).
+pub const SIGN_IN_CANCELLED: &str = "User cancelled connection";
+
+/// True when a sign-in error is the user backing out of the picker or
+/// consent screen, in any platform's wording: Play services status
+/// 12501, `user cancelled ...`, or the desktop loopback's
+/// `error=access_denied`. Cancels get one plain message instead of the
+/// raw debug text.
+pub fn is_sign_in_cancel(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("12501")
+        || e.contains("user cancelled")
+        || e.contains("user canceled")
+        || e.contains("access_denied")
+        || e.contains("access denied")
+        || e.contains("sign-in cancelled")
+        || e.contains("sign-in canceled")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +170,27 @@ mod tests {
         );
         assert_eq!(drive_error_detail("plain text\n"), "plain text");
         assert_eq!(drive_error_detail(&"x".repeat(500)).len(), 200);
+    }
+
+    #[test]
+    fn cancel_detected_in_every_platform_wording() {
+        // Android helper debug text, Play services status, desktop
+        // loopback error, and the shell's own cancel messages.
+        for s in [
+            "user cancelled Google sign-in (resultCode=0, data=false)",
+            "ApiException status=12501 user cancelled Google sign-in",
+            "Google sign-in was cancelled (access_denied).",
+            "Google sign-in cancelled.",
+            "access_denied",
+        ] {
+            assert!(is_sign_in_cancel(s), "should be cancel: {s}");
+        }
+        for s in [
+            "HTTP 403: The user does not have sufficient permissions for this file.",
+            "client_secret is missing.",
+            "Google sign-in timed out waiting for the system sign-in screen.",
+        ] {
+            assert!(!is_sign_in_cancel(s), "not a cancel: {s}");
+        }
     }
 }

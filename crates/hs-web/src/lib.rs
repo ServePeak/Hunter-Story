@@ -7,8 +7,9 @@
 
 use hs_assets::AssetPack;
 use hs_core::cloud::{
-    drive_create_body, drive_download_url, drive_error_detail, drive_find_save_file, drive_list_url,
-    drive_upload_url, url_encode as url_encode_form, DRIVE_SCOPE,
+    drive_create_body, drive_download_url, drive_error_detail, drive_find_save_file,
+    drive_list_url, drive_upload_url, is_sign_in_cancel, url_encode as url_encode_form,
+    DRIVE_SCOPE, SIGN_IN_CANCELLED,
 };
 use hs_core::{Phase, Save, Sim};
 use hs_render::{hit_test, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
@@ -174,7 +175,6 @@ fn ls_set(key: &str, val: &str) {
         }
     }
 }
-
 
 fn google_client_id() -> String {
     let stored = ls_get("hunterstory_google_client_id").unwrap_or_default();
@@ -1033,9 +1033,21 @@ impl State {
                     .ok()
                     .and_then(|v| v.as_string())
                     .unwrap_or_default();
+            // GIS reports failure (incl. the user closing the popup) in
+            // `error`; a cancel gets one plain message, not debug text.
+            let err = js_sys::Reflect::get(&resp, &wasm_bindgen::JsValue::from_str("error"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default();
             let mut st = state.borrow_mut();
             if access.trim().is_empty() {
-                st.sim.transfer_msg = "Google sign-in returned no token.".to_string();
+                st.sim.transfer_msg = if is_sign_in_cancel(&err) {
+                    SIGN_IN_CANCELLED.to_string()
+                } else if err.trim().is_empty() {
+                    "Google sign-in returned no token.".to_string()
+                } else {
+                    format!("Google sign-in failed: {err}")
+                };
                 st.scene_dirty = true;
                 return;
             }

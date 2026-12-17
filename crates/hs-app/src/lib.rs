@@ -8,7 +8,8 @@
 use hs_assets::AssetPack;
 use hs_core::cloud::{
     drive_create_body, drive_download_url, drive_error_detail, drive_find_save_file,
-    drive_list_url, drive_upload_url, url_encode, DRIVE_SCOPE,
+    drive_list_url, drive_upload_url, is_sign_in_cancel, url_encode, DRIVE_SCOPE,
+    SIGN_IN_CANCELLED,
 };
 use hs_core::{Phase, Save, Sim};
 use hs_render::{hit_test, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
@@ -705,6 +706,9 @@ fn google_sign_in_desktop(
         }
     }
     if let Some(e) = error {
+        if is_sign_in_cancel(&e) {
+            return Err(SIGN_IN_CANCELLED.into());
+        }
         return Err(format!("Google sign-in was cancelled ({e})."));
     }
     let code = code.ok_or_else(|| "Google sign-in callback had no code.".to_string())?;
@@ -762,6 +766,9 @@ fn google_sign_in_desktop(
     let _ = std::fs::remove_file(&result_path);
     let parsed = parse_oauth_result(&text);
     if let Some(e) = parsed.error {
+        if is_sign_in_cancel(&e) {
+            return Err(SIGN_IN_CANCELLED.into());
+        }
         return Err(format!("Google sign-in failed: {e}"));
     }
     if let Some(token) = parsed.access_token {
@@ -3665,7 +3672,11 @@ mod cloud_tests {
         let r =
             parse_oauth_result("error=ApiException status=12501 user cancelled Google sign-in\n");
         assert_eq!(r.code, None);
-        assert!(r.error.unwrap().contains("12501"));
+        // Raw text keeps the status for logs; the user-facing path maps
+        // any cancel wording to one plain message.
+        let e = r.error.unwrap();
+        assert!(e.contains("12501"));
+        assert!(hs_core::cloud::is_sign_in_cancel(&e));
         let r = parse_oauth_result("");
         assert_eq!((r.code, r.access_token, r.error), (None, None, None));
     }

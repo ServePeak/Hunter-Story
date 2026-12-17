@@ -197,8 +197,11 @@ public class OAuthHelper extends Activity {
                 // No result in the Intent and not OK: genuine cancel
                 // (user backed out of the picker/consent), or GMS
                 // returned an empty Intent. Distinguish by data==null.
-                writeResult("error=user cancelled Google sign-in (resultCode="
-                        + resultCode + ", data=" + (data != null) + ")\n");
+                // Rust maps this to one plain "User cancelled
+                // connection" message; the resultCode stays for logs.
+                android.util.Log.i("OAuthHelper", "cancel resultCode=" + resultCode
+                        + " data=" + (data != null));
+                writeResult("error=user cancelled Google sign-in\n");
             }
         } catch (Throwable t) {
             writeError(unwrap(t));
