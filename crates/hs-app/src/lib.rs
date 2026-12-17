@@ -7,8 +7,8 @@
 
 use hs_assets::AssetPack;
 use hs_core::cloud::{
-    drive_create_body, drive_download_url, drive_error_detail, drive_find_save_file, drive_list_url,
-    drive_upload_url, url_encode, DRIVE_SCOPE,
+    drive_create_body, drive_download_url, drive_error_detail, drive_find_save_file,
+    drive_list_url, drive_upload_url, url_encode, DRIVE_SCOPE,
 };
 use hs_core::{Phase, Save, Sim};
 use hs_render::{hit_test, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
@@ -433,7 +433,6 @@ fn now_epoch_secs() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
-
 
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -1182,6 +1181,19 @@ fn http_post(
     hs.push(("Content-Type", content_type));
     http_do("POST", url, &hs, Some(body))
 }
+/// PATCH with a content type and string body; returns the body text on 2xx.
+/// Drive's files.update endpoint accepts PATCH only (a POST there is
+/// answered 404 Not Found).
+fn http_patch(
+    url: &str,
+    headers: &[(&str, &str)],
+    content_type: &str,
+    body: &str,
+) -> Result<String, String> {
+    let mut hs: Vec<(&str, &str)> = headers.to_vec();
+    hs.push(("Content-Type", content_type));
+    http_do("PATCH", url, &hs, Some(body))
+}
 
 fn http_do(
     method: &str,
@@ -1288,19 +1300,27 @@ fn drive_cloud_upload(
     }
     let existing = drive_find_file(&token)?;
     let auth = format!("Bearer {token}");
-    let (url, body, ctype) = match &existing {
-        Some(id) => (
-            drive_upload_url(Some(id)),
-            code.to_string(),
-            "text/plain; charset=utf-8".to_string(),
+    // Update an existing file with PATCH (files.update); only a create
+    // is a POST. A POST to the file resource answers 404 Not Found -
+    // the second upload after a successful first one.
+    let result = match &existing {
+        Some(id) => http_patch(
+            &drive_upload_url(Some(id)),
+            &[("Authorization", &auth)],
+            "text/plain; charset=utf-8",
+            code,
         ),
         None => {
             let (body, ctype) = drive_create_body(code);
-            (drive_upload_url(None), body, ctype)
+            http_post(
+                &drive_upload_url(None),
+                &[("Authorization", &auth)],
+                &ctype,
+                &body,
+            )
         }
     };
-    http_post(&url, &[("Authorization", &auth)], &ctype, &body)
-        .map_err(|e| format!("Google Drive upload failed: {e}"))?;
+    result.map_err(|e| format!("Google Drive upload failed: {e}"))?;
     Ok(())
 }
 
