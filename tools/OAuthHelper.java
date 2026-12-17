@@ -57,6 +57,11 @@ public class OAuthHelper extends Activity {
         super.onCreate(savedInstanceState);
         final String serverClientId = getIntent().getStringExtra("server_client_id");
         final String scopeUri = getIntent().getStringExtra("scope");
+        // Only request offline access (server auth code / refresh
+        // token) when the app can actually exchange the code - it
+        // needs the web client secret. Otherwise ask for a plain
+        // access token, which the app uses directly.
+        final boolean wantOffline = getIntent().getBooleanExtra("offline", false);
         if (serverClientId == null || serverClientId.isEmpty()
                 || scopeUri == null || scopeUri.isEmpty()) {
             writeResult("error=missing server_client_id/scope extras\n");
@@ -70,10 +75,17 @@ public class OAuthHelper extends Activity {
                     authClient = Identity.getAuthorizationClient(OAuthHelper.this);
                     List<Scope> scopes = new ArrayList<>();
                     scopes.add(new Scope(scopeUri));
-                    AuthorizationRequest request = new AuthorizationRequest.Builder()
-                            .setRequestedScopes(scopes)
-                            .requestOfflineAccess(serverClientId)
-                            .build();
+                    AuthorizationRequest.Builder builder = new AuthorizationRequest.Builder()
+                            .setRequestedScopes(scopes);
+                    // Offline access (refresh token / server auth code)
+                    // requires the web client secret at exchange time
+                    // (Google: "client_secret is missing."). When no
+                    // secret was supplied, skip it: GMS then returns a
+                    // plain access token, which the app uses directly.
+                    if (wantOffline) {
+                        builder.requestOfflineAccess(serverClientId);
+                    }
+                    AuthorizationRequest request = builder.build();
                     Task<AuthorizationResult> task = authClient.authorize(request);
                     AuthorizationResult result =
                             Tasks.await(task, TASK_TIMEOUT_SEC, TimeUnit.SECONDS);

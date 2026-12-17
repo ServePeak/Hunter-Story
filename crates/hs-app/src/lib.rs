@@ -317,6 +317,15 @@ fn cloud_config_path() -> std::path::PathBuf {
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct CloudConfig {
     client_id: String,
+    /// Web application client secret. Google REQUIRES it to exchange a
+    /// Play-services server auth code (probed: without it the token
+    /// endpoint answers "client_secret is missing."). It is NOT a
+    /// hardcoded constant: the user supplies it at runtime
+    /// (`CLIENT_SECRET <value>` setup line / HS_GOOGLE_CLIENT_SECRET);
+    /// the alternative is using the access token GMS returns directly,
+    /// which needs no secret at all.
+    #[serde(default)]
+    client_secret: String,
     access_token: String,
     refresh_token: String,
     /// Epoch seconds when access_token expires (0 = unknown/pasted).
@@ -345,9 +354,13 @@ fn load_cloud_config() -> CloudConfig {
     if let Ok(v) = std::env::var("HS_GOOGLE_REFRESH_TOKEN") {
         cfg.refresh_token = v;
     }
+    if let Ok(v) = std::env::var("HS_GOOGLE_CLIENT_SECRET") {
+        cfg.client_secret = v;
+    }
     if cfg.client_id.is_empty()
         || cfg.client_id == default_client_id
         || cfg.refresh_token.is_empty()
+        || cfg.client_secret.is_empty()
     {
         if let Ok(text) = std::fs::read_to_string(cloud_config_path()) {
             if let Ok(file_cfg) = serde_json::from_str::<CloudConfig>(&text) {
@@ -355,6 +368,9 @@ fn load_cloud_config() -> CloudConfig {
                     && !file_cfg.client_id.is_empty()
                 {
                     cfg.client_id = file_cfg.client_id;
+                }
+                if cfg.client_secret.is_empty() {
+                    cfg.client_secret = file_cfg.client_secret;
                 }
                 if cfg.access_token.is_empty() {
                     cfg.access_token = file_cfg.access_token;
@@ -378,13 +394,16 @@ fn save_cloud_config(cfg: &CloudConfig) {
 }
 
 /// One `KEY value` setup line pasted ahead of a save code via Import
-/// code: GOOGLE_CLIENT <id>, TOKEN <access token>, REFRESH <token>.
-/// True when the line was consumed as setup (even if value empty).
+/// code: GOOGLE_CLIENT <id>, CLIENT_SECRET <secret>, TOKEN <access
+/// token>, REFRESH <token>. True when the line was consumed as setup
+/// (even if value empty). The secret is only needed for the server
+/// auth code exchange; a GMS access token needs no secret.
 fn apply_google_setup_line(cfg: &mut CloudConfig, line: &str) -> bool {
     let t = line.trim_start();
     for (prefix, slot) in [
         ("GOOGLE_CLIENT_ID ", 0usize),
         ("GOOGLE_CLIENT ", 0),
+        ("CLIENT_SECRET ", 3),
         ("TOKEN ", 1),
         ("REFRESH ", 2),
     ] {
@@ -397,7 +416,8 @@ fn apply_google_setup_line(cfg: &mut CloudConfig, line: &str) -> bool {
                         cfg.access_token = v.to_string();
                         cfg.access_expires_at = 0;
                     }
-                    _ => cfg.refresh_token = v.to_string(),
+                    2 => cfg.refresh_token = v.to_string(),
+                    _ => cfg.client_secret = v.to_string(),
                 }
             }
             return true;
@@ -759,7 +779,7 @@ fn google_sign_in_desktop(
     use std::time::{Duration, Instant};
     let result_path = oauth_result_path();
     let _ = std::fs::remove_file(&result_path);
-    android_launch_oauth_helper(&cfg.client_id, DRIVE_SCOPE)?;
+    android_launch_oauth_helper(&cfg.client_id, DRIVE_SCOPE, !cfg.client_secret.is_empty())?;
     let deadline = Instant::now() + Duration::from_secs(180);
     let text = loop {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -781,16 +801,24 @@ fn google_sign_in_desktop(
     if let Some(e) = parsed.error {
         return Err(format!("Google sign-in failed: {e}"));
     }
-    if let Some(code) = parsed.code {
+    if let Some(token) = parsed.access_token {
+        // Play services already minted a usable access token: use it
+        // directly. Exchanging the server auth code instead would
+        // REQUIRE the web client secret (Google: "client_secret is
+        // missing."), which the app deliberately does not embed.
+        cfg.access_token = token;
+        cfg.access_expires_at = now_epoch_secs() + 3600;
+    } else if let Some(code) = parsed.code {
+        if cfg.client_secret.is_empty() {
+            return Err("Google returned a server auth code, but exchanging it needs the Web client secret: paste 'CLIENT_SECRET <secret>' via Import code (Cloud Console -> Credentials -> Web client), or retry so Play services returns an access token directly.".into());
+        }
         let v = google_token_request(&[
             ("code", &code),
             ("client_id", &cfg.client_id),
+            ("client_secret", &cfg.client_secret),
             ("grant_type", "authorization_code"),
         ])?;
         store_token_response(cfg, &v);
-    } else if let Some(token) = parsed.access_token {
-        cfg.access_token = token;
-        cfg.access_expires_at = now_epoch_secs() + 3600;
     } else {
         return Err("Google sign-in returned no code or token.".into());
     }
@@ -1235,7 +1263,19 @@ fn http_do(
                 return String::from_utf8(resp.body)
                     .map_err(|e| format!("response body is not UTF-8: {e}"));
             }
-            status => return Err(format!("HTTP {status}")),
+            status => {
+                // Include the body: Google's OAuth/Drive errors explain
+                // the cause there ("client_secret is missing.",
+                // "invalid_grant", ...) - a bare status hid that.
+                let detail = String::from_utf8_lossy(&resp.body);
+                let detail = detail.trim();
+                let detail: String = detail.chars().take(400).collect();
+                return Err(if detail.is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {detail}")
+                });
+            }
         }
     }
     Err("too many redirects".into())
@@ -1605,7 +1645,11 @@ fn android_clipboard_get() -> Result<String, String> {
 /// sheet if needed, and writes oauth_result.txt; the cloud worker
 /// polls that file.
 #[cfg(target_os = "android")]
-fn android_launch_oauth_helper(server_client_id: &str, scope: &str) -> Result<(), String> {
+fn android_launch_oauth_helper(
+    server_client_id: &str,
+    scope: &str,
+    offline: bool,
+) -> Result<(), String> {
     use jni::{objects::JObject, JValue};
     android_with_env(|env| {
         let activity = android_activity(env)?;
@@ -1669,6 +1713,20 @@ fn android_launch_oauth_helper(server_client_id: &str, scope: &str) -> Result<()
             };
         put_extra(env, &intent, "server_client_id", server_client_id)?;
         put_extra(env, &intent, "scope", scope)?;
+        if offline {
+            // Boolean extra (primitive overload), only when a client
+            // secret exists so the code can actually be exchanged.
+            let sig_bool = jni_sig("(Ljava/lang/String;Z)Landroid/content/Intent;");
+            let k = env.new_string("offline").map_err(|e| format!("key: {e}"))?;
+            let k_obj: JObject = k.into();
+            env.call_method(
+                &intent,
+                jni_name("putExtra"),
+                sig_bool.method_signature(),
+                &[JValue::Object(&k_obj), JValue::Bool(true)],
+            )
+            .map_err(|e| format!("putExtra offline: {e}"))?;
+        }
         let sig_start = jni_sig("(Landroid/content/Intent;)V");
         env.call_method(
             &activity,
