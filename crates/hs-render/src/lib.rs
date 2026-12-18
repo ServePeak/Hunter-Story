@@ -2483,8 +2483,7 @@ impl Renderer {
         face: [u8; 3],
     ) -> (f32, f32) {
         let up = label.to_ascii_uppercase();
-        let tw = self.text_width_bold(19.0, &up);
-        let w = (tw + 16.0).ceil();
+        let w = self.game_button_width(label);
         let h: f32 = 33.0;
         let hov =
             self.mouse.0 >= x && self.mouse.0 < x + w && self.mouse.1 >= y && self.mouse.1 < y + h;
@@ -2506,6 +2505,13 @@ impl Renderer {
         // centered by field placement (ascent-adjusted by draw_field).
         self.draw_field_b(fb, x, y + 6.0, 19.0, BLACK, &up, 1, w as i32, None);
         (w, h)
+    }
+
+    /// Natural rendered width of a game button for `label`: uppercase bold
+    /// 19px text plus the horizontal padding draw_game_button adds.
+    fn game_button_width(&self, label: &str) -> f32 {
+        let up = label.to_ascii_uppercase();
+        (self.text_width_bold(19.0, &up) + 16.0).ceil()
     }
 
     fn render_options(
@@ -3012,7 +3018,7 @@ impl Renderer {
         let left_title = if slot == sim.slots.active as usize {
             "THIS DEVICE".to_string()
         } else {
-            format!("THIS DEVICE · SLOT {}", slot + 1)
+            format!("THIS DEVICE / SLOT {}", slot + 1)
         };
         let titles = [left_title, sim.pending_import_source.clone()];
         let saves = [cur, inc];
@@ -3178,7 +3184,7 @@ impl Renderer {
                 [220, 235, 250, 255],
             );
             let head = if is_active {
-                format!("SLOT {}  •  ACTIVE", i + 1)
+                format!("SLOT {} — ACTIVE", i + 1)
             } else {
                 format!("SLOT {}", i + 1)
             };
@@ -3221,7 +3227,7 @@ impl Renderer {
                     } else {
                         "Use slot"
                     };
-                    let bx = x + w - 118.0;
+                    let bx = (x + w - 118.0).min(x + w - 12.0 - self.game_button_width(label));
                     let by = y + (h - 30.0) / 2.0;
                     let (bw, bh) = self.draw_game_button(fb, bx, by, label, [0, 170, 0]);
                     Self::zone(
@@ -3254,7 +3260,7 @@ impl Renderer {
                         );
                     } else {
                         let label = if is_switch { "New game" } else { "Import here" };
-                        let bx = x + w - 118.0;
+                        let bx = (x + w - 118.0).min(x + w - 12.0 - self.game_button_width(label));
                         let by = y + (h - 30.0) / 2.0;
                         let (bw, bh) = self.draw_game_button(fb, bx, by, label, [0, 170, 0]);
                         Self::zone(

@@ -2894,7 +2894,7 @@ pub fn save_date_text(at_ms: u64) -> String {
 /// One line summarising a save for the compare dialog cards.
 pub fn save_summary_text(s: &Save) -> String {
     format!(
-        "Level {} · {} mesos · {} missions",
+        "Level {} / {} mesos / {} missions",
         crate::apply_commas(s.level),
         crate::apply_commas(s.mesos),
         crate::apply_commas(s.curmissions)
