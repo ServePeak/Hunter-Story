@@ -3131,6 +3131,35 @@ impl Renderer {
         let is_upload = flow.map(|f| f.is_upload()).unwrap_or(false);
         let import_src = flow.and_then(|f| f.import_source());
 
+        // Card frame: three full-width rows. The header (title + Cancel)
+        // aligns to these outer edges; in-card content uses `pad`. The
+        // action buttons share one left edge (`btn_bx`) so Load lines up
+        // with New game / Import here without overflowing the card.
+        let card_x = 16.0_f32;
+        let card_w = 608.0_f32;
+        let card_right = card_x + card_w;
+        let card_pad = 12.0_f32;
+
+        // Size the shared button column to the widest label this flow can
+        // show: source/export flows have only Export / Back up on occupied
+        // slots (empties are unselectable); switch has Load + New game; the
+        // destination/default flows have Use slot + Import here.
+        let max_btn_w = if is_source {
+            if is_upload {
+                self.game_button_width("Back up")
+            } else {
+                self.game_button_width("Export")
+            }
+        } else if is_switch {
+            self.game_button_width("Load")
+                .max(self.game_button_width("New game"))
+        } else {
+            self.game_button_width("Use slot")
+                .max(self.game_button_width("Import here"))
+        };
+        // Widest button's right edge sits at the content right; all share bx.
+        let btn_bx = card_right - card_pad - max_btn_w;
+
         let title = if flow.is_none() {
             "SAVE SLOTS"
         } else if is_switch {
@@ -3144,15 +3173,23 @@ impl Renderer {
         } else {
             "CHOOSE A SLOT"
         };
-        self.draw_text_bold(fb, 24, 14, 19.0, BLACK, title);
+        self.draw_text_bold(fb, card_x as i32, 14, 19.0, BLACK, title);
         if let Some(src) = import_src {
-            self.draw_text(fb, 24, 34, 12.0, [60, 60, 60], &format!("Incoming: {src}"));
+            self.draw_text(
+                fb,
+                card_x as i32,
+                34,
+                12.0,
+                [60, 60, 60],
+                &format!("Incoming: {src}"),
+            );
         }
         // Explicit cancel/back (top-right); the modal has no Esc/outside dismiss.
-        let (cw, ch) = self.draw_game_button(fb, 552.0, 10.0, "Cancel", [150, 150, 150]);
+        let cx = card_right - self.game_button_width("Cancel");
+        let (cw, ch) = self.draw_game_button(fb, cx, 10.0, "Cancel", [150, 150, 150]);
         Self::zone(
             zones,
-            552.0,
+            cx,
             10.0,
             cw,
             ch,
@@ -3227,7 +3264,7 @@ impl Renderer {
                     } else {
                         "Use slot"
                     };
-                    let bx = (x + w - 118.0).min(x + w - 12.0 - self.game_button_width(label));
+                    let bx = btn_bx;
                     let by = y + (h - 30.0) / 2.0;
                     let (bw, bh) = self.draw_game_button(fb, bx, by, label, [0, 170, 0]);
                     Self::zone(
@@ -3260,7 +3297,7 @@ impl Renderer {
                         );
                     } else {
                         let label = if is_switch { "New game" } else { "Import here" };
-                        let bx = (x + w - 118.0).min(x + w - 12.0 - self.game_button_width(label));
+                        let bx = btn_bx;
                         let by = y + (h - 30.0) / 2.0;
                         let (bw, bh) = self.draw_game_button(fb, bx, by, label, [0, 170, 0]);
                         Self::zone(
