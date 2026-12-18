@@ -3156,12 +3156,12 @@ impl Renderer {
 
         let top = 52.0;
         let row_h = 72.0;
-        for i in 0..hs_core::SLOT_COUNT {
+        for (i, save_slot) in sim.slots.slots.iter().enumerate().take(hs_core::SLOT_COUNT) {
             let y = top + i as f32 * row_h;
             let x = 16.0;
             let w = 608.0;
             let h = 64.0;
-            let save = sim.slots.slots[i].as_ref();
+            let save = save_slot.as_ref();
             let is_active = i == active;
             let border = if is_active {
                 [255, 200, 0, 255]
