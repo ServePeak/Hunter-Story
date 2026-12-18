@@ -133,6 +133,10 @@ pub struct Sim {
     /// Where the pending save came from ("Google Drive cloud save",
     /// "save code", ...) - shown in the compare dialog.
     pub pending_import_source: String,
+    /// The three local save slots plus the active index (persisted bank).
+    pub slots: crate::save::SlotBank,
+    /// Open slot-picker request (which flow is choosing a slot); None = closed.
+    pub slot_picker: Option<SlotPicker>,
 }
 
 impl Sim {
@@ -247,6 +251,8 @@ impl Sim {
             transfer_msg: String::new(),
             pending_import: None,
             pending_import_source: String::new(),
+            slots: crate::save::SlotBank::default(),
+            slot_picker: None,
         }
     }
 
@@ -2594,33 +2600,159 @@ impl Sim {
         self.transfer_msg = format!("Imported save: level {lv}, {me} mesos. Saved.");
     }
 
-    /// Stage an imported save for the compare dialog instead of
-    /// applying it: the player sees the current and incoming saves
-    /// side by side (level, mesos, date) and picks which one wins
-    /// (BTD6/Steam cloud-conflict style). The panel is opened by the
-    /// shared action handler.
-    pub fn begin_import(&mut self, incoming: Save, source: &str) {
-        self.pending_import = Some(PendingImport { incoming });
-        self.pending_import_source = source.to_string();
+    /// Begin an imported save (decoded code/file/cloud download): open the
+    /// destination-slot picker. The player chooses which of the 3 slots
+    /// receives it; an occupied slot then opens the compare dialog.
+    pub fn start_import(&mut self, incoming: Save, source: &str) {
+        self.slot_picker = Some(SlotPicker {
+            flow: SlotFlow::Import {
+                incoming: Box::new(incoming),
+                source: source.to_string(),
+            },
+        });
     }
 
-    /// Dialog choice: keep the incoming save (applies it and returns
-    /// true - the shell persists the result).
+    /// Open the slot picker for a source/switch flow (export, cloud backup,
+    /// or active-slot switch).
+    pub fn request_slot(&mut self, flow: SlotFlow) {
+        self.slot_picker = Some(SlotPicker { flow });
+    }
+
+    /// Handle a slot-card click in the picker. Runs the core state
+    /// transition and returns what the shell must do next (IO, persist,
+    /// panel change). `slot` is `0..SLOT_COUNT`.
+    pub fn choose_slot(&mut self, slot: u8) -> SlotChoice {
+        let Some(picker) = self.slot_picker.take() else {
+            return SlotChoice::Invalid;
+        };
+        let flow = picker.flow;
+        let idx = slot as usize;
+        if idx >= crate::save::SLOT_COUNT {
+            self.slot_picker = Some(SlotPicker { flow });
+            return SlotChoice::Invalid;
+        }
+        match flow {
+            SlotFlow::Switch => {
+                // Persist the running save into its current slot, then
+                // reload the chosen slot as a fresh Sim carrying the bank.
+                self.sync_active_to_bank();
+                let mut bank = self.slots.clone();
+                bank.active = slot;
+                let now = crate::save::wall_now_ms();
+                *self = Sim::new_with_bank(bank, now);
+                SlotChoice::Switched { slot }
+            }
+            SlotFlow::Import { incoming, source } => {
+                let incoming = *incoming;
+                // Make the active slot's stored copy the live save before
+                // testing occupancy / comparing against it.
+                self.sync_active_to_bank();
+                let occupied = self.slots.slots[idx].is_some();
+                if occupied {
+                    // Compare the destination slot's existing save with the
+                    // incoming one; Keep/Use resolves via accept/decline.
+                    self.pending_import = Some(PendingImport { incoming, slot });
+                    self.pending_import_source = source;
+                    SlotChoice::Compare { slot }
+                } else {
+                    // Empty destination: no conflict, apply directly. The
+                    // active slot is normally occupied (sync above), so an
+                    // empty target is a non-active slot; the active branch
+                    // is a defensive fallback that loads the import live.
+                    if idx == self.slots.active as usize {
+                        self.apply_imported_save(incoming);
+                        self.sync_active_to_bank();
+                    } else {
+                        self.slots.slots[idx] = Some(incoming);
+                        self.transfer_msg = format!("Imported save into slot {}. Saved.", slot + 1);
+                    }
+                    SlotChoice::Imported { slot }
+                }
+            }
+            SlotFlow::ExportCode => self.source_choice(slot, SlotFlow::ExportCode),
+            SlotFlow::ExportFile => self.source_choice(slot, SlotFlow::ExportFile),
+            SlotFlow::CloudUpload => self.source_choice(slot, SlotFlow::CloudUpload),
+        }
+    }
+
+    /// Source flows (export/upload): an occupied slot yields its save; an
+    /// empty one restores the picker with a message (no IO).
+    fn source_choice(&mut self, slot: u8, flow: SlotFlow) -> SlotChoice {
+        let idx = slot as usize;
+        match self.slots.slots.get(idx).and_then(|o| o.as_ref()) {
+            Some(save) => {
+                let save = save.clone();
+                match flow {
+                    SlotFlow::ExportCode => SlotChoice::ExportCode {
+                        save: Box::new(save),
+                        slot,
+                    },
+                    SlotFlow::ExportFile => SlotChoice::ExportFile {
+                        save: Box::new(save),
+                        slot,
+                    },
+                    SlotFlow::CloudUpload => SlotChoice::Upload {
+                        save: Box::new(save),
+                        slot,
+                    },
+                    _ => SlotChoice::Invalid,
+                }
+            }
+            None => {
+                self.slot_picker = Some(SlotPicker { flow });
+                self.transfer_msg = format!(
+                    "Slot {} is empty — choose a slot with a save, or Cancel.",
+                    slot + 1
+                );
+                SlotChoice::Invalid
+            }
+        }
+    }
+
+    /// Dialog choice: use the incoming save. Writes it to the pending
+    /// destination slot (applying to the running game when that slot is
+    /// active) and returns true so the shell persists the bank.
     pub fn accept_pending_import(&mut self) -> bool {
         let Some(p) = self.pending_import.take() else {
             return false;
         };
         self.pending_import_source.clear();
-        self.apply_imported_save(p.incoming);
+        let idx = p.slot as usize;
+        if idx == self.slots.active as usize {
+            self.apply_imported_save(p.incoming);
+            self.sync_active_to_bank();
+        } else {
+            self.slots.slots[idx] = Some(p.incoming);
+            self.transfer_msg = format!("Imported save into slot {}. Saved.", idx + 1);
+        }
         true
     }
 
-    /// Dialog choice: keep the current save.
+    /// Dialog choice: keep the destination slot's existing save.
     pub fn decline_pending_import(&mut self) {
         if self.pending_import.take().is_some() {
-            self.transfer_msg = "Kept the current save.".to_string();
+            self.transfer_msg = "Kept the existing slot save.".to_string();
         }
         self.pending_import_source.clear();
+    }
+
+    /// Construct a Sim booted from a persisted slot bank: the active slot's
+    /// save is migrated/loaded and the whole bank is carried on the Sim.
+    pub fn new_with_bank(bank: crate::save::SlotBank, now_ms: u64) -> Self {
+        let active_save = bank.active_save_cloned();
+        let mut sim = Self::new_with_now(active_save, now_ms);
+        sim.slots = bank;
+        sim.sync_active_to_bank();
+        sim
+    }
+
+    /// Write the live running save (`sim.save`) into its active bank slot,
+    /// so the persisted bank matches the game before serialization.
+    pub fn sync_active_to_bank(&mut self) {
+        let a = self.slots.active as usize;
+        if a < crate::save::SLOT_COUNT {
+            self.slots.slots[a] = Some(self.save.clone());
+        }
     }
 
     pub fn recompute_menu(&mut self) {
@@ -2646,6 +2778,72 @@ impl Sim {
 #[derive(Clone, Debug)]
 pub struct PendingImport {
     pub incoming: Save,
+    /// Destination local slot (`0..SLOT_COUNT`) the incoming save writes to.
+    pub slot: u8,
+}
+
+/// Which slot-picker flow is open: what the player is choosing a slot FOR.
+#[derive(Clone, Debug)]
+pub enum SlotFlow {
+    /// Load/switch the active local slot (any slot; an empty one starts a new game).
+    Switch,
+    /// Import a decoded code/file/cloud save into a chosen destination slot.
+    Import { incoming: Box<Save>, source: String },
+    /// Export a chosen source slot as a transfer code.
+    ExportCode,
+    /// Export a chosen source slot as a .json file.
+    ExportFile,
+    /// Back up a chosen source slot to Google Drive.
+    CloudUpload,
+}
+
+impl SlotFlow {
+    pub fn is_switch(&self) -> bool {
+        matches!(self, SlotFlow::Switch)
+    }
+    pub fn is_source(&self) -> bool {
+        matches!(
+            self,
+            SlotFlow::ExportCode | SlotFlow::ExportFile | SlotFlow::CloudUpload
+        )
+    }
+    pub fn is_upload(&self) -> bool {
+        matches!(self, SlotFlow::CloudUpload)
+    }
+    /// The import source label ("save code", "Google Drive cloud save", ...)
+    /// for a destination flow, if this is an import.
+    pub fn import_source(&self) -> Option<&str> {
+        match self {
+            SlotFlow::Import { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// The open slot-picker request (rendered by `Panel::SlotPicker`).
+#[derive(Clone, Debug)]
+pub struct SlotPicker {
+    pub flow: SlotFlow,
+}
+
+/// Outcome of a slot-card click (`Sim::choose_slot`): tells the shell what
+/// IO or transition to perform.
+#[derive(Clone, Debug)]
+pub enum SlotChoice {
+    /// Import wrote directly into an empty destination slot (no compare).
+    Imported { slot: u8 },
+    /// Destination slot is occupied; the compare dialog is now pending.
+    Compare { slot: u8 },
+    /// Active slot switched; the Sim was reloaded in place; shell persists.
+    Switched { slot: u8 },
+    /// Source slot chosen for code export; shell encodes + clipboard.
+    ExportCode { save: Box<Save>, slot: u8 },
+    /// Source slot chosen for file export; shell writes the file.
+    ExportFile { save: Box<Save>, slot: u8 },
+    /// Source slot chosen for cloud backup; shell uploads it.
+    Upload { save: Box<Save>, slot: u8 },
+    /// Empty/invalid source or bad index; picker stays open with a message.
+    Invalid,
 }
 
 /// Human "when" for a save timestamp: relative for recent saves,
@@ -2758,7 +2956,8 @@ mod import_dialog_tests {
             level: 42.0,
             ..Save::default()
         };
-        sim.begin_import(incoming, "save code");
+        sim.start_import(incoming, "save code");
+        let _ = sim.choose_slot(0);
         assert!(sim.pending_import.is_some());
         sim.decline_pending_import();
         assert!(sim.pending_import.is_none());
@@ -2768,7 +2967,8 @@ mod import_dialog_tests {
             level: 42.0,
             ..Save::default()
         };
-        sim.begin_import(incoming, "Google Drive cloud save");
+        sim.start_import(incoming, "Google Drive cloud save");
+        let _ = sim.choose_slot(0);
         assert!(sim.accept_pending_import());
         assert_eq!(sim.save.level, 42.0);
         assert!(sim.pending_import.is_none());
@@ -4876,5 +5076,115 @@ mod tests {
         // spot-check via points formatting path
         assert_eq!(as_round(2.5), 3.0);
         assert_eq!(as_round(-1.5), -1.0);
+    }
+}
+
+#[cfg(test)]
+mod slot_flow_tests {
+    use super::*;
+
+    fn dated_save(level: f64, ms: u64) -> Save {
+        let mut s = Save {
+            lastver: 122.0,
+            level,
+            ..Save::default()
+        };
+        s.saved_at_ms = ms;
+        s
+    }
+
+    #[test]
+    fn slot_bank_migrates_legacy_and_roundtrips() {
+        // Old persisted blob: a bare Save JSON with no bank marker -> slot 1.
+        let legacy = dated_save(7.0, 1_700_000_000_000).export_json();
+        let bank = crate::save::SlotBank::from_json(&legacy);
+        assert_eq!(bank.active, 0);
+        assert_eq!(bank.slots.len(), 3);
+        assert!(bank.slots[0].is_some());
+        assert!(bank.slots[1].is_none() && bank.slots[2].is_none());
+        assert_eq!(bank.slots[0].as_ref().unwrap().level, 7.0);
+
+        // Modern bank JSON round-trips active index + occupied slots.
+        let mut bank2 = crate::save::SlotBank {
+            active: 2,
+            ..crate::save::SlotBank::default()
+        };
+        bank2.slots[0] = Some(dated_save(1.0, 100));
+        bank2.slots[2] = Some(dated_save(3.0, 300));
+        let back = crate::save::SlotBank::from_json(&bank2.to_json());
+        assert_eq!(back.active, 2);
+        assert!(back.slots[0].is_some() && back.slots[1].is_none() && back.slots[2].is_some());
+        assert_eq!(back.slots[2].as_ref().unwrap().level, 3.0);
+
+        // Corrupt/non-JSON input yields a fresh empty bank, never a panic.
+        let bad = crate::save::SlotBank::from_json("not json");
+        assert!(bad.slots.iter().all(Option::is_none));
+        assert_eq!(bad.active, 0);
+    }
+
+    #[test]
+    fn import_into_empty_slot_applies_without_compare() {
+        let mut sim = Sim::new(dated_save(10.0, 100));
+        let incoming = dated_save(42.0, 200);
+        sim.start_import(incoming, "save code");
+        let out = sim.choose_slot(1); // slot 1 empty, non-active
+        assert!(matches!(out, SlotChoice::Imported { slot: 1 }));
+        assert!(sim.pending_import.is_none(), "empty slot needs no compare");
+        assert!(sim.slots.slots[1].is_some());
+        assert_eq!(sim.slots.slots[1].as_ref().unwrap().level, 42.0);
+        // Active game / slot 0 untouched by a non-active import.
+        assert_eq!(sim.save.level, 10.0);
+        assert_eq!(sim.slots.active, 0);
+    }
+
+    #[test]
+    fn import_into_occupied_slot_waits_for_compare_and_decline_keeps_it() {
+        let mut sim = Sim::new(dated_save(10.0, 100));
+        sim.slots.slots[1] = Some(dated_save(5.0, 50));
+        let incoming = dated_save(42.0, 200);
+        sim.start_import(incoming, "save code");
+        let out = sim.choose_slot(1);
+        assert!(matches!(out, SlotChoice::Compare { slot: 1 }));
+        let p = sim.pending_import.as_ref().expect("compare pending");
+        assert_eq!(p.slot, 1);
+        // Keep current: incoming discarded, existing slot save unchanged.
+        sim.decline_pending_import();
+        assert!(sim.pending_import.is_none());
+        assert_eq!(sim.slots.slots[1].as_ref().unwrap().level, 5.0);
+    }
+
+    #[test]
+    fn source_flow_exports_occupied_slot_and_rejects_empty() {
+        let mut sim = Sim::new(dated_save(10.0, 100));
+        sim.slots.slots[2] = Some(dated_save(9.0, 90));
+        sim.request_slot(SlotFlow::ExportCode);
+
+        let bad = sim.choose_slot(1); // slot 1 empty
+        assert!(matches!(bad, SlotChoice::Invalid));
+        assert!(
+            sim.slot_picker.is_some(),
+            "picker restored for another choice"
+        );
+
+        let ok = sim.choose_slot(2); // occupied source slot
+        match ok {
+            SlotChoice::ExportCode { save, slot } => {
+                assert_eq!(slot, 2);
+                assert_eq!(save.level, 9.0);
+            }
+            other => panic!("expected ExportCode outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_slot_reloads_active_save_and_carries_bank() {
+        let mut sim = Sim::new(dated_save(10.0, 100));
+        sim.slots.slots[1] = Some(dated_save(7.0, 70));
+        sim.request_slot(SlotFlow::Switch);
+        let out = sim.choose_slot(1);
+        assert!(matches!(out, SlotChoice::Switched { slot: 1 }));
+        assert_eq!(sim.slots.active, 1);
+        assert_eq!(sim.save.level, 7.0, "running game reloaded from slot 1");
+        assert!(sim.slots.slots[0].is_some() && sim.slots.slots[1].is_some());
     }
 }

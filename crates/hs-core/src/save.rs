@@ -163,6 +163,97 @@ pub struct Save {
     // derived skill stats (skXXdamage/mp/arrows/kb/perf), recomputed on demand
 }
 
+/// Number of local save slots persisted together (three-save support).
+pub const SLOT_COUNT: usize = 3;
+
+/// The local save slots plus the active one, persisted as a single JSON
+/// blob at the shell's save location (`hunterstory_save.json` / the
+/// `hunterstory_save` localStorage key). `slots[i]` is `None` for an empty
+/// slot; the active slot is the save the game runs and auto-saves.
+///
+/// Legacy single-[`Save`] files/keys (no `hs_save_bank` marker) migrate into
+/// slot 1 on load via [`SlotBank::from_json`], so existing installs keep
+/// their progress with no separate migration step.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlotBank {
+    /// Format marker; always 1 for a real bank. Distinguishes a bank blob
+    /// from a legacy bare `Save` JSON (which has no such field).
+    pub hs_save_bank: u8,
+    /// Currently active slot index (`0..SLOT_COUNT`).
+    pub active: u8,
+    /// The slot saves; `None` = an empty slot.
+    pub slots: [Option<Save>; SLOT_COUNT],
+}
+
+impl Default for SlotBank {
+    fn default() -> Self {
+        Self {
+            hs_save_bank: 1,
+            active: 0,
+            slots: [None, None, None],
+        }
+    }
+}
+
+impl SlotBank {
+    /// Parse the persisted blob. Accepts a current [`SlotBank`] or a legacy
+    /// single [`Save`] (moved into slot 1); malformed/empty input yields a
+    /// fresh empty bank rather than failing boot.
+    pub fn from_json(text: &str) -> SlotBank {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+            return SlotBank::default();
+        };
+        let is_bank = v
+            .as_object()
+            .and_then(|o| o.get("hs_save_bank"))
+            .and_then(|m| m.as_u64())
+            == Some(1);
+        if is_bank {
+            return serde_json::from_value::<SlotBank>(v)
+                .map(|mut b| {
+                    b.normalize();
+                    b
+                })
+                .unwrap_or_default();
+        }
+        // Legacy bare save (or an exported save JSON placed at the save
+        // location): migrate it into the first slot.
+        match serde_json::from_value::<Save>(v) {
+            Ok(save) => {
+                let mut b = SlotBank::default();
+                b.slots[0] = Some(save);
+                b
+            }
+            Err(_) => SlotBank::default(),
+        }
+    }
+
+    /// Serialize the bank for persistence at the existing save location.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// The active slot's save, or a fresh default save when the active
+    /// slot is empty (a new game in that slot).
+    pub fn active_save_cloned(&self) -> Save {
+        let a = self.active as usize;
+        self.slots
+            .get(a)
+            .and_then(|o| o.as_ref())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Clamp the active index after load; the slot array length is fixed
+    /// by serde.
+    fn normalize(&mut self) {
+        if self.active as usize >= SLOT_COUNT {
+            self.active = 0;
+        }
+    }
+}
+
 impl Default for Save {
     fn default() -> Self {
         let mut s = Save {

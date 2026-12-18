@@ -63,6 +63,10 @@ pub enum UiAction {
     // Import compare dialog (before/after popup): the player must pick.
     KeepCurrentSave,
     UseIncomingSave,
+    // Three-slot picker: slot-card choice, cancel, and open the switch picker.
+    PickSlot(u8),
+    CancelSlotPicker,
+    SwitchSlot,
     SecretBadges,
     Credits,
     KeyPickDigit(i32),
@@ -93,6 +97,7 @@ pub enum Panel {
     Transfer,
     MoreOptions,
     Compare,
+    SlotPicker,
 }
 
 // SWF truth (hunter.xml): 1375@(18,-46) rel frame2; 1224@(217.1,-8) rel 1375
@@ -1168,6 +1173,10 @@ impl Renderer {
             Panel::Compare => {
                 fb.blit_frame_bg(pack, 6);
                 self.render_compare(sim, fb, zones);
+            }
+            Panel::SlotPicker => {
+                fb.blit_frame_bg(pack, 6);
+                self.render_slot_picker(sim, fb, zones);
             }
             Panel::AscendNag => {
                 fb.blit_frame_bg(pack, 13);
@@ -2913,6 +2922,17 @@ impl Renderer {
             UiAction::OpenPanel(Panel::Transfer),
             "transfer-open",
         );
+        // Local save-slots entry: open the 3-slot load/switch picker.
+        let (bw, bh) = self.draw_game_button(fb, 400.0, 140.0, "Save Slots", [0, 153, 255]);
+        Self::zone(
+            zones,
+            400.0,
+            140.0,
+            bw,
+            bh,
+            UiAction::SwitchSlot,
+            "slots-open",
+        );
         // Return button, bottom-left (Shop blue).
         let (bw, bh) = self.draw_game_button(fb, 24.0, 237.25, "Options", [0, 153, 255]);
         Self::zone(
@@ -2979,11 +2999,22 @@ impl Renderer {
         let Some(pending) = &sim.pending_import else {
             return;
         };
-        let cur = &sim.save;
+        let slot = pending.slot as usize;
+        let cur = sim
+            .slots
+            .slots
+            .get(slot)
+            .and_then(|o| o.as_ref())
+            .unwrap_or(&sim.save);
         let inc = &pending.incoming;
         let now = hs_core::save::wall_now_ms();
         let newer = hs_core::latest_side(cur.saved_at_ms, inc.saved_at_ms);
-        let titles = ["THIS DEVICE".to_string(), sim.pending_import_source.clone()];
+        let left_title = if slot == sim.slots.active as usize {
+            "THIS DEVICE".to_string()
+        } else {
+            format!("THIS DEVICE · SLOT {}", slot + 1)
+        };
+        let titles = [left_title, sim.pending_import_source.clone()];
         let saves = [cur, inc];
         let actions = [UiAction::KeepCurrentSave, UiAction::UseIncomingSave];
         for i in 0..2 {
@@ -3076,6 +3107,168 @@ impl Renderer {
             let bx = x + (w - bw0) / 2.0;
             let (bw, bh) = self.draw_game_button(fb, bx, by, "Use", [0, 170, 0]);
             Self::zone(zones, bx, by, bw, bh, actions[i].clone(), "compare");
+        }
+    }
+
+    /// Three-slot picker (BTD6-style card chooser, same visual language as
+    /// the import compare dialog). Used for local slot switch/load and to
+    /// choose a destination (import/code/file/cloud download) or a source
+    /// (export code/file, cloud upload). Empty source slots are not selectable.
+    fn render_slot_picker(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        fb.fill_rect(0, 0, 640, 300, WHITE);
+        let now = hs_core::save::wall_now_ms();
+        let active = sim.slots.active as usize;
+        let picker = sim.slot_picker.as_ref();
+        let flow = picker.map(|p| &p.flow);
+        let is_switch = flow.map(|f| f.is_switch()).unwrap_or(false);
+        let is_source = flow.map(|f| f.is_source()).unwrap_or(false);
+        let is_upload = flow.map(|f| f.is_upload()).unwrap_or(false);
+        let import_src = flow.and_then(|f| f.import_source());
+
+        let title = if flow.is_none() {
+            "SAVE SLOTS"
+        } else if is_switch {
+            "SELECT A SAVE SLOT"
+        } else if import_src.is_some() {
+            "IMPORT SAVE — CHOOSE DESTINATION"
+        } else if is_upload {
+            "BACK UP — CHOOSE A SLOT"
+        } else if is_source {
+            "EXPORT — CHOOSE A SLOT"
+        } else {
+            "CHOOSE A SLOT"
+        };
+        self.draw_text_bold(fb, 24, 14, 19.0, BLACK, title);
+        if let Some(src) = import_src {
+            self.draw_text(fb, 24, 34, 12.0, [60, 60, 60], &format!("Incoming: {src}"));
+        }
+        // Explicit cancel/back (top-right); the modal has no Esc/outside dismiss.
+        let (cw, ch) = self.draw_game_button(fb, 552.0, 10.0, "Cancel", [150, 150, 150]);
+        Self::zone(
+            zones,
+            552.0,
+            10.0,
+            cw,
+            ch,
+            UiAction::CancelSlotPicker,
+            "slot-cancel",
+        );
+
+        let top = 52.0;
+        let row_h = 72.0;
+        for i in 0..hs_core::SLOT_COUNT {
+            let y = top + i as f32 * row_h;
+            let x = 16.0;
+            let w = 608.0;
+            let h = 64.0;
+            let save = sim.slots.slots[i].as_ref();
+            let is_active = i == active;
+            let border = if is_active {
+                [255, 200, 0, 255]
+            } else {
+                [40, 70, 110, 255]
+            };
+            fb.stroke_fill_rect(
+                x,
+                y,
+                w,
+                h,
+                if is_active { 4.0 } else { 2.0 },
+                border,
+                [220, 235, 250, 255],
+            );
+            let head = if is_active {
+                format!("SLOT {}  •  ACTIVE", i + 1)
+            } else {
+                format!("SLOT {}", i + 1)
+            };
+            self.draw_text_bold(fb, (x + 12.0) as i32, (y + 8.0) as i32, 14.0, BLACK, &head);
+
+            match save {
+                Some(s) => {
+                    self.draw_text(
+                        fb,
+                        (x + 12.0) as i32,
+                        (y + 28.0) as i32,
+                        11.0,
+                        [30, 60, 110],
+                        &format!("Saved {}", hs_core::save_age_text(s.saved_at_ms, now)),
+                    );
+                    self.draw_text(
+                        fb,
+                        (x + 12.0) as i32,
+                        (y + 44.0) as i32,
+                        12.0,
+                        BLACK,
+                        &hs_core::save_summary_text(s),
+                    );
+                    self.draw_text(
+                        fb,
+                        (x + 372.0) as i32,
+                        (y + 10.0) as i32,
+                        11.0,
+                        [60, 60, 60],
+                        &format!("{} score", s.totalscore),
+                    );
+                    let label = if is_source {
+                        if is_upload {
+                            "Back up"
+                        } else {
+                            "Export"
+                        }
+                    } else if is_switch {
+                        "Load"
+                    } else {
+                        "Use slot"
+                    };
+                    let bx = x + w - 118.0;
+                    let by = y + (h - 30.0) / 2.0;
+                    let (bw, bh) = self.draw_game_button(fb, bx, by, label, [0, 170, 0]);
+                    Self::zone(
+                        zones,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        UiAction::PickSlot(i as u8),
+                        "slot-pick",
+                    );
+                }
+                None => {
+                    self.draw_text(
+                        fb,
+                        (x + 12.0) as i32,
+                        (y + 30.0) as i32,
+                        12.0,
+                        [120, 120, 120],
+                        "Empty slot",
+                    );
+                    if is_source {
+                        self.draw_text(
+                            fb,
+                            (x + 12.0) as i32,
+                            (y + 47.0) as i32,
+                            10.0,
+                            [150, 150, 150],
+                            "(no save to select)",
+                        );
+                    } else {
+                        let label = if is_switch { "New game" } else { "Import here" };
+                        let bx = x + w - 118.0;
+                        let by = y + (h - 30.0) / 2.0;
+                        let (bw, bh) = self.draw_game_button(fb, bx, by, label, [0, 170, 0]);
+                        Self::zone(
+                            zones,
+                            bx,
+                            by,
+                            bw,
+                            bh,
+                            UiAction::PickSlot(i as u8),
+                            "slot-pick",
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -4956,6 +5149,31 @@ pub fn apply_action(
             sim.accept_pending_import();
             *panel = Panel::Transfer;
             *dirty = true;
+        }
+        UiAction::SwitchSlot => {
+            // Open the local-slot switch/load picker.
+            sim.request_slot(hs_core::SlotFlow::Switch);
+            *panel = Panel::SlotPicker;
+            *page = 0;
+        }
+        UiAction::CancelSlotPicker => {
+            // Abort the open slot flow; return to where it was launched.
+            let switch_flow = sim
+                .slot_picker
+                .as_ref()
+                .map(|p| p.flow.is_switch())
+                .unwrap_or(false);
+            sim.slot_picker = None;
+            *panel = if switch_flow {
+                Panel::MoreOptions
+            } else {
+                Panel::Transfer
+            };
+            *page = 0;
+        }
+        UiAction::PickSlot(_) => {
+            // Shell-executed slot choice; native/web intercept before apply_action.
+            sim.transfer_msg = "Slot selection unavailable on this platform.".to_string();
         }
         UiAction::SecretBadges => {
             *panel = Panel::SecretBadges;
@@ -7215,7 +7433,9 @@ mod tests {
             saved_at_ms: 1_797_547_080_000,
             ..hs_core::Save::default()
         };
-        sim.begin_import(incoming, "Google Drive cloud save");
+        sim.start_import(incoming, "Google Drive cloud save");
+        let picked = sim.choose_slot(0);
+        assert!(matches!(picked, hs_core::SlotChoice::Compare { .. }));
         let mut fb = Framebuffer::new();
         let zones = r.render(&sim, &pack, Panel::Compare, 0, &mut fb);
         assert_eq!(
