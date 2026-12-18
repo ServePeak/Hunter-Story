@@ -3069,16 +3069,13 @@ impl Renderer {
                     "LATEST SAVE",
                 );
             }
-            let (bw, bh) = self.draw_game_button(fb, x + 100.0, y + h - 42.0, "Use", [0, 170, 0]);
-            Self::zone(
-                zones,
-                x + 100.0,
-                y + h - 42.0,
-                bw,
-                bh,
-                actions[i].clone(),
-                "compare",
-            );
+            // Center the auto-sized button within the card; the old
+            // fixed x+100 left edge assumed a 100px-wide button.
+            let by = y + h - 42.0;
+            let bw0 = (self.text_width_bold(19.0, "USE") + 16.0).ceil();
+            let bx = x + (w - bw0) / 2.0;
+            let (bw, bh) = self.draw_game_button(fb, bx, by, "Use", [0, 170, 0]);
+            Self::zone(zones, bx, by, bw, bh, actions[i].clone(), "compare");
         }
     }
 
