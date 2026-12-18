@@ -98,12 +98,34 @@ fn resolve_save_path_with(mobile_dir: Option<&std::path::Path>) -> std::path::Pa
 }
 
 fn load_save() -> Save {
-    match std::fs::read_to_string(save_path()) {
+    let path = save_path();
+    let mut save = match std::fs::read_to_string(&path) {
         Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
         Err(_) => Save::default(),
+    };
+    // Saves written before timestamps existed deserialize to 0. The
+    // file's own modification time is the local save's last-write time
+    // (Steam-style), so the compare dialog can still date this device
+    // and tell whether an imported/cloud save is actually newer.
+    if save.saved_at_ms == 0 {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if let Ok(mt) = meta.modified() {
+                if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
+                    save.saved_at_ms = dur.as_millis() as u64;
+                }
+            }
+        }
     }
+    save
 }
-fn store_save(sim: &Sim) {
+fn store_save(sim: &mut Sim) {
+    // Persist time = last local write; the compare dialog uses it to
+    // date "this device" and detect the newer side. now==0 only before
+    // the wasm clock boots; never overwrite a real stamp with it.
+    let now = hs_core::save::wall_now_ms();
+    if now > 0 {
+        sim.save.saved_at_ms = now;
+    }
     if let Ok(s) = serde_json::to_string(&sim.save) {
         let path = save_path();
         // Atomic replace: a crash mid-write must not corrupt the previous save
@@ -1867,9 +1889,8 @@ impl App {
                         } else {
                             match hs_core::decode_save_code(&code_text) {
                                 Ok(save) => {
-                                    self.sim.apply_imported_save(save);
-                                    self.dirty_save = true;
-                                    store_save(&self.sim);
+                                    self.sim.begin_import(save, "Imported save code");
+                                    self.panel = Panel::Compare;
                                 }
                                 Err(e) => {
                                     self.sim.transfer_msg = format!("Import failed: {e}");
@@ -1886,9 +1907,8 @@ impl App {
                 match import_file_dialog() {
                     Ok(text) => match Save::import_json(&text) {
                         Ok(save) => {
-                            self.sim.apply_imported_save(save);
-                            self.dirty_save = true;
-                            store_save(&self.sim);
+                            self.sim.begin_import(save, "Imported save file");
+                            self.panel = Panel::Compare;
                         }
                         Err(e) => self.sim.transfer_msg = format!("Import failed: {e}"),
                     },
@@ -2106,9 +2126,8 @@ impl App {
                 Ok(CloudEvent::Downloaded(Ok(code))) => {
                     match hs_core::decode_save_code(&code) {
                         Ok(save) => {
-                            self.sim.apply_imported_save(save);
-                            self.dirty_save = true;
-                            store_save(&self.sim);
+                            self.sim.begin_import(save, "Google Drive cloud save");
+                            self.panel = Panel::Compare;
                         }
                         Err(e) => {
                             self.sim.transfer_msg = format!("Cloud import failed: {e}");
@@ -2144,6 +2163,7 @@ impl App {
             return;
         }
         let is_res = matches!(a, UiAction::CycleResScale);
+        let accepted_import = matches!(a, UiAction::UseIncomingSave);
         hs_render::apply_action(
             &mut self.sim,
             &mut self.panel,
@@ -2151,6 +2171,12 @@ impl App {
             a,
             &mut self.dirty_save,
         );
+        // The compare dialog's accept applied the imported save: persist
+        // it exactly like the direct import paths used to.
+        if accepted_import && self.sim.pending_import.is_none() {
+            self.dirty_save = true;
+            store_save(&mut self.sim);
+        }
         if is_res {
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             {
@@ -2203,7 +2229,7 @@ impl App {
     /// Menu/Results: only releaseOutside badge setups (1194/1460) run; button action does not fire.
     fn blur_release(&mut self) {
         self.ptr.blur(&mut self.sim, &mut self.renderer.mouse_down);
-        store_save(&self.sim);
+        store_save(&mut self.sim);
         self.dirty_save = false;
     }
 
@@ -2767,7 +2793,7 @@ impl ApplicationHandler for App {
         // flush-on-unload analog), then drop the GPU surface (Android
         // destroyed the SurfaceView; iOS resigned active). Sim/pack/fb
         // survive - resumed() rebuilds GPU objects, no state reset.
-        store_save(&self.sim);
+        store_save(&mut self.sim);
         self.dirty_save = false;
         self.drop_gpu();
     }
@@ -2928,7 +2954,7 @@ impl ApplicationHandler for App {
                     } else {
                         None
                     };
-                    store_save(&self.sim);
+                    store_save(&mut self.sim);
                     if let Some(t) = t0 {
                         self.prof.save_ms += t.elapsed().as_secs_f64() * 1000.0;
                         self.prof.saves += 1;
@@ -3297,7 +3323,7 @@ pub fn run() {
     let mut app = default_app();
     let event_loop = EventLoop::new().expect("event loop");
     let _ = event_loop.run_app(&mut app);
-    store_save(&app.sim);
+    store_save(&mut app.sim);
 }
 
 /// Android entry point (android-activity native-activity feature).
@@ -3322,7 +3348,7 @@ pub extern "C" fn android_main(app: winit::platform::android::activity::AndroidA
     builder.with_android_app(app);
     let event_loop = builder.build().expect("event loop");
     let _ = event_loop.run_app(&mut hs);
-    store_save(&hs.sim);
+    store_save(&mut hs.sim);
 }
 
 /// Headless save-transfer smoke test (env-gated):

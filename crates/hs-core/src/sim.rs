@@ -127,6 +127,12 @@ pub struct Sim {
     /// by the Transfer panel). Core never sets this except via
     /// apply_imported_save's confirmation; shells clear/set it freely.
     pub transfer_msg: String,
+    /// Import waiting on the player's choice in the compare dialog
+    /// (code/file/cloud read something; they pick which side wins).
+    pub pending_import: Option<PendingImport>,
+    /// Where the pending save came from ("Google Drive cloud save",
+    /// "save code", ...) - shown in the compare dialog.
+    pub pending_import_source: String,
 }
 
 impl Sim {
@@ -239,6 +245,8 @@ impl Sim {
             pick_icons: Vec::new(),
             results: None,
             transfer_msg: String::new(),
+            pending_import: None,
+            pending_import_source: String::new(),
         }
     }
 
@@ -2586,6 +2594,35 @@ impl Sim {
         self.transfer_msg = format!("Imported save: level {lv}, {me} mesos. Saved.");
     }
 
+    /// Stage an imported save for the compare dialog instead of
+    /// applying it: the player sees the current and incoming saves
+    /// side by side (level, mesos, date) and picks which one wins
+    /// (BTD6/Steam cloud-conflict style). The panel is opened by the
+    /// shared action handler.
+    pub fn begin_import(&mut self, incoming: Save, source: &str) {
+        self.pending_import = Some(PendingImport { incoming });
+        self.pending_import_source = source.to_string();
+    }
+
+    /// Dialog choice: keep the incoming save (applies it and returns
+    /// true - the shell persists the result).
+    pub fn accept_pending_import(&mut self) -> bool {
+        let Some(p) = self.pending_import.take() else {
+            return false;
+        };
+        self.pending_import_source.clear();
+        self.apply_imported_save(p.incoming);
+        true
+    }
+
+    /// Dialog choice: keep the current save.
+    pub fn decline_pending_import(&mut self) {
+        if self.pending_import.take().is_some() {
+            self.transfer_msg = "Kept the current save.".to_string();
+        }
+        self.pending_import_source.clear();
+    }
+
     pub fn recompute_menu(&mut self) {
         recompute_stats(&mut self.save);
         self.expmulti = 1.0 + self.save.expbonus * 0.07;
@@ -2602,6 +2639,150 @@ impl Sim {
     /// Maximum damage roll used for display/grading.
     pub fn max_damage(&self) -> f64 {
         as_round(self.save.damage)
+    }
+}
+
+/// An imported save waiting on the compare dialog's choice.
+#[derive(Clone, Debug)]
+pub struct PendingImport {
+    pub incoming: Save,
+}
+
+/// Human "when" for a save timestamp: relative for recent saves,
+/// absolute date beyond a month. `at_ms` 0 (save from before
+/// timestamps existed) renders "date unknown".
+pub fn save_age_text(at_ms: u64, now_ms: u64) -> String {
+    if at_ms == 0 {
+        return "date unknown".to_string();
+    }
+    if now_ms == 0 || at_ms > now_ms {
+        return save_date_text(at_ms);
+    }
+    let secs = (now_ms - at_ms) / 1000;
+    match secs {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86_399 => format!("{} h ago", secs / 3600),
+        86_400..=2_592_000 => {
+            let d = secs / 86_400;
+            format!("{d} day{} ago", if d == 1 { "" } else { "s" })
+        }
+        _ => save_date_text(at_ms),
+    }
+}
+
+/// Absolute UTC date-time for a save timestamp ("2026-12-17 22:38 UTC").
+/// Hand-rolled (no chrono dependency): civil-from-days per Howard Hinnant.
+pub fn save_date_text(at_ms: u64) -> String {
+    if at_ms == 0 {
+        return "date unknown".to_string();
+    }
+    let secs = at_ms / 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, m) = (rem / 3600, (rem % 3600) / 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{d:02} {h:02}:{m:02} UTC")
+}
+
+/// One line summarising a save for the compare dialog cards.
+pub fn save_summary_text(s: &Save) -> String {
+    format!(
+        "Level {} · {} mesos · {} missions",
+        crate::apply_commas(s.level),
+        crate::apply_commas(s.mesos),
+        crate::apply_commas(s.curmissions)
+    )
+}
+
+/// Which save the compare dialog marks "LATEST SAVE": `Some(0)` is
+/// this device/current, `Some(1)` the incoming save, `None` means no
+/// provable winner. A side with an unknown date (0 - a save written
+/// before timestamps existed) cannot be proven older, and an exact
+/// tie has no newer side, so the player chooses without a tag.
+pub fn latest_side(cur_ms: u64, inc_ms: u64) -> Option<usize> {
+    if cur_ms == 0 || inc_ms == 0 || cur_ms == inc_ms {
+        return None;
+    }
+    if inc_ms > cur_ms {
+        Some(1)
+    } else {
+        Some(0)
+    }
+}
+
+#[cfg(test)]
+mod import_dialog_tests {
+    use super::*;
+
+    #[test]
+    fn latest_side_only_recommends_when_both_dated_and_ordered() {
+        assert_eq!(latest_side(100, 200), Some(1));
+        assert_eq!(latest_side(200, 100), Some(0));
+        assert_eq!(latest_side(100, 100), None);
+        assert_eq!(latest_side(0, 200), None);
+        assert_eq!(latest_side(100, 0), None);
+        assert_eq!(latest_side(0, 0), None);
+    }
+
+    #[test]
+    fn date_text_matches_known_instants() {
+        assert_eq!(save_date_text(0), "date unknown");
+        // 2026-12-17T22:38:00Z
+        const T: u64 = 1_797_547_080_000;
+        assert_eq!(save_date_text(T), "2026-12-17 22:38 UTC");
+        assert_eq!(save_age_text(0, T), "date unknown");
+        assert_eq!(save_age_text(T - 9_000, T), "just now");
+        assert_eq!(save_age_text(T - 7 * 86_400_000, T), "7 days ago");
+        assert_eq!(save_age_text(T - 86_400_000, T), "1 day ago");
+    }
+
+    #[test]
+    fn import_waits_for_choice_and_each_choice_is_final() {
+        let base = Save {
+            lastver: 122.0,
+            level: 10.0,
+            ..Save::default()
+        };
+        let mut sim = Sim::new(base);
+        let incoming = Save {
+            lastver: 122.0,
+            level: 42.0,
+            ..Save::default()
+        };
+        sim.begin_import(incoming, "save code");
+        assert!(sim.pending_import.is_some());
+        sim.decline_pending_import();
+        assert!(sim.pending_import.is_none());
+        assert_eq!(sim.save.level, 10.0);
+        let incoming = Save {
+            lastver: 122.0,
+            level: 42.0,
+            ..Save::default()
+        };
+        sim.begin_import(incoming, "Google Drive cloud save");
+        assert!(sim.accept_pending_import());
+        assert_eq!(sim.save.level, 42.0);
+        assert!(sim.pending_import.is_none());
+        assert!(!sim.accept_pending_import());
+    }
+
+    #[test]
+    fn persisted_json_carries_save_time_without_touching_live_save() {
+        let save = Save::default();
+        let json = save.export_json_with_now(1_766_011_080_000);
+        let back = Save::import_json(&json).unwrap();
+        assert_eq!(back.saved_at_ms, 1_766_011_080_000);
+        assert_eq!(save.saved_at_ms, 0, "live save untouched");
+        assert_eq!(Save::import_json("{}").unwrap().saved_at_ms, 0);
     }
 }
 

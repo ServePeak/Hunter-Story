@@ -60,6 +60,9 @@ pub enum UiAction {
     ImportFile,
     CloudUpload,
     CloudDownload,
+    // Import compare dialog (before/after popup): the player must pick.
+    KeepCurrentSave,
+    UseIncomingSave,
     SecretBadges,
     Credits,
     KeyPickDigit(i32),
@@ -89,6 +92,7 @@ pub enum Panel {
     Credits,
     Transfer,
     MoreOptions,
+    Compare,
 }
 
 // SWF truth (hunter.xml): 1375@(18,-46) rel frame2; 1224@(217.1,-8) rel 1375
@@ -1160,6 +1164,10 @@ impl Renderer {
             Panel::MoreOptions => {
                 fb.blit_frame_bg(pack, 6);
                 self.render_more_options(sim, fb, zones);
+            }
+            Panel::Compare => {
+                fb.blit_frame_bg(pack, 6);
+                self.render_compare(sim, fb, zones);
             }
             Panel::AscendNag => {
                 fb.blit_frame_bg(pack, 13);
@@ -2959,6 +2967,116 @@ impl Renderer {
             UiAction::OpenPanel(Panel::MoreOptions),
             "transfer-back",
         );
+    }
+
+    /// Import compare dialog (BTD6/Steam cloud-conflict style): the
+    /// current save and the incoming one side by side, each card
+    /// showing its date and key stats, the newer one tagged LATEST.
+    /// The player must press Use on exactly one card (no dismiss).
+    fn render_compare(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
+        fb.fill_rect(0, 0, 640, 300, WHITE);
+        self.draw_text_bold(fb, 24, 12, 20.0, BLACK, "CHOOSE A SAVE");
+        let Some(pending) = &sim.pending_import else {
+            return;
+        };
+        let cur = &sim.save;
+        let inc = &pending.incoming;
+        let now = hs_core::save::wall_now_ms();
+        let newer = hs_core::latest_side(cur.saved_at_ms, inc.saved_at_ms);
+        let titles = ["THIS DEVICE".to_string(), sim.pending_import_source.clone()];
+        let saves = [cur, inc];
+        let actions = [UiAction::KeepCurrentSave, UiAction::UseIncomingSave];
+        for i in 0..2 {
+            let s = saves[i];
+            let x = 16.0 + i as f32 * 308.0;
+            let y = 44.0;
+            let (w, h) = (300.0, 190.0);
+            let border = if newer == Some(i) {
+                [255, 200, 0, 255]
+            } else {
+                [40, 70, 110, 255]
+            };
+            fb.stroke_fill_rect(
+                x,
+                y,
+                w,
+                h,
+                if newer == Some(i) { 4.0 } else { 2.0 },
+                border,
+                [220, 235, 250, 255],
+            );
+            self.draw_text_bold(
+                fb,
+                (x + 10.0) as i32,
+                (y + 8.0) as i32,
+                14.0,
+                BLACK,
+                &titles[i],
+            );
+            fb.pill(x + 8.0, y + 28.0, w - 16.0, 22.0, 8.0, [30, 60, 110, 255]);
+            self.draw_text(
+                fb,
+                (x + 14.0) as i32,
+                (y + 33.0) as i32,
+                12.0,
+                [255, 255, 255],
+                &format!("Saved {}", hs_core::save_age_text(s.saved_at_ms, now)),
+            );
+            // Absolute date only when it adds information (the age text
+            // falls back to the absolute date itself when very old).
+            let age = hs_core::save_age_text(s.saved_at_ms, now);
+            let date = hs_core::save_date_text(s.saved_at_ms);
+            if age != date {
+                self.draw_text(
+                    fb,
+                    (x + 14.0) as i32,
+                    (y + 54.0) as i32,
+                    11.0,
+                    [60, 60, 60],
+                    &date,
+                );
+            }
+            self.draw_text_bold(
+                fb,
+                (x + 10.0) as i32,
+                (y + 70.0) as i32,
+                13.0,
+                BLACK,
+                &hs_core::save_summary_text(s),
+            );
+            self.draw_text(
+                fb,
+                (x + 10.0) as i32,
+                (y + 90.0) as i32,
+                12.0,
+                [60, 60, 60],
+                &format!("{} total score", s.totalscore),
+            );
+            if newer == Some(i) {
+                fb.fill_rect(
+                    (x + 190.0) as i32,
+                    (y + h - 2.0) as i32,
+                    110,
+                    16,
+                    [255, 200, 0, 255],
+                );
+                self.draw_text_bold(
+                    fb,
+                    (x + 196.0) as i32,
+                    (y + h + 1.0) as i32,
+                    11.0,
+                    [160, 40, 0],
+                    "LATEST SAVE",
+                );
+            }
+            // Center the auto-sized button within the card; the old
+            // fixed x+100 left edge assumed a 100px-wide button.
+            let by = y + h - 42.0;
+            let bw0 = (self.text_width_bold(19.0, "USE") + 16.0).ceil();
+            let bx = x + (w - bw0) / 2.0;
+            let (bw, bh) = self.draw_game_button(fb, bx, by, "Use", [0, 170, 0]);
+            Self::zone(zones, bx, by, bw, bh, actions[i].clone(), "compare");
+        }
     }
 
     fn render_ascend_nag(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
@@ -4824,6 +4942,20 @@ pub fn apply_action(
             // hs-app/hs-web intercept these before apply_action. Reaching
             // here means the shell declined - show a neutral status.
             sim.transfer_msg = "Transfer unavailable on this platform.".to_string();
+        }
+        UiAction::KeepCurrentSave => {
+            sim.decline_pending_import();
+            if sim.pending_import.is_none() {
+                *panel = Panel::Transfer;
+            }
+            *dirty = true;
+        }
+        UiAction::UseIncomingSave => {
+            // The shell persists the result: it sees the import applied
+            // here and stores the save (same as any other import).
+            sim.accept_pending_import();
+            *panel = Panel::Transfer;
+            *dirty = true;
         }
         UiAction::SecretBadges => {
             *panel = Panel::SecretBadges;
@@ -7065,5 +7197,41 @@ mod tests {
         assert_eq!(fmt_as2f(8330.0 / 100.0), "83.3");
         assert_eq!(fmt_as2f(1.0 / 100.0), "0.01");
         assert_eq!(fmt_as2f(10000.0 / 100.0), "100");
+    }
+
+    #[test]
+    fn compare_dialog_no_latest_tag_when_local_date_unknown() {
+        // BTD6/Steam-style conflict chooser: an undated local save
+        // (saved_at_ms = 0, e.g. a fresh or pre-timestamp install) cannot
+        // be proven older than the incoming one, so the dialog must NOT
+        // stamp a yellow LATEST tag on either card. The player still has
+        // to pick one of the two USE buttons (no dismiss).
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut sim = Sim::new(hs_core::Save::default());
+        let incoming = hs_core::Save {
+            level: 40.0,
+            mesos: 120_000.0,
+            saved_at_ms: 1_797_547_080_000,
+            ..hs_core::Save::default()
+        };
+        sim.begin_import(incoming, "Google Drive cloud save");
+        let mut fb = Framebuffer::new();
+        let zones = r.render(&sim, &pack, Panel::Compare, 0, &mut fb);
+        assert_eq!(
+            zones.iter().filter(|z| z.label == "compare").count(),
+            2,
+            "both cards must offer a choice"
+        );
+        assert!(zones.iter().any(|z| z.action == UiAction::KeepCurrentSave));
+        assert!(zones.iter().any(|z| z.action == UiAction::UseIncomingSave));
+        let has_yellow_tag = fb
+            .pixels
+            .chunks_exact(4)
+            .any(|px| px[0] == 255 && px[1] == 200 && px[2] == 0);
+        assert!(
+            !has_yellow_tag,
+            "unknown local date must not produce a LATEST SAVE border/tag"
+        );
     }
 }

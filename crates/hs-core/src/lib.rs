@@ -23,8 +23,9 @@ pub use save::{
     wall_now_ms, Save, Val, RES_1X, RES_2X, RES_DYNAMIC,
 };
 pub use sim::{
-    as_round, Arrow, DmgNum, Monster, Phase, PickIcon, Results, Sim, GRAVITY, GROUND_Y, HUNTER_X,
-    HUNTER_Y, STAGE_H, STAGE_W,
+    as_round, latest_side, save_age_text, save_date_text, save_summary_text, Arrow, DmgNum,
+    Monster, PendingImport, Phase, PickIcon, Results, Sim, GRAVITY, GROUND_Y, HUNTER_X, HUNTER_Y,
+    STAGE_H, STAGE_W,
 };
 
 /// Port of AS2 `apply_commas` (frame_1 helper): joins digit groups with commas.

@@ -9,6 +9,20 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
+## [1.3.0] — 2026-12-18
+
+### Added
+
+- **Save compare-and-choose dialog** before any imported, file, code, or Google Drive save overwrites the current game (Bloons TD 6 / Steam cloud-conflict style), on desktop and web. Clipboard code, file import, and cloud download all route through it.
+  - Two cards, **this device** vs the import source, show level, mesos, missions, total score, a relative save age, and the absolute UTC date.
+  - The provably newer save gets a yellow **LATEST SAVE** border and tag; the player must explicitly choose **Keep current** or **Use incoming** — the dialog cannot be dismissed with Esc or a click outside.
+  - The recommendation is conservative: when either date is unknown or the two dates tie, neither side is tagged, so an old undated save is never falsely called newer.
+- **Save timestamps**: every local save now records when it was written (native and browser); older desktop saves without a timestamp fall back to the file's modified time, and the web build reads the browser clock. These dates power the compare cards and the newer-side detection.
+
+### Fixed
+
+- The compare dialog's green **Use** buttons are centered within their cards instead of sitting left of center.
+
 ## [1.2.0] — 2026-12-17
 
 ### Fixed
