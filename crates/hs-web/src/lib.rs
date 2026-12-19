@@ -52,6 +52,10 @@ struct State {
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
     cloud_upload_code: Option<String>,
+    // 1.4.1: last live (devicePixelRatio, visualViewport.scale, inner_w,
+    // inner_h); the rAF poll re-fits on zoom/DSF-only changes that fire no
+    // resize/ResizeObserver event (Chromium). None = baseline not sampled.
+    pres_sig: Option<(f64, f64, f64, f64)>,
 }
 
 /// Monotonic ms clock for HS_PROFILE timing. std::time::Instant panics on
@@ -1311,14 +1315,26 @@ impl State {
             self.apply_res_mode();
         }
     }
-    /// Size the canvas DISPLAY (CSS) to the saved resolution mode.
-    /// The backing store ALWAYS stays W x H: blit() putImageData's the
-    /// 640x300 framebuffer at the origin, so changing canvas.width
-    /// would crop/scale the upload. Fixed 1x/2x display at exactly
-    /// N*640 x N*300 CSS px (clamped to the window box, aspect kept);
-    /// Dynamic fits the window. Input mapping uses the same fit.
+    /// Size the canvas DISPLAY (CSS) to the saved resolution mode, live
+    /// at any browser zoom / display scale. The backing store ALWAYS
+    /// stays W x H: blit() putImageData's the 640x300 framebuffer at the
+    /// origin, so changing canvas.width would crop/scale the upload.
+    ///
+    /// Dynamic (factor 0) is the fractional letterbox fill of the CSS
+    /// content box; the browser's own zoom/DPR scaling makes its painted
+    /// physical size zoom-invariant (content_css * (dpr*vv) is the
+    /// physical viewport). Fixed 1x/2x use monkeystory's physical-target
+    /// model: the nominal size is factor*stage in DEVICE px, clamped
+    /// (shrink only, aspect kept) to the physical content box, then
+    /// converted back through the live divisor k = devicePixelRatio *
+    /// visualViewport.scale. That /k is what the old fixed CSS-px nominal
+    /// lacked: at low zoom k<1 inflates the CSS size so the painted
+    /// physical size does not shrink with the page, and at high zoom /
+    /// DSF-only changes the uniform clamp + per-frame poll keep it fitted
+    /// and centered. Pointer mapping still goes through the displayed
+    /// rect (fetch_rect / letterbox).
     fn apply_res_mode(&mut self) {
-        let f = hs_core::res_scale_factor(self.sim.save.res_scale);
+        let factor = hs_core::res_scale_factor(self.sim.save.res_scale);
         let win = web_sys::window().unwrap();
         let vw = win
             .inner_width()
@@ -1330,7 +1346,46 @@ impl State {
             .ok()
             .and_then(|v| v.as_f64())
             .unwrap_or(450.0);
-        let (dw, dh) = hs_render::css_fit_size(vw.max(1.0) - 32.0, vh.max(1.0) - 64.0, f);
+        // Live CSS->device scale. Chromium folds page zoom into
+        // devicePixelRatio and leaves visualViewport.scale at 1;
+        // Safari-style percent/pinch zoom rides visualViewport.scale
+        // while DPR stays at the display scale. k is the zoom/DPI
+        // divisor (monkeystory fitCanvas).
+        let dpr = win.device_pixel_ratio().max(0.0001);
+        let vv_scale = win
+            .visual_viewport()
+            .map(|vv| vv.scale())
+            .unwrap_or(1.0)
+            .max(0.0001);
+        let k = dpr * vv_scale;
+        // Layout content box in CSS px: .wrap padding 16*2, plus the
+        // in-flow note/gap/padding vertical budget.
+        let avail_w = (vw - 32.0).max(1.0);
+        let avail_h = (vh - 64.0).max(1.0);
+        let (dw, dh) = if factor == 0 {
+            // Dynamic: fractional letterbox fill. avail_css * k is the
+            // physical box, so the browser zoom/DPR paint is invariant.
+            hs_render::css_fit_size(avail_w, avail_h, 0)
+        } else {
+            // Fixed 1x/2x: nominal PHYSICAL device size, a uniform
+            // aspect-preserved shrink clamp to the physical box, then
+            // physical -> CSS through k so page zoom never changes the
+            // painted physical size (only the CSS px inverse-scale).
+            let bw = W as f64;
+            let bh = H as f64;
+            let box_w = avail_w * k;
+            let box_h = avail_h * k;
+            let mut pw = bw * (factor as f64);
+            let mut ph = bh * (factor as f64);
+            let s = if pw > box_w || ph > box_h {
+                (box_w / pw).min(box_h / ph).clamp(0.0001, 1.0)
+            } else {
+                1.0
+            };
+            pw = (pw * s).floor().max(1.0);
+            ph = (ph * s).floor().max(1.0);
+            ((pw / k).round().max(1.0), (ph / k).round().max(1.0))
+        };
         let el: web_sys::Element = self.canvas.clone().into();
         if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
             let _ = html.style().set_property("width", &format!("{dw:.0}px"));
@@ -1472,6 +1527,40 @@ impl State {
         self.scene_dirty = true;
         self.full_upload = true;
     }
+    /// Browser page zoom / visual-viewport scale can change DPR without any
+    /// resize or ResizeObserver event (Chromium fires none for DSF-only
+    /// changes; at 30%/110%+ the inline CSS size and cached pointer rect go
+    /// stale). Poll the live metrics each rAF and, on any change, re-run the
+    /// full presentation fit: apply_res_mode handles Dynamic and fixed
+    /// 1x/2x with the live dpr*vv physical/k divisor and already invalidates
+    /// the pointer rect. The first sample only records the baseline; the
+    /// boot fit in start() sized the canvas. Mirrors monkeystory fitCanvas's
+    /// per-frame dpr/vv/viewport/mode re-check; HunterStory keeps its
+    /// flexbox + letterbox centering and Rust pointer mapping, so no
+    /// absolute/translate stage transform is ported.
+    fn poll_presentation(&mut self) {
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let dpr = win.device_pixel_ratio();
+        let vv_scale = win.visual_viewport().map(|vv| vv.scale()).unwrap_or(1.0);
+        let iw = win
+            .inner_width()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let ih = win
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let sig = (dpr, vv_scale, iw, ih);
+        let changed = self.pres_sig.is_some_and(|old| old != sig);
+        self.pres_sig = Some(sig);
+        if changed {
+            self.apply_res_mode();
+        }
+    }
 }
 
 type RafClosure = Closure<dyn FnMut(f64)>;
@@ -1524,6 +1613,7 @@ pub fn start() {
         canvas: canvas.clone(),
         ctx,
         cloud_upload_code: None,
+        pres_sig: None,
     }));
     STATE_KEY.with(|c| *c.borrow_mut() = Some(state.clone()));
     // Resolution mode from the save (1x/2x exact px; Dynamic = fit
@@ -1732,18 +1822,16 @@ pub fn start() {
             .unwrap();
         f.forget();
     }
-    // Dynamic mode: observe the canvas box; on window-driven size
-    // changes re-fit the CSS display size (fixed modes keep their
-    // exact N*640xN*300 display size, clamped by the CSS max rules).
+    // Observe the canvas box: window/zoom-driven layout changes re-run the
+    // full presentation fit in EVERY mode. apply_res_mode does the Dynamic
+    // letterbox and the fixed 1x/2x physical/k clamp and already invalidates
+    // the pointer rect. The rAF poll covers DSF/page-zoom-only changes that
+    // fire no ResizeObserver event; this covers ordinary layout resizes.
     {
         let st = state.clone();
         let cb = Closure::wrap(Box::new(move |_entries: js_sys::Array| {
             let mut s = st.borrow_mut();
-            if hs_core::res_scale_factor(s.sim.save.res_scale) == 0 {
-                s.apply_res_mode();
-            } else {
-                s.invalidate_rect();
-            }
+            s.apply_res_mode();
         }) as Box<dyn FnMut(js_sys::Array)>);
         let obs = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()).unwrap();
         let el: web_sys::Element = state.borrow().canvas.clone().into();
@@ -1751,20 +1839,30 @@ pub fn start() {
         cb.forget();
         std::mem::forget(obs);
     }
-    // cont686 H17: canvas rect cache invalidation on resize/scroll
-    for evname in ["resize", "scroll"] {
+    // cont686 H17: window resize re-fits the presentation in all modes;
+    // scroll only shifts the canvas rect, so it invalidates the cached
+    // pointer mapping without a size re-fit / full re-upload.
+    {
         let st = state.clone();
         let f = Closure::wrap(Box::new(move |_e: web_sys::Event| {
             let mut s = st.borrow_mut();
-            if hs_core::res_scale_factor(s.sim.save.res_scale) == 0 {
-                s.apply_res_mode();
-            } else {
-                s.invalidate_rect();
-            }
+            s.apply_res_mode();
         }) as Box<dyn FnMut(web_sys::Event)>);
         web_sys::window()
             .unwrap()
-            .add_event_listener_with_callback(evname, f.as_ref().unchecked_ref())
+            .add_event_listener_with_callback("resize", f.as_ref().unchecked_ref())
+            .unwrap();
+        f.forget();
+    }
+    {
+        let st = state.clone();
+        let f = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+            let mut s = st.borrow_mut();
+            s.invalidate_rect();
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        web_sys::window()
+            .unwrap()
+            .add_event_listener_with_callback("scroll", f.as_ref().unchecked_ref())
             .unwrap();
         f.forget();
     }
@@ -1804,6 +1902,7 @@ pub fn start() {
         let loop_fn = Closure::wrap(Box::new(move |ts: f64| {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut s = st.borrow_mut();
+                s.poll_presentation();
                 if s.last == 0.0 {
                     s.last = ts;
                 }
