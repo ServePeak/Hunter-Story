@@ -9,6 +9,12 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
+## [1.4.1] — 2026-12-19
+
+### Fixed
+
+- **Web canvas resolution now tracks browser zoom, display scaling, and viewport changes live in every mode** (1x, 2x, and Dynamic). A per-frame presentation poll plus resize/viewport observers detect zoom, DPR, and visual-viewport changes and re-run the fit for all modes; fixed 1x/2x canvases no longer keep their old size after a zoom. Sizing is computed in physical device pixels (`devicePixelRatio × visualViewport.scale`), uniformly clamped to the available box while preserving aspect ratio, and converted back through the zoom factor, so the picture stays correctly scaled, centered, and click-aligned at every zoom (30% through 110%+) and when cycling resolution modes. The competing CSS `max-width`/`max-height` clamps that could distort the picture at extreme zoom were removed.
+
 ## [1.4.0] — 2026-12-18
 
 ### Added
