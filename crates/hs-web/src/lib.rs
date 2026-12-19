@@ -52,6 +52,10 @@ struct State {
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
     cloud_upload_code: Option<String>,
+    // 1.4.1: last live (devicePixelRatio, visualViewport.scale, inner_w,
+    // inner_h); the rAF poll re-fits on zoom/DSF-only changes that fire no
+    // resize/ResizeObserver event (Chromium). None = baseline not sampled.
+    pres_sig: Option<(f64, f64, f64, f64)>,
 }
 
 /// Monotonic ms clock for HS_PROFILE timing. std::time::Instant panics on
@@ -1472,6 +1476,43 @@ impl State {
         self.scene_dirty = true;
         self.full_upload = true;
     }
+    /// Browser page zoom / visual-viewport scale can change DPR without any
+    /// resize or ResizeObserver event (Chromium fires none for DSF-only
+    /// changes; at 30%/110%+ the inline CSS size and cached pointer rect go
+    /// stale). Poll the live metrics each rAF and run the same presentation
+    /// invalidation as the window resize/ResizeObserver listeners. The first
+    /// sample only records the baseline (apply_res_mode ran at boot). This is
+    /// the HunterStory adaptation of monkeystory's fitCanvas DPR*vv-scale
+    /// poll; HunterStory sizes end-to-end in CSS px, so no physical/k divisor
+    /// or absolute-centering transform is needed (flexbox + letterbox center).
+    fn poll_presentation(&mut self) {
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let dpr = win.device_pixel_ratio();
+        let vv_scale = win.visual_viewport().map(|vv| vv.scale()).unwrap_or(1.0);
+        let iw = win
+            .inner_width()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let ih = win
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let sig = (dpr, vv_scale, iw, ih);
+        let changed = self.pres_sig.is_some_and(|old| old != sig);
+        self.pres_sig = Some(sig);
+        if !changed {
+            return;
+        }
+        if hs_core::res_scale_factor(self.sim.save.res_scale) == 0 {
+            self.apply_res_mode();
+        } else {
+            self.invalidate_rect();
+        }
+    }
 }
 
 type RafClosure = Closure<dyn FnMut(f64)>;
@@ -1524,6 +1565,7 @@ pub fn start() {
         canvas: canvas.clone(),
         ctx,
         cloud_upload_code: None,
+        pres_sig: None,
     }));
     STATE_KEY.with(|c| *c.borrow_mut() = Some(state.clone()));
     // Resolution mode from the save (1x/2x exact px; Dynamic = fit
@@ -1804,6 +1846,7 @@ pub fn start() {
         let loop_fn = Closure::wrap(Box::new(move |ts: f64| {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut s = st.borrow_mut();
+                s.poll_presentation();
                 if s.last == 0.0 {
                     s.last = ts;
                 }
