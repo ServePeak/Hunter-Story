@@ -11,7 +11,7 @@ use hs_core::cloud::{
     drive_list_url, drive_upload_url, is_sign_in_cancel, url_encode, DRIVE_SCOPE,
     SIGN_IN_CANCELLED,
 };
-use hs_core::{Phase, Save, Sim};
+use hs_core::{Phase, Save, Sim, SlotBank, SlotChoice, SlotFlow};
 use hs_render::{hit_test, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
 use std::sync::Arc;
 use std::time::Instant;
@@ -97,43 +97,51 @@ fn resolve_save_path_with(mobile_dir: Option<&std::path::Path>) -> std::path::Pa
     std::path::PathBuf::from("hunterstory_save.json")
 }
 
-fn load_save() -> Save {
+fn load_bank() -> SlotBank {
     let path = save_path();
-    let mut save = match std::fs::read_to_string(&path) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-        Err(_) => Save::default(),
-    };
-    // Saves written before timestamps existed deserialize to 0. The
-    // file's own modification time is the local save's last-write time
-    // (Steam-style), so the compare dialog can still date this device
-    // and tell whether an imported/cloud save is actually newer.
-    if save.saved_at_ms == 0 {
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if let Ok(mt) = meta.modified() {
-                if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
-                    save.saved_at_ms = dur.as_millis() as u64;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut bank = SlotBank::from_json(&text);
+    // Saves written before timestamps existed deserialize to 0. The file's
+    // own modification time is the local save's last-write time
+    // (Steam-style), so the compare dialog can still date this device and
+    // tell whether an imported/cloud save is actually newer. Backfill the
+    // active slot (legacy installs have their single save in slot 1).
+    let active = bank.active as usize;
+    if let Some(slot) = bank.slots.get_mut(active).and_then(|o| o.as_mut()) {
+        if slot.saved_at_ms == 0 {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if let Ok(mt) = meta.modified() {
+                    if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
+                        slot.saved_at_ms = dur.as_millis() as u64;
+                    }
                 }
             }
         }
     }
-    save
+    bank
 }
+
 fn store_save(sim: &mut Sim) {
-    // Persist time = last local write; the compare dialog uses it to
-    // date "this device" and detect the newer side. now==0 only before
-    // the wasm clock boots; never overwrite a real stamp with it.
+    // Persist time = last local write; the compare dialog uses it to date
+    // "this device" and detect the newer side. now==0 only before the wasm
+    // clock boots; never overwrite a real stamp with it.
     let now = hs_core::save::wall_now_ms();
     if now > 0 {
         sim.save.saved_at_ms = now;
     }
-    if let Ok(s) = serde_json::to_string(&sim.save) {
-        let path = save_path();
-        // Atomic replace: a crash mid-write must not corrupt the previous save
-        // (SWF Flush writes .sol atomically-ish; direct truncation could lose progress).
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &s).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    // The running save lives in the active slot; sync it into the bank, then
+    // persist all three slots + active index atomically.
+    sim.sync_active_to_bank();
+    let json = sim.slots.to_json();
+    if json.is_empty() {
+        return;
+    }
+    let path = save_path();
+    // Atomic replace: a crash mid-write must not corrupt the previous save
+    // (SWF Flush writes .sol atomically-ish; direct truncation could lose progress).
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
     }
 }
 /// HS_PROFILE=1 timing accumulators (cont686 H1 harness): rolling 1s log of
@@ -1829,30 +1837,16 @@ impl App {
     fn transfer(&mut self, a: &UiAction) -> bool {
         match a {
             UiAction::ExportCode => {
-                match hs_core::encode_save_code(&self.sim.save) {
-                    Ok(code) => match clipboard_set(&code) {
-                        Ok(()) => {
-                            self.sim.transfer_msg = format!(
-                                "Save code copied ({} chars). Paste it anywhere to import.",
-                                code.chars().count()
-                            );
-                        }
-                        Err(e) => {
-                            self.sim.transfer_msg =
-                                format!("Clipboard failed ({e}). Code:\n{code}");
-                        }
-                    },
-                    Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
-                }
+                // Choose which local slot to copy as a save code.
+                self.sim.request_slot(SlotFlow::ExportCode);
+                self.panel = Panel::SlotPicker;
                 self.scene_dirty = true;
                 true
             }
             UiAction::ExportFile => {
-                let json = self.sim.save.export_json();
-                match export_file_dialog(&json) {
-                    Ok(path) => self.sim.transfer_msg = format!("Save exported to {path}"),
-                    Err(e) => self.sim.transfer_msg = format!("Export failed: {e}"),
-                }
+                // Choose which local slot to export as a .json file.
+                self.sim.request_slot(SlotFlow::ExportFile);
+                self.panel = Panel::SlotPicker;
                 self.scene_dirty = true;
                 true
             }
@@ -1889,8 +1883,9 @@ impl App {
                         } else {
                             match hs_core::decode_save_code(&code_text) {
                                 Ok(save) => {
-                                    self.sim.begin_import(save, "Imported save code");
-                                    self.panel = Panel::Compare;
+                                    // Pick the destination slot (compare if occupied).
+                                    self.sim.start_import(save, "Imported save code");
+                                    self.panel = Panel::SlotPicker;
                                 }
                                 Err(e) => {
                                     self.sim.transfer_msg = format!("Import failed: {e}");
@@ -1907,8 +1902,9 @@ impl App {
                 match import_file_dialog() {
                     Ok(text) => match Save::import_json(&text) {
                         Ok(save) => {
-                            self.sim.begin_import(save, "Imported save file");
-                            self.panel = Panel::Compare;
+                            // Pick the destination slot (compare if occupied).
+                            self.sim.start_import(save, "Imported save file");
+                            self.panel = Panel::SlotPicker;
                         }
                         Err(e) => self.sim.transfer_msg = format!("Import failed: {e}"),
                     },
@@ -1918,55 +1914,16 @@ impl App {
                 true
             }
             UiAction::CloudUpload => {
-                // Non-blocking: sign-in wait + HTTP run on a worker
-                // thread (closing the browser tab must never freeze
-                // the game window). See CloudEvent / poll_cloud.
-                // A click while busy cancels the in-flight job and
-                // starts a fresh one: closing the browser tab is
-                // invisible to the loopback listener, so without this
-                // the retry click would be swallowed until the 180 s
-                // timeout ("click lost after closing the tab").
-                if let Some(c) = &self.cloud_cancel {
-                    c.store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.sim.transfer_msg =
-                        "Cancelled previous sign-in; retrying upload...".to_string();
-                    self.cloud_rx = None;
-                    self.cloud_cancel = None;
-                }
-                {
-                    match hs_core::encode_save_code(&self.sim.save) {
-                        Ok(code) => {
-                            let needs_signin = {
-                                let cfg = load_cloud_config();
-                                cfg.access_token.is_empty() && cfg.refresh_token.is_empty()
-                            };
-                            self.sim.transfer_msg = if needs_signin {
-                                "Opening browser for Google sign-in — finish sign-in there, then return. Click the cloud button again to cancel and retry (game stays responsive)."
-                                    .to_string()
-                            } else {
-                                "Uploading to Google Drive...".to_string()
-                            };
-                            let (rx, cancel) = spawn_cloud_worker(move |tx, cancel| {
-                                let mut cfg = load_cloud_config();
-                                if needs_signin {
-                                    let _ = tx.send(CloudEvent::Progress(
-                                        "Waiting for Google sign-in in your browser (click Cloud upload again to cancel and retry)..."
-                                            .to_string(),
-                                    ));
-                                }
-                                let r = drive_cloud_upload(&mut cfg, &code, cancel);
-                                let _ = tx.send(CloudEvent::Uploaded(r));
-                            });
-                            self.cloud_rx = Some(rx);
-                            self.cloud_cancel = Some(cancel);
-                        }
-                        Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
-                    }
-                }
+                // Pick which local slot to back up; the sign-in/upload worker
+                // starts from the PickSlot outcome (so a misclick is cancellable).
+                self.sim.request_slot(SlotFlow::CloudUpload);
+                self.panel = Panel::SlotPicker;
                 self.scene_dirty = true;
                 true
             }
             UiAction::CloudDownload => {
+                // Non-blocking: sign-in wait + HTTP run on a worker thread.
+                // The downloaded code opens the destination-slot picker when done.
                 if let Some(c) = &self.cloud_cancel {
                     c.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.sim.transfer_msg =
@@ -1998,6 +1955,102 @@ impl App {
                     });
                     self.cloud_rx = Some(rx);
                     self.cloud_cancel = Some(cancel);
+                }
+                self.scene_dirty = true;
+                true
+            }
+            UiAction::PickSlot(slot) => {
+                let slot_idx = *slot;
+                let outcome = self.sim.choose_slot(slot_idx);
+                match outcome {
+                    SlotChoice::Compare { .. } => {
+                        // Occupied destination: compare dialog is now pending.
+                        self.panel = Panel::Compare;
+                    }
+                    SlotChoice::Imported { .. } => {
+                        // Incoming written directly into an empty slot.
+                        self.panel = Panel::Transfer;
+                        self.dirty_save = true;
+                        store_save(&mut self.sim);
+                    }
+                    SlotChoice::Switched { .. } => {
+                        // Active slot reloaded in place; persist + refit viewport.
+                        self.panel = Panel::Menu;
+                        self.dirty_save = true;
+                        store_save(&mut self.sim);
+                        self.set_win_size(self.win_size.0, self.win_size.1);
+                        self.full_upload = true;
+                    }
+                    SlotChoice::ExportCode { save, .. } => {
+                        match hs_core::encode_save_code(&save) {
+                            Ok(code) => match clipboard_set(&code) {
+                                Ok(()) => {
+                                    self.sim.transfer_msg = format!(
+                                        "Slot {} code copied ({} chars). Paste it anywhere to import.",
+                                        slot_idx + 1,
+                                        code.chars().count()
+                                    );
+                                }
+                                Err(e) => {
+                                    self.sim.transfer_msg =
+                                        format!("Clipboard failed ({e}). Code:\n{code}");
+                                }
+                            },
+                            Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                        }
+                        self.panel = Panel::Transfer;
+                    }
+                    SlotChoice::ExportFile { save, .. } => {
+                        let json = save.export_json();
+                        match export_file_dialog(&json) {
+                            Ok(path) => {
+                                self.sim.transfer_msg =
+                                    format!("Slot {} exported to {path}", slot_idx + 1);
+                            }
+                            Err(e) => self.sim.transfer_msg = format!("Export failed: {e}"),
+                        }
+                        self.panel = Panel::Transfer;
+                    }
+                    SlotChoice::Upload { save, .. } => {
+                        // Start the Google Drive upload worker for the chosen slot.
+                        if let Some(c) = &self.cloud_cancel {
+                            c.store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.cloud_rx = None;
+                            self.cloud_cancel = None;
+                        }
+                        match hs_core::encode_save_code(&save) {
+                            Ok(code) => {
+                                let needs_signin = {
+                                    let cfg = load_cloud_config();
+                                    cfg.access_token.is_empty() && cfg.refresh_token.is_empty()
+                                };
+                                self.sim.transfer_msg = if needs_signin {
+                                    "Opening browser for Google sign-in — finish sign-in there, then return. Click the cloud button again to cancel and retry (game stays responsive)."
+                                        .to_string()
+                                } else {
+                                    format!("Uploading slot {} to Google Drive...", slot_idx + 1)
+                                };
+                                let (rx, cancel) = spawn_cloud_worker(move |tx, cancel| {
+                                    let mut cfg = load_cloud_config();
+                                    if needs_signin {
+                                        let _ = tx.send(CloudEvent::Progress(
+                                            "Waiting for Google sign-in in your browser (click Cloud upload again to cancel and retry)..."
+                                                .to_string(),
+                                        ));
+                                    }
+                                    let r = drive_cloud_upload(&mut cfg, &code, cancel);
+                                    let _ = tx.send(CloudEvent::Uploaded(r));
+                                });
+                                self.cloud_rx = Some(rx);
+                                self.cloud_cancel = Some(cancel);
+                            }
+                            Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                        }
+                        self.panel = Panel::Transfer;
+                    }
+                    SlotChoice::Invalid => {
+                        // Empty source / bad index: picker stays open; msg set by core.
+                    }
                 }
                 self.scene_dirty = true;
                 true
@@ -2126,8 +2179,8 @@ impl App {
                 Ok(CloudEvent::Downloaded(Ok(code))) => {
                     match hs_core::decode_save_code(&code) {
                         Ok(save) => {
-                            self.sim.begin_import(save, "Google Drive cloud save");
-                            self.panel = Panel::Compare;
+                            self.sim.start_import(save, "Google Drive cloud save");
+                            self.panel = Panel::SlotPicker;
                         }
                         Err(e) => {
                             self.sim.transfer_msg = format!("Cloud import failed: {e}");
@@ -3265,7 +3318,7 @@ fn default_app() -> App {
     let pack = AssetPack::load();
     let renderer = Renderer::new(&pack);
     App {
-        sim: Sim::new(load_save()),
+        sim: Sim::new_with_bank(load_bank(), hs_core::save::wall_now_ms()),
         renderer,
         pack,
         fb: Framebuffer::new(),

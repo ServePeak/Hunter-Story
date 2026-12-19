@@ -11,7 +11,7 @@ use hs_core::cloud::{
     drive_list_url, drive_upload_url, is_sign_in_cancel, url_encode as url_encode_form,
     DRIVE_SCOPE, SIGN_IN_CANCELLED,
 };
-use hs_core::{Phase, Save, Sim};
+use hs_core::{Phase, Save, Sim, SlotBank, SlotChoice, SlotFlow};
 use hs_render::{hit_test, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -51,6 +51,7 @@ struct State {
     prof: Prof,
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
+    cloud_upload_code: Option<String>,
 }
 
 /// Monotonic ms clock for HS_PROFILE timing. std::time::Instant panics on
@@ -694,8 +695,8 @@ fn read_selected_file(state: Rc<RefCell<State>>) {
                 let mut s = st3.borrow_mut();
                 match Save::import_json(&text) {
                     Ok(save) => {
-                        s.sim.begin_import(save, "Imported save file");
-                        s.panel = Panel::Compare;
+                        s.sim.start_import(save, "Imported save file");
+                        s.panel = Panel::SlotPicker;
                     }
                     Err(e) => s.sim.transfer_msg = format!("Import failed: {e}"),
                 }
@@ -715,50 +716,111 @@ impl State {
     fn transfer(&mut self, a: &UiAction) -> bool {
         match a {
             UiAction::ExportCode => {
-                match hs_core::encode_save_code(&self.sim.save) {
-                    Ok(code) => {
-                        self.sim.transfer_msg = match clipboard_write(&code) {
-                            Ok(()) => format!(
-                                "Save code copied ({} chars). Paste to import.",
-                                code.chars().count()
-                            ),
-                            Err(e) => format!("Copy failed ({e}). Code:\n{code}"),
-                        };
-                    }
-                    Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
-                }
+                // Choose which local slot to copy as a save code.
+                self.sim.request_slot(SlotFlow::ExportCode);
+                self.panel = Panel::SlotPicker;
                 self.scene_dirty = true;
                 true
             }
             UiAction::ExportFile => {
-                let json = self.sim.save.export_json();
-                self.sim.transfer_msg = match file_download("hunterstory_save.json", &json) {
-                    Ok(()) => "Save exported (hunterstory_save.json download).".to_string(),
-                    Err(e) => format!("Export failed: {e}"),
-                };
+                // Choose which local slot to export as a .json file.
+                self.sim.request_slot(SlotFlow::ExportFile);
+                self.panel = Panel::SlotPicker;
                 self.scene_dirty = true;
                 true
             }
             UiAction::ImportCode => {
+                // Clipboard read is async; the decoded code opens the
+                // destination-slot picker in the import_code_text callback.
                 self.sim.transfer_msg = "Reading clipboard...".to_string();
                 self.scene_dirty = true;
                 self.import_code_async();
                 true
             }
             UiAction::ImportFile => {
+                // File pick + async read; on load it starts the destination picker.
                 self.pick_file_and_import();
                 true
             }
             UiAction::CloudUpload => {
-                self.sim.transfer_msg = "Uploading to Google Drive...".to_string();
+                // Pick which local slot to back up; the upload starts from
+                // the PickSlot outcome (stashed code drives the fetch chain).
+                self.sim.request_slot(SlotFlow::CloudUpload);
+                self.panel = Panel::SlotPicker;
                 self.scene_dirty = true;
-                self.cloud_upload_async();
                 true
             }
             UiAction::CloudDownload => {
+                // Fetch worker; the downloaded code opens the destination picker.
                 self.sim.transfer_msg = "Downloading from Google Drive...".to_string();
                 self.scene_dirty = true;
                 self.cloud_download_async();
+                true
+            }
+            UiAction::PickSlot(slot) => {
+                let slot_idx = *slot;
+                let outcome = self.sim.choose_slot(slot_idx);
+                match outcome {
+                    SlotChoice::Compare { .. } => {
+                        // Occupied destination: compare dialog is now pending.
+                        self.panel = Panel::Compare;
+                    }
+                    SlotChoice::Imported { .. } => {
+                        self.panel = Panel::Transfer;
+                        self.dirty = true;
+                        store_save(&mut self.sim);
+                    }
+                    SlotChoice::Switched { .. } => {
+                        self.panel = Panel::Menu;
+                        self.dirty = true;
+                        store_save(&mut self.sim);
+                        self.apply_res_mode();
+                    }
+                    SlotChoice::ExportCode { save, .. } => {
+                        match hs_core::encode_save_code(&save) {
+                            Ok(code) => {
+                                self.sim.transfer_msg = match clipboard_write(&code) {
+                                    Ok(()) => format!(
+                                        "Slot {} code copied ({} chars). Paste to import.",
+                                        slot_idx + 1,
+                                        code.chars().count()
+                                    ),
+                                    Err(e) => format!("Copy failed ({e}). Code:\n{code}"),
+                                };
+                            }
+                            Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                        }
+                        self.panel = Panel::Transfer;
+                    }
+                    SlotChoice::ExportFile { save, .. } => {
+                        let json = save.export_json();
+                        self.sim.transfer_msg = match file_download("hunterstory_save.json", &json)
+                        {
+                            Ok(()) => format!(
+                                "Slot {} exported (hunterstory_save.json download).",
+                                slot_idx + 1
+                            ),
+                            Err(e) => format!("Export failed: {e}"),
+                        };
+                        self.panel = Panel::Transfer;
+                    }
+                    SlotChoice::Upload { save, .. } => {
+                        // Stash the chosen slot's code; the existing Drive
+                        // sign-in/fetch chain uploads it (drive_with_access_token).
+                        match hs_core::encode_save_code(&save) {
+                            Ok(code) => {
+                                self.cloud_upload_code = Some(code);
+                                self.panel = Panel::Transfer;
+                                self.cloud_upload_async();
+                            }
+                            Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                        }
+                    }
+                    SlotChoice::Invalid => {
+                        // Empty source / bad index: picker stays; msg set by core.
+                    }
+                }
+                self.scene_dirty = true;
                 true
             }
             _ => false,
@@ -861,8 +923,8 @@ impl State {
         } else {
             match hs_core::decode_save_code(&code_text) {
                 Ok(save) => {
-                    self.sim.begin_import(save, source);
-                    self.panel = Panel::Compare;
+                    self.sim.start_import(save, source);
+                    self.panel = Panel::SlotPicker;
                 }
                 Err(e) => self.sim.transfer_msg = format!("Import failed: {e}"),
             }
@@ -1086,13 +1148,20 @@ impl State {
             Some(st) => st,
             None => return,
         };
+        let stashed = self.cloud_upload_code.take();
         let code = if upload {
-            match hs_core::encode_save_code(&self.sim.save) {
-                Ok(c) => c,
-                Err(e) => {
-                    self.sim.transfer_msg = format!("Encode failed: {e}");
-                    self.scene_dirty = true;
-                    return;
+            // Prefer the slot chosen in the upload picker (stashed by the
+            // PickSlot outcome); fall back to the active save for safety.
+            if let Some(c) = stashed {
+                c
+            } else {
+                match hs_core::encode_save_code(&self.sim.save) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.sim.transfer_msg = format!("Encode failed: {e}");
+                        self.scene_dirty = true;
+                        return;
+                    }
                 }
             }
         } else {
@@ -1186,30 +1255,34 @@ impl State {
     }
 }
 
-fn load_save() -> Save {
+fn load_bank() -> SlotBank {
     let win = web_sys::window().unwrap();
     if let Some(storage) = win.local_storage().ok().flatten() {
         if let Ok(Some(s)) = storage.get_item(SAVE_KEY) {
-            if let Ok(v) = serde_json::from_str(&s) {
-                return v;
-            }
+            // from_json migrates a legacy single-save blob into slot 1.
+            return SlotBank::from_json(&s);
         }
     }
-    Save::default()
+    SlotBank::default()
 }
 fn store_save(sim: &mut Sim) {
-    // Persist time = last local write; dates the "this device" compare
-    // card and drives newer-side detection. The wasm clock is fed from
-    // Date.now() each frame; 0 before boot must not erase a real stamp.
+    // Persist time = last local write; dates the compare/slot cards and
+    // drives newer-side detection. The wasm clock is fed from Date.now()
+    // each frame; 0 before boot must not erase a real stamp.
     let now = hs_core::save::wall_now_ms();
     if now > 0 {
         sim.save.saved_at_ms = now;
     }
+    // The running save lives in the active slot; sync into the bank, then
+    // persist all three slots + active index under the existing key.
+    sim.sync_active_to_bank();
+    let json = sim.slots.to_json();
+    if json.is_empty() {
+        return;
+    }
     let win = web_sys::window().unwrap();
     if let Some(storage) = win.local_storage().ok().flatten() {
-        if let Ok(s) = serde_json::to_string(&sim.save) {
-            let _ = storage.set_item(SAVE_KEY, &s);
-        }
+        let _ = storage.set_item(SAVE_KEY, &json);
     }
 }
 
@@ -1423,7 +1496,7 @@ pub fn start() {
     let pack = AssetPack::load();
     let renderer = Renderer::new(&pack);
     let state = Rc::new(RefCell::new(State {
-        sim: Sim::new_with_now(load_save(), wall_now_ms_js()),
+        sim: Sim::new_with_bank(load_bank(), wall_now_ms_js()),
         renderer,
         pack,
         fb: Framebuffer::new(),
@@ -1450,6 +1523,7 @@ pub fn start() {
         prof: Prof::new(),
         canvas: canvas.clone(),
         ctx,
+        cloud_upload_code: None,
     }));
     STATE_KEY.with(|c| *c.borrow_mut() = Some(state.clone()));
     // Resolution mode from the save (1x/2x exact px; Dynamic = fit

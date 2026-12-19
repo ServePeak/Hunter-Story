@@ -20,12 +20,12 @@ pub use data::{
 pub use data_generated::{BADGES, MISSIONS, WEAPONS};
 pub use save::{
     decode_save_code, encode_save_code, normalise_res_scale, res_scale_factor, res_scale_name,
-    wall_now_ms, Save, Val, RES_1X, RES_2X, RES_DYNAMIC,
+    wall_now_ms, Save, SlotBank, Val, RES_1X, RES_2X, RES_DYNAMIC, SLOT_COUNT,
 };
 pub use sim::{
     as_round, latest_side, save_age_text, save_date_text, save_summary_text, Arrow, DmgNum,
-    Monster, PendingImport, Phase, PickIcon, Results, Sim, GRAVITY, GROUND_Y, HUNTER_X, HUNTER_Y,
-    STAGE_H, STAGE_W,
+    Monster, PendingImport, Phase, PickIcon, Results, Sim, SlotChoice, SlotFlow, SlotPicker,
+    GRAVITY, GROUND_Y, HUNTER_X, HUNTER_Y, STAGE_H, STAGE_W,
 };
 
 /// Port of AS2 `apply_commas` (frame_1 helper): joins digit groups with commas.

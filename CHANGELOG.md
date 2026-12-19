@@ -9,6 +9,19 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
+## [1.4.0] — 2026-12-18
+
+### Added
+
+- **Three local save slots** with a card-style chooser (Bloons TD 6 / Steam cloud style), on desktop and web. Pick an occupied slot to **Load**, or an empty one to start a **New game**; the active slot is marked, and each card shows level, mesos, missions, total score, save age, and the save time. Every slot keeps its own game save and timestamp, persisted on both desktop and web.
+- **Slot-targeted save transfer**: importing a code/file or downloading from Google Drive asks which slot to write to (**Import here** on an empty slot, **Use slot** on an occupied one), while exporting a code/file or backing up to the cloud asks which slot to read from (**Export** / **Back up**). Empty source slots are not selectable. The 1.3.0 compare-and-choose dialog still guards any incoming save that conflicts with an occupied destination.
+
+### Fixed
+
+- Chooser action buttons no longer cross the card border: wide labels (**New game**, **Import here**) are measured and right-aligned inside the card, **Load** and **New game** share one left edge, and the width math lives in one `game_button_width` helper.
+- Replaced glyphs the embedded subset font lacks (middle-dot and bullet separators) with supported characters, removing the tofu squares between level, mesos, and missions and in the compare/active-slot labels.
+- The chooser title aligns to the slot card's left edge, and **Cancel** is right-aligned within the card instead of running past the canvas edge.
+
 ## [1.3.0] — 2026-12-18
 
 ### Added
