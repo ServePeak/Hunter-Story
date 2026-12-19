@@ -265,6 +265,7 @@ impl FontSlot {
 struct PlacedGlyph {
     slot: FontSlot,
     gid: ab_glyph::GlyphId,
+    ch: char,
     caret_x: f32,
     baseline_y: f32,
 }
@@ -584,6 +585,7 @@ impl Renderer {
             glyphs.push(PlacedGlyph {
                 slot: outline_slot,
                 gid: outline_gid,
+                ch,
                 caret_x,
                 baseline_y,
             });
@@ -609,6 +611,7 @@ impl Renderer {
                 .map(|p| GlyphCmd {
                     slot: p.slot.index() as u8,
                     gid: p.gid.0,
+                    ch: p.ch as u32,
                     x: p.caret_x,
                     y: p.baseline_y,
                 })

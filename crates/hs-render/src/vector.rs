@@ -19,6 +19,8 @@ pub struct GlyphCmd {
     pub slot: u8,
     /// ab_glyph glyph id (`GlyphId.0`).
     pub gid: u16,
+    /// Source Unicode codepoint for `fillText` replay; `gid` drives outline/cache paths.
+    pub ch: u32,
     /// Pen origin (left edge, baseline y) in stage px.
     pub x: f32,
     pub y: f32,
