@@ -15,7 +15,9 @@ use hs_assets::{AssetPack, FRAME_H, FRAME_W};
 use hs_core::{apply_commas, Phase, Sim, BADGES, MISSIONS, WEAPONS};
 
 mod framebuffer;
+mod vector;
 pub use framebuffer::Framebuffer;
+pub use vector::{DrawCmd, GlyphCmd};
 
 /// Framebuffer width in pixels (stage width).
 pub const W: u32 = FRAME_W;
@@ -601,6 +603,23 @@ impl Renderer {
         alpha: f32,
         glyphs: &[PlacedGlyph],
     ) {
+        if fb.recording() {
+            let mapped: Vec<GlyphCmd> = glyphs
+                .iter()
+                .map(|p| GlyphCmd {
+                    slot: p.slot.index() as u8,
+                    gid: p.gid.0,
+                    x: p.caret_x,
+                    y: p.baseline_y,
+                })
+                .collect();
+            fb.emit(DrawCmd::GlyphRun {
+                size,
+                color,
+                alpha,
+                glyphs: mapped,
+            });
+        }
         let mut fonts = ScaledFonts {
             regular: None,
             bold: None,

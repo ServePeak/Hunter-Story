@@ -3,6 +3,8 @@
 
 use hs_assets::{AssetPack, Rect, FRAME_H, FRAME_W};
 
+use crate::vector::DrawCmd;
+
 /// Framebuffer width in pixels (stage width).
 pub const W: u32 = FRAME_W;
 /// Framebuffer height in pixels (stage height).
@@ -19,6 +21,11 @@ pub struct Framebuffer {
     // idx() marks every accessed row (superset of written rows - safe).
     dirty_lo: i32,
     dirty_hi: i32,
+    /// Optional 2.0.0 vector command recorder (None = raster-only path).
+    cmds: Option<Vec<DrawCmd>>,
+    /// Composite-op suppression nesting depth. `Cell` so a short-lived RAII
+    /// guard can restore it through `&self` without a `&mut self` borrow.
+    suppress: std::cell::Cell<u32>,
 }
 
 impl Default for Framebuffer {
@@ -36,6 +43,45 @@ impl Framebuffer {
             pixels: vec![0u8; (W * H * 4) as usize],
             dirty_lo: 0,
             dirty_hi: 0,
+            cmds: None,
+            suppress: std::cell::Cell::new(0),
+        }
+    }
+    /// Begin recording high-level draw commands alongside rasterization.
+    pub fn start_recording(&mut self) {
+        self.cmds = Some(Vec::new());
+        self.suppress.set(0);
+    }
+    /// Whether a vector command recorder is active.
+    pub fn recording(&self) -> bool {
+        self.cmds.is_some()
+    }
+    /// Stop recording and return the captured commands (None if never started).
+    pub fn take_commands(&mut self) -> Option<Vec<DrawCmd>> {
+        self.suppress.set(0);
+        self.cmds.take()
+    }
+    /// Push a semantic command unless an outer composite op already records
+    /// it: inner fill/blend runs are part of that one high-level command.
+    fn rec(&mut self, cmd: DrawCmd) {
+        if self.suppress.get() == 0 {
+            if let Some(c) = self.cmds.as_mut() {
+                c.push(cmd);
+            }
+        }
+    }
+    /// Renderer-level hook (e.g. a laid-out text run) to push a command.
+    pub fn emit(&mut self, cmd: DrawCmd) {
+        self.rec(cmd);
+    }
+    /// Enter a composite op: while the returned guard is alive, inner
+    /// low-level fill/blend calls do not emit their own commands. The guard
+    /// restores the prior nesting on any scope/return/panic exit.
+    fn sem(&self) -> SemGuard {
+        let cell = &self.suppress;
+        cell.set(cell.get() + 1);
+        SemGuard {
+            depth: cell as *const std::cell::Cell<u32>,
         }
     }
     /// Mark rows [y0,y1) dirty (direct-write paths that bypass idx()).
@@ -145,6 +191,13 @@ impl Framebuffer {
     }
     /// Fill an axis-aligned rect; clipped once, row-slice copies.
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+        self.rec(DrawCmd::FillRect {
+            x,
+            y,
+            w,
+            h,
+            color: c,
+        });
         // cont686 H8: clip once, then contiguous row-slice copies (was per-pixel idx()).
         let x0 = x.max(0);
         let y0 = y.max(0);
@@ -183,6 +236,13 @@ impl Framebuffer {
     /// Recolor a baked button-state face: fill interior with `c` but restore
     /// dark baked ink (outline + label glyphs) from the pre-fill framebuffer.
     pub fn fill_button_face(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+        self.rec(DrawCmd::ButtonFace {
+            x,
+            y,
+            w,
+            h,
+            color: c,
+        });
         // cont686 H8: in-place - a pixel is restored iff its CURRENT (pre-fill)
         // brightness sum < 420; check before overwriting, no saved Vec needed.
         let x0 = x.max(0);
@@ -209,6 +269,15 @@ impl Framebuffer {
     /// Axis-aligned rounded-rect fill with analytic per-pixel coverage (SWF
     /// shape fills render this way): (x,y,w,h) in px, corner radius r.
     pub fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 4]) {
+        self.rec(DrawCmd::FillRRect {
+            x,
+            y,
+            w,
+            h,
+            r,
+            color: c,
+        });
+        let _sem = self.sem();
         let x0 = x.floor() as i32;
         let x1 = (x + w).ceil() as i32;
         let y0 = y.floor() as i32;
@@ -304,6 +373,16 @@ impl Framebuffer {
         stroke: [u8; 4],
         fill: [u8; 4],
     ) {
+        self.rec(DrawCmd::StrokeFillRect {
+            x,
+            y,
+            w,
+            h,
+            sw,
+            stroke,
+            fill,
+        });
+        let _sem = self.sem();
         fn cov(px: i32, py: i32, x: f32, y: f32, w: f32, h: f32) -> f32 {
             let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
             let oy = ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).max(0.0);
@@ -375,6 +454,14 @@ impl Framebuffer {
     /// for SWF shape fills at fractional origins (cont685; hard fill_rect
     /// edges differ from the player rasterizer on every fractional rect).
     pub fn fill_rect_cov(&mut self, x: f32, y: f32, w: f32, h: f32, c: [u8; 4]) {
+        self.rec(DrawCmd::FillRectCov {
+            x,
+            y,
+            w,
+            h,
+            color: c,
+        });
+        let _sem = self.sem();
         let x0 = x.floor() as i32;
         let x1 = (x + w).ceil() as i32;
         let y0 = y.floor() as i32;
@@ -420,6 +507,15 @@ impl Framebuffer {
     /// Stroke band only (path rect, width sw) with exact area coverage -
     /// for border shapes painted over fills (combat bars, cont685).
     pub fn stroke_rect_cov(&mut self, x: f32, y: f32, w: f32, h: f32, sw: f32, c: [u8; 4]) {
+        self.rec(DrawCmd::StrokeRectCov {
+            x,
+            y,
+            w,
+            h,
+            sw,
+            color: c,
+        });
+        let _sem = self.sem();
         fn cov(px: i32, py: i32, x: f32, y: f32, w: f32, h: f32) -> f32 {
             let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
             let oy = ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).max(0.0);
@@ -469,6 +565,15 @@ impl Framebuffer {
     /// Rounded-rect pill: 1px black stroke (SWF LINESTYLE width=1px centered on
     /// the path edge) + fill inset by the stroke's inner half. Path rect (x,y,w,h).
     pub fn pill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: [u8; 4]) {
+        self.rec(DrawCmd::Pill {
+            x,
+            y,
+            w,
+            h,
+            r,
+            fill,
+        });
+        let _sem = self.sem();
         self.fill_rrect(x - 0.5, y - 0.5, w + 1.0, h + 1.0, r + 0.5, [0, 0, 0, 255]);
         self.fill_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r.max(0.5), fill);
     }
@@ -1367,6 +1472,8 @@ impl Framebuffer {
     }
     /// Blit main-timeline frame background `n` (1-based).
     pub fn blit_frame_bg(&mut self, pack: &AssetPack, frame_no: usize) {
+        self.rec(DrawCmd::Background { frame: frame_no });
+        let _sem = self.sem();
         // cont789 #7: decode into a thread-local scratch instead of cloning
         // 768KB per panel paint via frame(). Same bytes (frame_into parity).
         thread_local! { static BG_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -1385,5 +1492,98 @@ impl Framebuffer {
         if !ok {
             self.fill_rect(0, 0, W as i32, H as i32, [32, 32, 40, 255]);
         }
+    }
+}
+
+/// RAII guard restoring the Framebuffer composite-op suppression depth.
+struct SemGuard {
+    depth: *const std::cell::Cell<u32>,
+}
+impl Drop for SemGuard {
+    fn drop(&mut self) {
+        // SAFETY: `depth` points at the owning Framebuffer's `suppress` Cell,
+        // which outlives this method-local guard (guards are never stored or
+        // sent). Only the Cell is dereferenced, via shared interior mutability.
+        let cell = unsafe { &*self.depth };
+        cell.set(cell.get().saturating_sub(1));
+    }
+}
+
+#[cfg(test)]
+mod recorder_tests {
+    use super::Framebuffer;
+    use crate::vector::DrawCmd;
+
+    #[test]
+    fn recorder_captures_shapes_without_changing_pixels() {
+        let mut reference = Framebuffer::new();
+        reference.fill_rect(10, 10, 40, 20, [255, 0, 0, 255]);
+        reference.fill_rrect(100.0, 50.0, 60.0, 30.0, 6.0, [0, 255, 0, 255]);
+        reference.pill(200.0, 100.0, 80.0, 28.0, 14.0, [0, 0, 255, 255]);
+        reference.stroke_fill_rect(
+            300.0,
+            40.0,
+            50.0,
+            40.0,
+            2.0,
+            [0, 0, 0, 255],
+            [255, 255, 0, 255],
+        );
+        reference.fill_button_face(5, 5, 30, 12, [10, 20, 30, 255]);
+        reference.fill_rect_cov(12.5, 200.25, 40.0, 18.0, [1, 2, 3, 255]);
+        reference.stroke_rect_cov(250.5, 200.5, 44.0, 22.0, 1.5, [9, 8, 7, 255]);
+
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        fb.fill_rect(10, 10, 40, 20, [255, 0, 0, 255]);
+        fb.fill_rrect(100.0, 50.0, 60.0, 30.0, 6.0, [0, 255, 0, 255]);
+        fb.pill(200.0, 100.0, 80.0, 28.0, 14.0, [0, 0, 255, 255]);
+        fb.stroke_fill_rect(
+            300.0,
+            40.0,
+            50.0,
+            40.0,
+            2.0,
+            [0, 0, 0, 255],
+            [255, 255, 0, 255],
+        );
+        fb.fill_button_face(5, 5, 30, 12, [10, 20, 30, 255]);
+        fb.fill_rect_cov(12.5, 200.25, 40.0, 18.0, [1, 2, 3, 255]);
+        fb.stroke_rect_cov(250.5, 200.5, 44.0, 22.0, 1.5, [9, 8, 7, 255]);
+        let cmds = fb.take_commands().expect("recording active");
+
+        assert_eq!(
+            fb.pixels, reference.pixels,
+            "recording must not alter raster"
+        );
+
+        let tags: Vec<&str> = cmds
+            .iter()
+            .map(|c| match c {
+                DrawCmd::FillRect { .. } => "rect",
+                DrawCmd::FillRRect { .. } => "rrect",
+                DrawCmd::Pill { .. } => "pill",
+                DrawCmd::StrokeFillRect { .. } => "stroke_fill",
+                DrawCmd::ButtonFace { .. } => "button",
+                DrawCmd::FillRectCov { .. } => "rect_cov",
+                DrawCmd::StrokeRectCov { .. } => "stroke_cov",
+                DrawCmd::Background { .. } => "bg",
+                DrawCmd::GlyphRun { .. } => "glyph",
+            })
+            .collect();
+        // Composite ops emit one high-level command; their internal fill runs
+        // and the pill's two rrect passes are suppressed, not duplicated.
+        assert_eq!(
+            tags,
+            vec![
+                "rect",
+                "rrect",
+                "pill",
+                "stroke_fill",
+                "button",
+                "rect_cov",
+                "stroke_cov"
+            ]
+        );
     }
 }
