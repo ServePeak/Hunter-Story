@@ -33,6 +33,38 @@ pub enum DrawCmd {
     /// raster image (backgrounds stay bitmap art).
     Background { frame: usize },
 
+    /// A bitmap (atlas region) blit: sprites, skill icons, tiles, baked faces
+    /// and timeline backgrounds stay raster art by owner decision. Backends
+    /// replay this as an image draw (`drawImage` plus transform/alpha/optional
+    /// color matrix), never as vector geometry.
+    ///
+    /// Raw SWF placement in stage px: atlas sub-rect `[sx,sy,sw,sh]` with
+    /// registration point `[rx,ry]` is placed with that registration at stage
+    /// origin `(ox,oy)`. Axis-aligned draws set `[scale_x,scale_y]`, `flip`,
+    /// `alpha`; rotated draws set `rotation_deg` (clockwise, about the
+    /// registration point); general SWF affine placements set
+    /// `affine = [a,b,c,d]` (row-major: `x' = a*x + b*y`, `y' = c*x + d*y`,
+    /// then `+(ox,oy)`), which supersedes scale/flip/rotation. `cxform` is
+    /// `[mult_r,mult_g,mult_b, add_r,add_g,add_b, amult]` with multiplicative
+    /// channels out of 256 and additive channels; `None` is identity.
+    Image {
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
+        rx: f32,
+        ry: f32,
+        ox: f32,
+        oy: f32,
+        scale_x: f32,
+        scale_y: f32,
+        flip: bool,
+        alpha: f32,
+        rotation_deg: Option<f32>,
+        affine: Option<[f32; 4]>,
+        cxform: Option<[i32; 7]>,
+    },
+
     /// Axis-aligned solid rect, integer stage px.
     FillRect {
         x: i32,

@@ -5598,6 +5598,149 @@ mod tests {
         assert_eq!(a, c, "deterministic");
     }
     #[test]
+    fn recorder_captures_image_blits_without_changing_pixels() {
+        use crate::vector::DrawCmd;
+        let pack = solid_pack();
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4,
+            frame: 0,
+            ox: 2.0,
+            oy: 2.0,
+        };
+
+        // Wrapper blit_at -> blit_at_aniso: exactly one Image command (no
+        // wrapper/leaf double), and recording leaves the raster identical.
+        let mut reference = Framebuffer::new();
+        reference.blit_at(&pack, r, 100.0, 100.0, 1.0, false, 1.0);
+
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        fb.blit_at(&pack, r, 100.0, 100.0, 1.0, false, 1.0);
+        let cmds = fb.take_commands().expect("recording active");
+        assert_eq!(
+            fb.pixels, reference.pixels,
+            "image recording must not alter raster"
+        );
+        assert_eq!(cmds.len(), 1, "wrapper+leaf must emit one Image: {cmds:?}");
+        match &cmds[0] {
+            DrawCmd::Image {
+                sx,
+                sy,
+                sw,
+                sh,
+                rx,
+                ry,
+                ox,
+                oy,
+                scale_x,
+                scale_y,
+                flip,
+                alpha,
+                rotation_deg,
+                affine,
+                cxform,
+            } => {
+                assert_eq!((*sx, *sy, *sw, *sh), (0.0, 0.0, 4.0, 4.0));
+                assert_eq!((*rx, *ry), (2.0, 2.0));
+                assert_eq!((*ox, *oy), (100.0, 100.0));
+                assert_eq!((*scale_x, *scale_y), (1.0, 1.0));
+                assert!(!*flip);
+                assert_eq!(*alpha, 1.0);
+                assert!(rotation_deg.is_none());
+                assert!(affine.is_none());
+                assert!(cxform.is_none(), "plain blit has identity cxform");
+            }
+            other => panic!("expected Image command, got {other:?}"),
+        }
+
+        // Rotated blit with identity CXFORM: rotation captured, cxform None.
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        fb.blit_rotated_cx(&pack, r, 50.0, 60.0, 30.0, [256, 256, 256], [0, 0, 0], 256);
+        let cmds = fb.take_commands().unwrap();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            DrawCmd::Image {
+                ox,
+                oy,
+                rotation_deg,
+                cxform,
+                affine,
+                ..
+            } => {
+                assert_eq!((*ox, *oy), (50.0, 60.0));
+                assert_eq!(rotation_deg, &Some(30.0_f32));
+                assert!(cxform.is_none(), "identity cxform normalizes to None");
+                assert!(affine.is_none());
+            }
+            other => panic!("expected rotated Image, got {other:?}"),
+        }
+
+        // Non-identity CXFORM on the scaled path: full mult/add/amult captured.
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        fb.blit_cxform_scaled(
+            &pack,
+            Some(r),
+            10.0,
+            20.0,
+            2.0,
+            true,
+            0.75,
+            [128, 200, 256],
+            [10, -20, 0],
+            200,
+        );
+        let cmds = fb.take_commands().unwrap();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            DrawCmd::Image {
+                scale_x,
+                scale_y,
+                flip,
+                alpha,
+                rotation_deg,
+                cxform,
+                ..
+            } => {
+                assert_eq!((*scale_x, *scale_y), (2.0, 2.0));
+                assert!(*flip);
+                assert_eq!(*alpha, 0.75);
+                assert!(rotation_deg.is_none());
+                assert_eq!(
+                    cxform,
+                    &Some([128, 200, 256, 10, -20, 0, 200]),
+                    "non-identity color transform captured"
+                );
+            }
+            other => panic!("expected cxform Image, got {other:?}"),
+        }
+
+        // General affine placement captured as a matrix (supersedes scale/rot).
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        fb.blit_affine(&pack, r, 7.0, 9.0, 1.0, 0.0, 0.0, 1.0);
+        let cmds = fb.take_commands().unwrap();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            DrawCmd::Image {
+                ox,
+                oy,
+                affine,
+                rotation_deg,
+                ..
+            } => {
+                assert_eq!((*ox, *oy), (7.0, 9.0));
+                assert_eq!(affine, &Some([1.0, 0.0, 0.0, 1.0]));
+                assert!(rotation_deg.is_none());
+            }
+            other => panic!("expected affine Image, got {other:?}"),
+        }
+    }
+    #[test]
     fn rotated_blit_reaches_registration_corner_extremes() {
         // Arrow-like rect 33x8, registration (15,1): farthest corner radius 19.3.
         // Old center-based box (ceil(hypot(16.5,4))=17) clipped diagonal extremes.

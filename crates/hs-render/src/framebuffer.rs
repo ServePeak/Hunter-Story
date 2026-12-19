@@ -757,6 +757,23 @@ impl Framebuffer {
         if r.w == 0 || r.h == 0 || sx == 0.0 || sy == 0.0 {
             return;
         }
+        self.rec(DrawCmd::Image {
+            sx: r.x as f32,
+            sy: r.y as f32,
+            sw: r.w as f32,
+            sh: r.h as f32,
+            rx: r.ox,
+            ry: r.oy,
+            ox,
+            oy,
+            scale_x: sx,
+            scale_y: sy,
+            flip,
+            alpha,
+            rotation_deg: None,
+            affine: None,
+            cxform: None,
+        });
         // Exact fractional dest rect (Flash places at fractional coords with
         // analytic coverage). The old round()-snapped origin + stretched fw
         // misplaced edges by up to a pixel at fractional scales (cont575).
@@ -1128,6 +1145,28 @@ impl Framebuffer {
         if scale == 0.0 {
             return;
         }
+        let identity = mult == [256, 256, 256] && add == [0, 0, 0] && amult == 256;
+        self.rec(DrawCmd::Image {
+            sx: r.x as f32,
+            sy: r.y as f32,
+            sw: r.w as f32,
+            sh: r.h as f32,
+            rx: r.ox,
+            ry: r.oy,
+            ox,
+            oy,
+            scale_x: scale,
+            scale_y: scale,
+            flip,
+            alpha,
+            rotation_deg: None,
+            affine: None,
+            cxform: if identity {
+                None
+            } else {
+                Some([mult[0], mult[1], mult[2], add[0], add[1], add[2], amult])
+            },
+        });
         // Same exact fractional dest rect as blit_at_aniso (cont575).
         let (dx0, dx1) = if flip {
             (ox - (r.w as f32 - r.ox) * scale, ox + r.ox * scale)
@@ -1334,6 +1373,28 @@ impl Framebuffer {
         add: [i32; 3],
         amult: i32,
     ) {
+        let identity = mult == [256, 256, 256] && add == [0, 0, 0] && amult == 256;
+        self.rec(DrawCmd::Image {
+            sx: r.x as f32,
+            sy: r.y as f32,
+            sw: r.w as f32,
+            sh: r.h as f32,
+            rx: r.ox,
+            ry: r.oy,
+            ox: cx,
+            oy: cy,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            flip: false,
+            alpha: 1.0,
+            rotation_deg: Some(rot_deg),
+            affine: None,
+            cxform: if identity {
+                None
+            } else {
+                Some([mult[0], mult[1], mult[2], add[0], add[1], add[2], amult])
+            },
+        });
         let rad = rot_deg.to_radians();
         let (sin, cos) = rad.sin_cos();
         // rotation is about the registration point (ox,oy): box must cover the farthest
@@ -1422,6 +1483,23 @@ impl Framebuffer {
         if det.abs() < 1e-9 || r.w == 0 || r.h == 0 {
             return;
         }
+        self.rec(DrawCmd::Image {
+            sx: r.x as f32,
+            sy: r.y as f32,
+            sw: r.w as f32,
+            sh: r.h as f32,
+            rx: r.ox,
+            ry: r.oy,
+            ox,
+            oy,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            flip: false,
+            alpha: 1.0,
+            rotation_deg: None,
+            affine: Some([a, b, c, d]),
+            cxform: None,
+        });
         let corners = [
             (-1.0f32, -1.0f32),
             (r.w as f32 + 1.0, -1.0),
@@ -1569,6 +1647,7 @@ mod recorder_tests {
                 DrawCmd::StrokeRectCov { .. } => "stroke_cov",
                 DrawCmd::Background { .. } => "bg",
                 DrawCmd::GlyphRun { .. } => "glyph",
+                DrawCmd::Image { .. } => "image",
             })
             .collect();
         // Composite ops emit one high-level command; their internal fill runs
