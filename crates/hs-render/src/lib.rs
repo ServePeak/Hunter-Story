@@ -2907,7 +2907,7 @@ impl Renderer {
             20.0,
             22.0,
         );
-        // bottom: shop 1558 (425.4,248) 90x33 -> frame5; mission 1557 (533,248) 90x33 -> frame2.
+        // bottom: mission (425.4,248) 90x33 -> frame2; shop (533,248) 90x33 -> frame5.
         // badluck==true (bad fortune): BOTH buttons start mission 80 instead (btns 1557/1558).
         if sim.badluck {
             Self::zone(
@@ -2917,7 +2917,7 @@ impl Renderer {
                 90.0,
                 33.0,
                 UiAction::UnlockZakum,
-                "to-shop-zakum",
+                "to-mission-zakum",
             );
             Self::zone(
                 zones,
@@ -2926,7 +2926,7 @@ impl Renderer {
                 90.0,
                 33.0,
                 UiAction::UnlockZakum,
-                "to-mission-zakum",
+                "to-shop-zakum",
             );
         } else {
             Self::zone(
@@ -2935,8 +2935,8 @@ impl Renderer {
                 247.0,
                 90.0,
                 33.0,
-                UiAction::OpenPanel(Panel::Shop),
-                "to-shop",
+                UiAction::OpenPanel(Panel::Menu),
+                "to-mission",
             );
             Self::zone(
                 zones,
@@ -2944,8 +2944,8 @@ impl Renderer {
                 247.0,
                 90.0,
                 33.0,
-                UiAction::OpenPanel(Panel::Menu),
-                "to-mission",
+                UiAction::OpenPanel(Panel::Shop),
+                "to-shop",
             );
         }
         let _ = pack;
@@ -3530,14 +3530,46 @@ impl Renderer {
             UiAction::SwitchSlot,
             "slots-open",
         );
-        // Return button, bottom-left (Shop blue).
-        let (bw, bh) = self.draw_game_button(fb, 24.0, 237.25, "Options", [0, 153, 255]);
+        // Bottom nav buttons match Curiosity Shop layout: MISSION (orange) + OPTIONS (Missions-page teal).
+        self.draw_swf_button(
+            fb,
+            425.4,
+            248.0,
+            88.0,
+            31.0,
+            2.0,
+            [204, 102, 51],
+            "MISSION",
+            20.0,
+            22.0,
+        );
         Self::zone(
             zones,
-            24.0,
-            237.25,
-            bw,
-            bh,
+            424.4,
+            247.0,
+            90.0,
+            33.0,
+            UiAction::OpenPanel(Panel::Menu),
+            "to-mission",
+        );
+        self.draw_swf_button(
+            fb,
+            533.0,
+            248.0,
+            88.0,
+            31.0,
+            2.0,
+            [0, 153, 102],
+            "OPTIONS",
+            18.0,
+            21.7,
+        );
+        Self::zone(
+            zones,
+            532.0,
+            247.0,
+            90.0,
+            33.0,
             UiAction::OpenPanel(Panel::Options),
             "more-options-back",
         );
@@ -3708,9 +3740,10 @@ impl Renderer {
     }
 
     /// Three-slot picker (BTD6-style card chooser, same visual language as
-    /// the import compare dialog). Used for local slot switch/load and to
-    /// choose a destination (import/code/file/cloud download) or a source
-    /// (export code/file, cloud upload). Empty source slots are not selectable.
+    /// the import compare dialog). Used for local slot switch/load, to choose
+    /// a destination (import/code/file/cloud download) or a source (export
+    /// code/file, cloud upload), and to pick one of the 3 independent Google
+    /// Drive cloud save slots. Empty source/download slots are not selectable.
     fn render_slot_picker(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
         fb.fill_rect(0, 0, 640, 300, WHITE);
         let now = hs_core::save::wall_now_ms();
@@ -3720,7 +3753,19 @@ impl Renderer {
         let is_switch = flow.map(|f| f.is_switch()).unwrap_or(false);
         let is_source = flow.map(|f| f.is_source()).unwrap_or(false);
         let is_upload = flow.map(|f| f.is_upload()).unwrap_or(false);
+        let is_cloud = flow.map(|f| f.is_cloud_slots()).unwrap_or(false);
+        let is_cloud_upload_target = flow.map(|f| f.is_cloud_upload_target()).unwrap_or(false);
+        let is_cloud_download_source = flow.map(|f| f.is_cloud_download_source()).unwrap_or(false);
+        let cloud_upload_meta = flow.and_then(|f| f.cloud_upload_meta());
         let import_src = flow.and_then(|f| f.import_source());
+        let slot_slice: &[Option<hs_core::Save>] = flow
+            .and_then(|f| f.cloud_slots().map(|s| s.as_slice()))
+            .unwrap_or(&sim.slots.slots);
+        let slot_count = if is_cloud {
+            hs_core::cloud::CLOUD_SLOT_COUNT
+        } else {
+            hs_core::SLOT_COUNT
+        };
 
         // Card frame: three full-width rows. The header (title + Cancel)
         // aligns to these outer edges; in-card content uses `pad`. The
@@ -3732,10 +3777,16 @@ impl Renderer {
         let card_pad = 12.0_f32;
 
         // Size the shared button column to the widest label this flow can
-        // show: source/export flows have only Export / Back up on occupied
-        // slots (empties are unselectable); switch has Load + New game; the
+        // show: source/export flows have only Export / Back up / Download on
+        // occupied slots (empties are unselectable); cloud upload target has
+        // Overwrite / Upload here; switch has Load + New game; the
         // destination/default flows have Use slot + Import here.
-        let max_btn_w = if is_source {
+        let max_btn_w = if is_cloud_upload_target {
+            self.game_button_width("Overwrite")
+                .max(self.game_button_width("Upload here"))
+        } else if is_cloud_download_source {
+            self.game_button_width("Download")
+        } else if is_source {
             if is_upload {
                 self.game_button_width("Back up")
             } else {
@@ -3753,19 +3804,45 @@ impl Renderer {
 
         let title = if flow.is_none() {
             "SAVE SLOTS"
+        } else if is_cloud_upload_target {
+            "CLOUD UPLOAD — CLOUD SLOT"
+        } else if is_cloud_download_source {
+            "CLOUD DOWNLOAD — CLOUD SLOT"
+        } else if is_upload {
+            "CLOUD UPLOAD — LOCAL SLOT"
         } else if is_switch {
             "SELECT A SAVE SLOT"
         } else if import_src.is_some() {
             "IMPORT SAVE — CHOOSE DESTINATION"
-        } else if is_upload {
-            "BACK UP — CHOOSE A SLOT"
         } else if is_source {
             "EXPORT — CHOOSE A SLOT"
         } else {
             "CHOOSE A SLOT"
         };
         self.draw_text_bold(fb, card_x as i32, 14, 19.0, BLACK, title);
-        if let Some(src) = import_src {
+        if let Some((src_save, local_slot)) = cloud_upload_meta {
+            self.draw_text(
+                fb,
+                card_x as i32,
+                34,
+                12.0,
+                [60, 60, 60],
+                &format!(
+                    "From Local Slot {} ({})",
+                    local_slot + 1,
+                    hs_core::save_summary_text(src_save)
+                ),
+            );
+        } else if is_cloud_download_source {
+            self.draw_text(
+                fb,
+                card_x as i32,
+                34,
+                12.0,
+                [60, 60, 60],
+                "Google Drive — 3 independent cloud slots",
+            );
+        } else if let Some(src) = import_src {
             self.draw_text(
                 fb,
                 card_x as i32,
@@ -3790,28 +3867,29 @@ impl Renderer {
 
         let top = 52.0;
         let row_h = 72.0;
-        for (i, save_slot) in sim.slots.slots.iter().enumerate().take(hs_core::SLOT_COUNT) {
+        for (i, save_slot) in slot_slice.iter().enumerate().take(slot_count) {
             let y = top + i as f32 * row_h;
             let x = 16.0;
             let w = 608.0;
             let h = 64.0;
             let save = save_slot.as_ref();
-            let is_active = i == active;
-            let border = if is_active {
+            let is_active = !is_cloud && i == active;
+            let border = if is_cloud {
+                [0, 130, 150, 255]
+            } else if is_active {
                 [255, 200, 0, 255]
             } else {
                 [40, 70, 110, 255]
             };
-            fb.stroke_fill_rect(
-                x,
-                y,
-                w,
-                h,
-                if is_active { 4.0 } else { 2.0 },
-                border,
-                [220, 235, 250, 255],
-            );
-            let head = if is_active {
+            let fill = if is_cloud {
+                [220, 245, 245, 255]
+            } else {
+                [220, 235, 250, 255]
+            };
+            fb.stroke_fill_rect(x, y, w, h, if is_active { 4.0 } else { 2.0 }, border, fill);
+            let head = if is_cloud {
+                format!("CLOUD SLOT {}", i + 1)
+            } else if is_active {
                 format!("SLOT {} — ACTIVE", i + 1)
             } else {
                 format!("SLOT {}", i + 1)
@@ -3836,28 +3914,31 @@ impl Renderer {
                         BLACK,
                         &hs_core::save_summary_text(s),
                     );
+                    let score_str = format!("{} score", s.totalscore);
+                    let score_w = self.layout_width_only(FontSlot::Regular, 11.0, &score_str);
+                    let score_x = (btn_bx - 12.0 - score_w).max(x + 200.0);
                     self.draw_text(
                         fb,
-                        (x + 372.0) as i32,
+                        score_x as i32,
                         (y + 10.0) as i32,
                         11.0,
                         [60, 60, 60],
-                        &format!("{} score", s.totalscore),
+                        &score_str,
                     );
-                    let label = if is_source {
-                        if is_upload {
-                            "Back up"
-                        } else {
-                            "Export"
-                        }
+                    let (label, btn_color) = if is_cloud_upload_target {
+                        ("Overwrite", [204, 102, 51])
+                    } else if is_cloud_download_source {
+                        ("Download", [0, 170, 0])
+                    } else if is_source {
+                        (if is_upload { "Back up" } else { "Export" }, [0, 170, 0])
                     } else if is_switch {
-                        "Load"
+                        ("Load", [0, 170, 0])
                     } else {
-                        "Use slot"
+                        ("Use slot", [0, 170, 0])
                     };
                     let bx = btn_bx;
                     let by = y + (h - 30.0) / 2.0;
-                    let (bw, bh) = self.draw_game_button(fb, bx, by, label, [0, 170, 0]);
+                    let (bw, bh) = self.draw_game_button(fb, bx, by, label, btn_color);
                     Self::zone(
                         zones,
                         bx,
@@ -3869,25 +3950,41 @@ impl Renderer {
                     );
                 }
                 None => {
+                    let empty_label = if is_cloud {
+                        "Empty cloud slot"
+                    } else {
+                        "Empty slot"
+                    };
                     self.draw_text(
                         fb,
                         (x + 12.0) as i32,
                         (y + 30.0) as i32,
                         12.0,
                         [120, 120, 120],
-                        "Empty slot",
+                        empty_label,
                     );
                     if is_source {
+                        let sub = if is_cloud_download_source {
+                            "(no cloud save)"
+                        } else {
+                            "(no save to select)"
+                        };
                         self.draw_text(
                             fb,
                             (x + 12.0) as i32,
                             (y + 47.0) as i32,
                             10.0,
                             [150, 150, 150],
-                            "(no save to select)",
+                            sub,
                         );
                     } else {
-                        let label = if is_switch { "New game" } else { "Import here" };
+                        let label = if is_cloud_upload_target {
+                            "Upload here"
+                        } else if is_switch {
+                            "New game"
+                        } else {
+                            "Import here"
+                        };
                         let bx = btn_bx;
                         let by = y + (h - 30.0) / 2.0;
                         let (bw, bh) = self.draw_game_button(fb, bx, by, label, [0, 170, 0]);
@@ -5878,20 +5975,37 @@ impl Renderer {
         if !sim.combo_display.is_empty() {
             self.draw_text_bold(fb, 18, 169, 12.0, BLACK, &sim.combo_display); // 1438 bounds Xmin130 => text-left abs 18; edit baseline placeY(168)+fh12 => draw y169 (cont681; was 167)
             if (2..=6).contains(&sim.combo_frame) {
-                // ccc_mc(1441) frames2-6 = burst 1440 (frames1..8, alpha fade baked) with
-                // flat CXFORM adds (cont450; was frame2-only untinted): mult0 -> solid tint.
-                let add = match sim.combo_frame {
+                // ccc_mc(1441) frames2-6 = burst 1440 (frames1..8, DefineShape 1439 circle r=6.0px +
+                // 1.0px stroke => outer r=6.5px, scaled 1.0..3.5 with alphaMult 192..26/256) under
+                // flat CXFORM mult=0 + add RGB, so fill and stroke collapse to one uniform circle.
+                let rgb: [u8; 3] = match sim.combo_frame {
                     2 => [255, 255, 0],
                     3 => [255, 102, 0],
                     4 => [255, 0, 0],
                     5 => [0, 0, 255],
                     _ => [102, 0, 102],
                 };
-                let elapsed = sim.frame.saturating_sub(sim.combo_shot_frame);
-                if elapsed < 8 {
-                    if let Some(r) = pack.rect("burst", elapsed as usize) {
-                        fb.blit_cxform(pack, Some(r), 56.0, 234.0, [0, 0, 0], add);
-                    }
+                const BURST_FRAMES: [(f32, u8); 8] = [
+                    (6.5 * 1.0, 191),
+                    (6.5 * 1.357132, 167),
+                    (6.5 * 1.7143097, 144),
+                    (6.5 * 2.0714417, 121),
+                    (6.5 * 2.4285736, 97),
+                    (6.5 * 2.7857056, 73),
+                    (6.5 * 3.142868, 50),
+                    (6.5 * 3.5, 26),
+                ];
+                let elapsed = sim.frame.saturating_sub(sim.combo_shot_frame) as usize;
+                if let Some(&(radius, alpha)) = BURST_FRAMES.get(elapsed) {
+                    fb.fill_stroke_ellipse(
+                        56.0,
+                        234.0,
+                        radius,
+                        radius,
+                        0.0,
+                        [0, 0, 0, 0],
+                        [rgb[0], rgb[1], rgb[2], alpha],
+                    );
                 }
             }
         }
@@ -7289,9 +7403,13 @@ mod tests {
             !zones2.iter().any(|z| z.action == UiAction::CycleResScale),
             "resolution must not be inline in options"
         );
-        // More Options panel: resolution toggle + transfer + back.
+        // More Options panel: resolution toggle + transfer + MISSION/OPTIONS bottom nav.
         let mut fb3 = Framebuffer::new();
         let zones3 = r.render(&sim2, &pack, Panel::MoreOptions, 0, &mut fb3);
+        let px3 = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * fb.w + x) * 4) as usize;
+            [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+        };
         assert!(
             zones3.iter().any(|z| z.action == UiAction::CycleResScale),
             "more-options resolution toggle missing"
@@ -7307,6 +7425,31 @@ mod tests {
                 .iter()
                 .any(|z| z.action == UiAction::OpenPanel(Panel::Options)),
             "more-options back missing"
+        );
+        assert_eq!(
+            hit_test(&zones3, 469.0, 263.0),
+            Some(UiAction::OpenPanel(Panel::Menu)),
+            "more-options MISSION button must open Menu"
+        );
+        assert_eq!(
+            hit_test(&zones3, 577.0, 263.0),
+            Some(UiAction::OpenPanel(Panel::Options)),
+            "more-options OPTIONS button must open Options"
+        );
+        assert_eq!(
+            px3(&fb3, 428, 251),
+            [204, 102, 51],
+            "more-options MISSION button must be orange"
+        );
+        assert_eq!(
+            px3(&fb3, 536, 251),
+            [0, 153, 102],
+            "more-options OPTIONS button must match Missions-page teal"
+        );
+        assert_eq!(
+            px3(&fb3, 30, 250),
+            [255, 255, 255],
+            "old bottom-left Options button area must be white"
         );
         // Transfer back returns to More Options (not Options directly).
         assert!(
@@ -8414,6 +8557,166 @@ mod tests {
         );
     }
     #[test]
+    fn combat_combo_burst_emits_vector_ellipse() {
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut sim = hs_core::Sim::new(hs_core::Save::default());
+        sim.start_mission("1");
+        sim.combo_display = "2x".into();
+        sim.combo_shot_frame = sim.frame;
+
+        // Check all 5 multiplier colors on elapsed = 0.
+        let colors = [
+            (2, [255, 255, 0]),
+            (3, [255, 102, 0]),
+            (4, [255, 0, 0]),
+            (5, [0, 0, 255]),
+            (6, [102, 0, 102]),
+        ];
+        for (cf, rgb) in colors {
+            sim.combo_frame = cf;
+            let mut fb = Framebuffer::new();
+            fb.start_recording();
+            r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+            let cmds = fb.take_commands().expect("recording active");
+            assert!(
+                cmds.iter().any(|c| matches!(
+                    c,
+                    DrawCmd::FillStrokeEllipse {
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        sw,
+                        fill,
+                        ..
+                    } if (*cx - 56.0).abs() < 0.01
+                        && (*cy - 234.0).abs() < 0.01
+                        && (*rx - 6.5).abs() < 0.01
+                        && (*ry - 6.5).abs() < 0.01
+                        && *sw == 0.0
+                        && *fill == [rgb[0], rgb[1], rgb[2], 191]
+                )),
+                "combo_frame {cf} must emit vector burst ellipse with color {rgb:?}"
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    DrawCmd::Image {
+                        cxform: Some(_),
+                        ..
+                    }
+                )),
+                "combo_frame {cf} must not emit raster cxform burst image"
+            );
+        }
+
+        // Check expansion and alpha decay across elapsed = 0..8, and nothing at elapsed = 8.
+        let expected: [(f32, u8); 8] = [
+            (6.5 * 1.0, 191),
+            (6.5 * 1.357132, 167),
+            (6.5 * 1.7143097, 144),
+            (6.5 * 2.0714417, 121),
+            (6.5 * 2.4285736, 97),
+            (6.5 * 2.7857056, 73),
+            (6.5 * 3.142868, 50),
+            (6.5 * 3.5, 26),
+        ];
+        sim.combo_frame = 4;
+        for (elapsed, (er, ea)) in expected.iter().enumerate() {
+            sim.frame = sim.combo_shot_frame + elapsed as u64;
+            let mut fb = Framebuffer::new();
+            fb.start_recording();
+            r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+            let cmds = fb.take_commands().expect("recording active");
+            assert!(
+                cmds.iter().any(|c| matches!(
+                    c,
+                    DrawCmd::FillStrokeEllipse {
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        sw,
+                        fill,
+                        ..
+                    } if (*cx - 56.0).abs() < 0.01
+                        && (*cy - 234.0).abs() < 0.01
+                        && (*rx - er).abs() < 0.01
+                        && (*ry - er).abs() < 0.01
+                        && *sw == 0.0
+                        && *fill == [255, 0, 0, *ea]
+                )),
+                "elapsed {elapsed} must emit burst ellipse r={er}, alpha={ea}"
+            );
+        }
+        sim.frame = sim.combo_shot_frame + 8;
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+        let cmds = fb.take_commands().expect("recording active");
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, DrawCmd::FillStrokeEllipse { .. })),
+            "elapsed 8 must not emit burst ellipse"
+        );
+    }
+    #[test]
+    fn cloud_slot_picker_renders_upload_and_download_modes() {
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let px3 = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * fb.w + x) * 4) as usize;
+            [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+        };
+        let mut cloud = hs_core::CloudSlotBank::default();
+        cloud.slots[0] = Some(hs_core::Save {
+            level: 40.0,
+            ..hs_core::Save::default()
+        });
+        cloud.slots[2] = Some(hs_core::Save {
+            level: 99.0,
+            ..hs_core::Save::default()
+        });
+        let local_save = hs_core::Save {
+            level: 12.0,
+            ..hs_core::Save::default()
+        };
+
+        // Upload target: all 3 cloud slots selectable, cyan card tint, Cancel present.
+        let mut sim = Sim::new(local_save.clone());
+        sim.open_cloud_upload_picker(local_save, 0, cloud.clone());
+        let mut fb_up = Framebuffer::new();
+        let zones_up = r.render(&sim, &pack, Panel::SlotPicker, 0, &mut fb_up);
+        assert_eq!(
+            px3(&fb_up, 200, 60),
+            [220, 245, 245],
+            "cloud slot card must use distinct cyan tint"
+        );
+        for s in 0..3u8 {
+            assert!(
+                zones_up.iter().any(|z| z.action == UiAction::PickSlot(s)),
+                "upload target must allow picking cloud slot {s}"
+            );
+        }
+        assert!(zones_up
+            .iter()
+            .any(|z| z.action == UiAction::CancelSlotPicker));
+
+        // Download source: occupied slots (0, 2) selectable, empty slot (1) unselectable.
+        assert!(sim.open_cloud_download_picker(cloud));
+        let mut fb_dl = Framebuffer::new();
+        let zones_dl = r.render(&sim, &pack, Panel::SlotPicker, 0, &mut fb_dl);
+        assert_eq!(px3(&fb_dl, 200, 60), [220, 245, 245]);
+        assert!(zones_dl.iter().any(|z| z.action == UiAction::PickSlot(0)));
+        assert!(!zones_dl.iter().any(|z| z.action == UiAction::PickSlot(1)));
+        assert!(zones_dl.iter().any(|z| z.action == UiAction::PickSlot(2)));
+        assert!(zones_dl
+            .iter()
+            .any(|z| z.action == UiAction::CancelSlotPicker));
+    }
+    #[test]
     fn fresh_boot_first_frame_renders() {
         // Opening state: default save -> Intro panel first frame must render
         // art (non-uniform framebuffer) without panicking (cont638).
@@ -8979,6 +9282,52 @@ mod tests {
         assert_eq!(
             back_in, idle,
             "drag back in while held must NOT re-show 1 (no dragOver handler)"
+        );
+    }
+    #[test]
+    fn curiosity_mission_and_shop_buttons_match_labels() {
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let px3 = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * fb.w + x) * 4) as usize;
+            [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+        };
+        let mut sim = hs_core::Sim::new(hs_core::Save::default());
+        sim.badluck = false;
+        let mut fb = Framebuffer::new();
+        let zones = r.render(&sim, &pack, Panel::Curiosity, 0, &mut fb);
+        assert_eq!(
+            px3(&fb, 428, 251),
+            [204, 102, 51],
+            "left curiosity button must be orange MISSION"
+        );
+        assert_eq!(
+            hit_test(&zones, 469.0, 263.0),
+            Some(UiAction::OpenPanel(Panel::Menu)),
+            "MISSION button must open Panel::Menu"
+        );
+        assert_eq!(
+            px3(&fb, 536, 251),
+            [0, 153, 255],
+            "right curiosity button must be blue SHOP"
+        );
+        assert_eq!(
+            hit_test(&zones, 577.0, 263.0),
+            Some(UiAction::OpenPanel(Panel::Shop)),
+            "SHOP button must open Panel::Shop"
+        );
+        sim.badluck = true;
+        let mut fb_bad = Framebuffer::new();
+        let zones_bad = r.render(&sim, &pack, Panel::Curiosity, 0, &mut fb_bad);
+        assert_eq!(
+            hit_test(&zones_bad, 469.0, 263.0),
+            Some(UiAction::UnlockZakum),
+            "badluck MISSION button must unlock Zakum"
+        );
+        assert_eq!(
+            hit_test(&zones_bad, 577.0, 263.0),
+            Some(UiAction::UnlockZakum),
+            "badluck SHOP button must unlock Zakum"
         );
     }
     #[test]

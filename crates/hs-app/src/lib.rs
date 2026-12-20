@@ -7,11 +7,11 @@
 
 use hs_assets::AssetPack;
 use hs_core::cloud::{
-    drive_create_body, drive_download_url, drive_error_detail, drive_find_save_file,
-    drive_list_url, drive_upload_url, is_sign_in_cancel, url_encode, DRIVE_SCOPE,
-    SIGN_IN_CANCELLED,
+    drive_create_slot_body, drive_download_url, drive_error_detail, drive_find_slot_files,
+    drive_list_slots_url, drive_upload_url, is_sign_in_cancel, url_encode, DriveSlotFiles,
+    CLOUD_SLOT_COUNT, DRIVE_SCOPE, SIGN_IN_CANCELLED,
 };
-use hs_core::{Phase, Save, Sim, SlotBank, SlotChoice, SlotFlow};
+use hs_core::{CloudSlotBank, Phase, Save, Sim, SlotBank, SlotChoice, SlotFlow};
 use hs_render::{hit_test, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
 use std::sync::Arc;
 use std::time::Instant;
@@ -868,13 +868,13 @@ fn parse_oauth_result(text: &str) -> OAuthResult {
     r
 }
 
-fn drive_find_file(token: &str) -> Result<Option<String>, String> {
-    let url = drive_list_url();
+fn drive_find_slots(token: &str) -> Result<DriveSlotFiles, String> {
+    let url = drive_list_slots_url();
     let auth = format!("Bearer {token}");
     let text = http_get(&url, &[("Authorization", &auth)])
         .map_err(|e| format!("Google Drive lookup failed: {e}"))?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    Ok(drive_find_save_file(&v))
+    Ok(drive_find_slot_files(&v))
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,10 +1296,20 @@ fn http_do(
 enum CloudEvent {
     /// Informational status (e.g. browser opened, waiting for sign-in).
     Progress(String),
-    /// Upload finished (Ok) or failed (Err message).
-    Uploaded(Result<(), String>),
-    /// Download finished: Ok(HS1 code text) to import, or Err message.
-    Downloaded(Result<String, String>),
+    /// Cloud slot metadata/saves fetched for Step 2 of upload (choose cloud slot).
+    CloudSlotsForUpload {
+        save: Box<Save>,
+        local_slot: u8,
+        result: Result<CloudSlotBank, String>,
+    },
+    /// Cloud slot metadata/saves fetched for Step 1 of download (choose cloud slot).
+    CloudSlotsForDownload(Result<CloudSlotBank, String>),
+    /// Upload to a specific cloud slot finished (Ok) or failed (Err message).
+    Uploaded {
+        local_slot: u8,
+        cloud_slot: u8,
+        result: Result<(), String>,
+    },
 }
 
 /// Spawn the cloud job on a detached thread and return its receiver.
@@ -1326,8 +1336,41 @@ where
     (rx, cancel)
 }
 
-fn drive_cloud_upload(
+fn drive_fetch_cloud_slots(
     cfg: &mut CloudConfig,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<CloudSlotBank, String> {
+    let token = ensure_access_token(cfg, cancel)?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Google sign-in cancelled.".into());
+    }
+    let files = drive_find_slots(&token)?;
+    let auth = format!("Bearer {token}");
+    let mut bank = CloudSlotBank {
+        write_ids: files.write_ids.clone(),
+        ..CloudSlotBank::default()
+    };
+    for i in 0..CLOUD_SLOT_COUNT {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Google sign-in cancelled.".into());
+        }
+        let Some(id) = files.read_ids[i].as_deref() else {
+            continue;
+        };
+        let url = drive_download_url(id);
+        let text = http_get(&url, &[("Authorization", &auth)])
+            .map_err(|e| format!("Google Drive download failed: {e}"))?;
+        if let Ok(save) = hs_core::decode_save_code(text.trim()) {
+            bank.slots[i] = Some(save);
+        }
+    }
+    Ok(bank)
+}
+
+fn drive_cloud_upload_slot(
+    cfg: &mut CloudConfig,
+    cloud_slot: u8,
+    existing_file_id: Option<String>,
     code: &str,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
@@ -1335,11 +1378,14 @@ fn drive_cloud_upload(
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("Google sign-in cancelled.".into());
     }
-    let existing = drive_find_file(&token)?;
+    let existing = match existing_file_id {
+        Some(id) if !id.trim().is_empty() => Some(id),
+        _ => drive_find_slots(&token)?
+            .write_ids
+            .get(cloud_slot as usize)
+            .and_then(|o| o.clone()),
+    };
     let auth = format!("Bearer {token}");
-    // Update an existing file with PATCH (files.update); only a create
-    // is a POST. A POST to the file resource answers 404 Not Found -
-    // the second upload after a successful first one.
     let result = match &existing {
         Some(id) => http_patch(
             &drive_upload_url(Some(id)),
@@ -1348,7 +1394,7 @@ fn drive_cloud_upload(
             code,
         ),
         None => {
-            let (body, ctype) = drive_create_body(code);
+            let (body, ctype) = drive_create_slot_body(cloud_slot, code);
             http_post(
                 &drive_upload_url(None),
                 &[("Authorization", &auth)],
@@ -1359,24 +1405,6 @@ fn drive_cloud_upload(
     };
     result.map_err(|e| format!("Google Drive upload failed: {e}"))?;
     Ok(())
-}
-
-fn drive_cloud_download(
-    cfg: &mut CloudConfig,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Result<String, String> {
-    let token = ensure_access_token(cfg, cancel)?;
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err("Google sign-in cancelled.".into());
-    }
-    let id = drive_find_file(&token)?.ok_or_else(|| {
-        "No cloud save in your Google Drive app data yet. Cloud upload first.".to_string()
-    })?;
-    let url = drive_download_url(&id);
-    let auth = format!("Bearer {token}");
-    let text = http_get(&url, &[("Authorization", &auth)])
-        .map_err(|e| format!("Google Drive download failed: {e}"))?;
-    Ok(text.trim().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1950,8 +1978,8 @@ impl App {
                                     .to_string(),
                             ));
                         }
-                        let r = drive_cloud_download(&mut cfg, cancel);
-                        let _ = tx.send(CloudEvent::Downloaded(r));
+                        let result = drive_fetch_cloud_slots(&mut cfg, cancel);
+                        let _ = tx.send(CloudEvent::CloudSlotsForDownload(result));
                     });
                     self.cloud_rx = Some(rx);
                     self.cloud_cancel = Some(cancel);
@@ -2011,8 +2039,52 @@ impl App {
                         }
                         self.panel = Panel::Transfer;
                     }
-                    SlotChoice::Upload { save, .. } => {
-                        // Start the Google Drive upload worker for the chosen slot.
+                    SlotChoice::Upload {
+                        save,
+                        slot: local_slot,
+                    } => {
+                        // Step 1 picked a local slot; fetch the 3 cloud slots so Step 2 can choose a destination.
+                        if let Some(c) = &self.cloud_cancel {
+                            c.store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.cloud_rx = None;
+                            self.cloud_cancel = None;
+                        }
+                        let needs_signin = {
+                            let cfg = load_cloud_config();
+                            cfg.access_token.is_empty() && cfg.refresh_token.is_empty()
+                        };
+                        self.sim.transfer_msg = if needs_signin {
+                            "Opening browser for Google sign-in — finish sign-in there, then return. Click the cloud button again to cancel and retry (game stays responsive)."
+                                .to_string()
+                        } else {
+                            "Loading cloud save slots from Google Drive...".to_string()
+                        };
+                        let (rx, cancel) = spawn_cloud_worker(move |tx, cancel| {
+                            let mut cfg = load_cloud_config();
+                            if needs_signin {
+                                let _ = tx.send(CloudEvent::Progress(
+                                    "Waiting for Google sign-in in your browser (click Cloud upload again to cancel and retry)..."
+                                        .to_string(),
+                                ));
+                            }
+                            let result = drive_fetch_cloud_slots(&mut cfg, cancel);
+                            let _ = tx.send(CloudEvent::CloudSlotsForUpload {
+                                save,
+                                local_slot,
+                                result,
+                            });
+                        });
+                        self.cloud_rx = Some(rx);
+                        self.cloud_cancel = Some(cancel);
+                        self.panel = Panel::Transfer;
+                    }
+                    SlotChoice::CloudUploadCommit {
+                        save,
+                        local_slot,
+                        cloud_slot,
+                        existing_file_id,
+                    } => {
+                        // Step 2 picked a cloud slot; encode + upload on worker thread.
                         if let Some(c) = &self.cloud_cancel {
                             c.store(true, std::sync::atomic::Ordering::Relaxed);
                             self.cloud_rx = None;
@@ -2028,7 +2100,11 @@ impl App {
                                     "Opening browser for Google sign-in — finish sign-in there, then return. Click the cloud button again to cancel and retry (game stays responsive)."
                                         .to_string()
                                 } else {
-                                    format!("Uploading slot {} to Google Drive...", slot_idx + 1)
+                                    format!(
+                                        "Uploading Local Slot {} to Cloud Slot {}...",
+                                        local_slot + 1,
+                                        cloud_slot + 1
+                                    )
                                 };
                                 let (rx, cancel) = spawn_cloud_worker(move |tx, cancel| {
                                     let mut cfg = load_cloud_config();
@@ -2038,8 +2114,18 @@ impl App {
                                                 .to_string(),
                                         ));
                                     }
-                                    let r = drive_cloud_upload(&mut cfg, &code, cancel);
-                                    let _ = tx.send(CloudEvent::Uploaded(r));
+                                    let result = drive_cloud_upload_slot(
+                                        &mut cfg,
+                                        cloud_slot,
+                                        existing_file_id,
+                                        &code,
+                                        cancel,
+                                    );
+                                    let _ = tx.send(CloudEvent::Uploaded {
+                                        local_slot,
+                                        cloud_slot,
+                                        result,
+                                    });
                                 });
                                 self.cloud_rx = Some(rx);
                                 self.cloud_cancel = Some(cancel);
@@ -2047,6 +2133,10 @@ impl App {
                             Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
                         }
                         self.panel = Panel::Transfer;
+                    }
+                    SlotChoice::CloudDownloadPicked { .. } => {
+                        // Core transitioned slot_picker to SlotFlow::Import for choosing the local slot.
+                        self.panel = Panel::SlotPicker;
                     }
                     SlotChoice::Invalid => {
                         // Empty source / bad index: picker stays open; msg set by core.
@@ -2166,30 +2256,51 @@ impl App {
                     self.sim.transfer_msg = msg;
                     self.scene_dirty = true;
                 }
-                Ok(CloudEvent::Uploaded(Ok(()))) => {
-                    self.sim.transfer_msg = "Cloud uploaded to Google Drive (hidden app data folder). Download anywhere signed in to the same Google account.".to_string();
-                    self.scene_dirty = true;
-                    done = true;
-                }
-                Ok(CloudEvent::Uploaded(Err(e))) => {
-                    self.sim.transfer_msg = e;
-                    self.scene_dirty = true;
-                    done = true;
-                }
-                Ok(CloudEvent::Downloaded(Ok(code))) => {
-                    match hs_core::decode_save_code(&code) {
-                        Ok(save) => {
-                            self.sim.start_import(save, "Google Drive cloud save");
+                Ok(CloudEvent::CloudSlotsForUpload {
+                    save,
+                    local_slot,
+                    result,
+                }) => {
+                    match result {
+                        Ok(cloud) => {
+                            self.sim.open_cloud_upload_picker(*save, local_slot, cloud);
                             self.panel = Panel::SlotPicker;
                         }
                         Err(e) => {
-                            self.sim.transfer_msg = format!("Cloud import failed: {e}");
+                            self.sim.transfer_msg = e;
                         }
                     }
                     self.scene_dirty = true;
                     done = true;
                 }
-                Ok(CloudEvent::Downloaded(Err(e))) => {
+                Ok(CloudEvent::CloudSlotsForDownload(result)) => {
+                    match result {
+                        Ok(cloud) => {
+                            if self.sim.open_cloud_download_picker(cloud) {
+                                self.panel = Panel::SlotPicker;
+                            }
+                        }
+                        Err(e) => {
+                            self.sim.transfer_msg = e;
+                        }
+                    }
+                    self.scene_dirty = true;
+                    done = true;
+                }
+                Ok(CloudEvent::Uploaded {
+                    local_slot,
+                    cloud_slot,
+                    result: Ok(()),
+                }) => {
+                    self.sim.transfer_msg = format!(
+                        "Uploaded Local Slot {} to Cloud Slot {} (Google Drive app data folder). Download anywhere signed in to the same Google account.",
+                        local_slot + 1,
+                        cloud_slot + 1
+                    );
+                    self.scene_dirty = true;
+                    done = true;
+                }
+                Ok(CloudEvent::Uploaded { result: Err(e), .. }) => {
                     self.sim.transfer_msg = e;
                     self.scene_dirty = true;
                     done = true;
@@ -3504,7 +3615,11 @@ mod cloud_tests {
             // Simulate the long sign-in wait off the caller thread.
             std::thread::sleep(std::time::Duration::from_millis(300));
             let _ = tx.send(CloudEvent::Progress("waiting".into()));
-            let _ = tx.send(CloudEvent::Uploaded(Ok(())));
+            let _ = tx.send(CloudEvent::Uploaded {
+                local_slot: 0,
+                cloud_slot: 0,
+                result: Ok(()),
+            });
         });
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(100),
@@ -3516,7 +3631,7 @@ mod cloud_tests {
         loop {
             match rx.try_recv() {
                 Ok(CloudEvent::Progress(m)) => saw.push(m),
-                Ok(CloudEvent::Uploaded(Ok(()))) => {
+                Ok(CloudEvent::Uploaded { result: Ok(()), .. }) => {
                     saw.push("done".into());
                     break;
                 }

@@ -2621,6 +2621,35 @@ impl Sim {
         self.slot_picker = Some(SlotPicker { flow });
     }
 
+    /// Open Step 2 of Cloud Upload: choose which of the 3 independent Google
+    /// Drive cloud slots receives the chosen local save.
+    pub fn open_cloud_upload_picker(&mut self, save: Save, local_slot: u8, cloud: CloudSlotBank) {
+        self.slot_picker = Some(SlotPicker {
+            flow: SlotFlow::CloudUploadTarget {
+                save: Box::new(save),
+                local_slot,
+                cloud: Box::new(cloud),
+            },
+        });
+    }
+
+    /// Open Step 1 of Cloud Download: choose which of the 3 independent Google
+    /// Drive cloud slots to download. Returns `false` (and sets `transfer_msg`)
+    /// when all 3 cloud slots are empty.
+    pub fn open_cloud_download_picker(&mut self, cloud: CloudSlotBank) -> bool {
+        if cloud.slots.iter().all(Option::is_none) {
+            self.transfer_msg =
+                "No cloud saves in your Google Drive app data yet. Cloud upload first.".to_string();
+            return false;
+        }
+        self.slot_picker = Some(SlotPicker {
+            flow: SlotFlow::CloudDownloadSource {
+                cloud: Box::new(cloud),
+            },
+        });
+        true
+    }
+
     /// Handle a slot-card click in the picker. Runs the core state
     /// transition and returns what the shell must do next (IO, persist,
     /// panel change). `slot` is `0..SLOT_COUNT`.
@@ -2675,6 +2704,35 @@ impl Sim {
             SlotFlow::ExportCode => self.source_choice(slot, SlotFlow::ExportCode),
             SlotFlow::ExportFile => self.source_choice(slot, SlotFlow::ExportFile),
             SlotFlow::CloudUpload => self.source_choice(slot, SlotFlow::CloudUpload),
+            SlotFlow::CloudUploadTarget {
+                save,
+                local_slot,
+                cloud,
+            } => {
+                let existing_file_id = cloud.write_ids.get(idx).and_then(|o| o.clone());
+                SlotChoice::CloudUploadCommit {
+                    save,
+                    local_slot,
+                    cloud_slot: slot,
+                    existing_file_id,
+                }
+            }
+            SlotFlow::CloudDownloadSource { cloud } => {
+                if let Some(save) = cloud.slots.get(idx).and_then(|o| o.clone()) {
+                    let source = format!("Google Drive Cloud Slot {}", slot + 1);
+                    self.start_import(save, &source);
+                    SlotChoice::CloudDownloadPicked { cloud_slot: slot }
+                } else {
+                    self.slot_picker = Some(SlotPicker {
+                        flow: SlotFlow::CloudDownloadSource { cloud },
+                    });
+                    self.transfer_msg = format!(
+                        "Cloud Slot {} is empty — choose an occupied cloud slot, or Cancel.",
+                        slot + 1
+                    );
+                    SlotChoice::Invalid
+                }
+            }
         }
     }
 
@@ -2785,6 +2843,14 @@ pub struct PendingImport {
     pub slot: u8,
 }
 
+/// Snapshot of the 3 independent Google Drive cloud save slots fetched from
+/// `appDataFolder`, plus the file ids to PATCH on overwrite.
+#[derive(Clone, Debug, Default)]
+pub struct CloudSlotBank {
+    pub slots: [Option<Save>; crate::cloud::CLOUD_SLOT_COUNT],
+    pub write_ids: [Option<String>; crate::cloud::CLOUD_SLOT_COUNT],
+}
+
 /// Which slot-picker flow is open: what the player is choosing a slot FOR.
 #[derive(Clone, Debug)]
 pub enum SlotFlow {
@@ -2796,8 +2862,16 @@ pub enum SlotFlow {
     ExportCode,
     /// Export a chosen source slot as a .json file.
     ExportFile,
-    /// Back up a chosen source slot to Google Drive.
+    /// Back up a chosen local source slot to Google Drive (Step 1).
     CloudUpload,
+    /// Choose which of the 3 independent cloud slots receives `save` (Step 2).
+    CloudUploadTarget {
+        save: Box<Save>,
+        local_slot: u8,
+        cloud: Box<CloudSlotBank>,
+    },
+    /// Choose which of the 3 independent cloud slots to download (Step 1).
+    CloudDownloadSource { cloud: Box<CloudSlotBank> },
 }
 
 impl SlotFlow {
@@ -2807,11 +2881,42 @@ impl SlotFlow {
     pub fn is_source(&self) -> bool {
         matches!(
             self,
-            SlotFlow::ExportCode | SlotFlow::ExportFile | SlotFlow::CloudUpload
+            SlotFlow::ExportCode
+                | SlotFlow::ExportFile
+                | SlotFlow::CloudUpload
+                | SlotFlow::CloudDownloadSource { .. }
         )
     }
     pub fn is_upload(&self) -> bool {
         matches!(self, SlotFlow::CloudUpload)
+    }
+    pub fn is_cloud_upload_target(&self) -> bool {
+        matches!(self, SlotFlow::CloudUploadTarget { .. })
+    }
+    pub fn is_cloud_download_source(&self) -> bool {
+        matches!(self, SlotFlow::CloudDownloadSource { .. })
+    }
+    pub fn is_cloud_slots(&self) -> bool {
+        matches!(
+            self,
+            SlotFlow::CloudUploadTarget { .. } | SlotFlow::CloudDownloadSource { .. }
+        )
+    }
+    pub fn cloud_slots(&self) -> Option<&[Option<Save>; crate::cloud::CLOUD_SLOT_COUNT]> {
+        match self {
+            SlotFlow::CloudUploadTarget { cloud, .. } | SlotFlow::CloudDownloadSource { cloud } => {
+                Some(&cloud.slots)
+            }
+            _ => None,
+        }
+    }
+    pub fn cloud_upload_meta(&self) -> Option<(&Save, u8)> {
+        match self {
+            SlotFlow::CloudUploadTarget {
+                save, local_slot, ..
+            } => Some((save, *local_slot)),
+            _ => None,
+        }
     }
     /// The import source label ("save code", "Google Drive cloud save", ...)
     /// for a destination flow, if this is an import.
@@ -2843,8 +2948,17 @@ pub enum SlotChoice {
     ExportCode { save: Box<Save>, slot: u8 },
     /// Source slot chosen for file export; shell writes the file.
     ExportFile { save: Box<Save>, slot: u8 },
-    /// Source slot chosen for cloud backup; shell uploads it.
+    /// Local source slot chosen for cloud backup; shell fetches the 3 cloud slots.
     Upload { save: Box<Save>, slot: u8 },
+    /// Target cloud slot chosen; shell uploads `save` to `cloud_slot`.
+    CloudUploadCommit {
+        save: Box<Save>,
+        local_slot: u8,
+        cloud_slot: u8,
+        existing_file_id: Option<String>,
+    },
+    /// Occupied cloud slot chosen for download; `slot_picker` is now `SlotFlow::Import`.
+    CloudDownloadPicked { cloud_slot: u8 },
     /// Empty/invalid source or bad index; picker stays open with a message.
     Invalid,
 }
@@ -5220,5 +5334,84 @@ mod slot_flow_tests {
         sim.cycle_quality();
         assert_eq!(sim.qual_display(), "New");
         assert!(sim.is_vector_quality());
+    }
+
+    #[test]
+    fn cloud_upload_target_commits_selected_cloud_slot() {
+        let mut sim = Sim::new(dated_save(10.0, 100));
+        let mut cloud = CloudSlotBank::default();
+        cloud.slots[0] = Some(dated_save(3.0, 30));
+        cloud.write_ids[0] = Some("id-slot-1".to_string());
+
+        let local_save = dated_save(25.0, 250);
+        sim.open_cloud_upload_picker(local_save, 1, cloud);
+        match sim.choose_slot(0) {
+            SlotChoice::CloudUploadCommit {
+                save,
+                local_slot,
+                cloud_slot,
+                existing_file_id,
+            } => {
+                assert_eq!(save.level, 25.0);
+                assert_eq!(local_slot, 1);
+                assert_eq!(cloud_slot, 0);
+                assert_eq!(existing_file_id.as_deref(), Some("id-slot-1"));
+            }
+            other => panic!("expected CloudUploadCommit, got {other:?}"),
+        }
+
+        // Empty cloud slot yields existing_file_id = None.
+        let mut cloud2 = CloudSlotBank::default();
+        cloud2.slots[0] = Some(dated_save(3.0, 30));
+        sim.open_cloud_upload_picker(dated_save(25.0, 250), 0, cloud2);
+        match sim.choose_slot(2) {
+            SlotChoice::CloudUploadCommit {
+                cloud_slot,
+                existing_file_id,
+                ..
+            } => {
+                assert_eq!(cloud_slot, 2);
+                assert!(existing_file_id.is_none());
+            }
+            other => panic!("expected CloudUploadCommit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cloud_download_source_rejects_empty_and_chains_to_import() {
+        let mut sim = Sim::new(dated_save(10.0, 100));
+        assert!(!sim.open_cloud_download_picker(CloudSlotBank::default()));
+        assert!(sim.transfer_msg.contains("No cloud saves"));
+
+        let mut cloud = CloudSlotBank::default();
+        cloud.slots[2] = Some(dated_save(55.0, 550));
+        assert!(sim.open_cloud_download_picker(cloud));
+
+        // Empty cloud slot stays on picker.
+        assert!(matches!(sim.choose_slot(1), SlotChoice::Invalid));
+        assert!(sim
+            .slot_picker
+            .as_ref()
+            .is_some_and(|p| p.flow.is_cloud_download_source()));
+
+        // Occupied cloud slot chains directly into SlotFlow::Import.
+        assert!(matches!(
+            sim.choose_slot(2),
+            SlotChoice::CloudDownloadPicked { cloud_slot: 2 }
+        ));
+        assert_eq!(
+            sim.slot_picker
+                .as_ref()
+                .and_then(|p| p.flow.import_source()),
+            Some("Google Drive Cloud Slot 3")
+        );
+
+        // Choosing an empty local slot imports it directly without touching slot 0.
+        assert!(matches!(
+            sim.choose_slot(1),
+            SlotChoice::Imported { slot: 1 }
+        ));
+        assert_eq!(sim.slots.slots[1].as_ref().unwrap().level, 55.0);
+        assert_eq!(sim.save.level, 10.0);
     }
 }

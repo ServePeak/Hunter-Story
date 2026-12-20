@@ -12,9 +12,23 @@
 use serde_json::Value;
 
 pub const DRIVE_SAVE_NAME: &str = "hunterstory_save_code.txt";
+pub const CLOUD_SLOT_COUNT: usize = 3;
+pub const DRIVE_SLOT_NAMES: [&str; CLOUD_SLOT_COUNT] = [
+    "hunterstory_cloud_slot_1.txt",
+    "hunterstory_cloud_slot_2.txt",
+    "hunterstory_cloud_slot_3.txt",
+];
 pub const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 pub const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 pub const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3/files";
+
+/// Drive filename for a cloud slot (`0..CLOUD_SLOT_COUNT`), defaulting to slot 1.
+pub fn drive_slot_name(slot: u8) -> &'static str {
+    DRIVE_SLOT_NAMES
+        .get(slot as usize)
+        .copied()
+        .unwrap_or(DRIVE_SLOT_NAMES[0])
+}
 
 /// Percent-encode for query/form values (unreserved bytes pass through).
 pub fn url_encode(s: &str) -> String {
@@ -43,6 +57,31 @@ pub fn drive_list_url() -> String {
     )
 }
 
+/// List query for all non-trashed files inside appDataFolder (all 3 cloud slots + legacy file).
+pub fn drive_list_slots_query() -> String {
+    "'appDataFolder' in parents and trashed=false".to_string()
+}
+
+/// List URL for discovering all 3 cloud slots (and any legacy single-file save).
+pub fn drive_list_slots_url() -> String {
+    format!(
+        "{DRIVE_FILES_URL}?spaces=appDataFolder&q={}&fields=files(id,name)",
+        url_encode(&drive_list_slots_query())
+    )
+}
+
+/// Resolved Google Drive file ids for the 3 independent cloud save slots.
+///
+/// If Cloud Slot 1 (`hunterstory_cloud_slot_1.txt`) does not exist yet but a
+/// legacy `hunterstory_save_code.txt` is present, `read_ids[0]` falls back to
+/// the legacy file while `write_ids[0]` stays `None` so uploading to Cloud
+/// Slot 1 creates the new slot file without mutating the legacy backup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DriveSlotFiles {
+    pub read_ids: [Option<String>; CLOUD_SLOT_COUNT],
+    pub write_ids: [Option<String>; CLOUD_SLOT_COUNT],
+}
+
 /// Upload URL. `uploadType=media` is content-only: the metadata that
 /// places the file in appDataFolder travels as a multipart/related
 /// part, so a create must be `uploadType=multipart` - sending
@@ -69,15 +108,52 @@ pub fn drive_find_save_file(list: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Create (no existing file) upload body: metadata part putting the
-/// file in appDataFolder + the save code as the media part.
-pub fn drive_create_body(code: &str) -> (String, String) {
+/// Resolve file ids for the 3 cloud slots (plus legacy fallback on Cloud Slot 1 read).
+pub fn drive_find_slot_files(list: &Value) -> DriveSlotFiles {
+    let mut out = DriveSlotFiles::default();
+    let Some(files) = list.get("files").and_then(|f| f.as_array()) else {
+        return out;
+    };
+    let mut legacy_id: Option<String> = None;
+    for f in files {
+        let Some(name) = f.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let Some(id) = f.get("id").and_then(|i| i.as_str()) else {
+            continue;
+        };
+        if let Some(idx) = DRIVE_SLOT_NAMES.iter().position(|n| *n == name) {
+            out.read_ids[idx] = Some(id.to_string());
+            out.write_ids[idx] = Some(id.to_string());
+        } else if name == DRIVE_SAVE_NAME {
+            legacy_id = Some(id.to_string());
+        }
+    }
+    if out.read_ids[0].is_none() {
+        out.read_ids[0] = legacy_id;
+    }
+    out
+}
+
+/// Create (no existing file) upload body for an arbitrary file name inside appDataFolder.
+pub fn drive_create_body_named(name: &str, code: &str) -> (String, String) {
     const BOUNDARY: &str = "hs_drive_boundary_42";
-    let meta = format!(r#"{{"name":"{DRIVE_SAVE_NAME}","parents":["appDataFolder"]}}"#);
+    let meta = format!(r#"{{"name":"{name}","parents":["appDataFolder"]}}"#);
     let body = format!(
         "--{BOUNDARY}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{BOUNDARY}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{code}\r\n--{BOUNDARY}--\r\n"
     );
     (body, format!("multipart/related; boundary={BOUNDARY}"))
+}
+
+/// Create (no existing file) upload body for one of the 3 cloud save slots.
+pub fn drive_create_slot_body(slot: u8, code: &str) -> (String, String) {
+    drive_create_body_named(drive_slot_name(slot), code)
+}
+
+/// Create (no existing file) upload body: metadata part putting the
+/// file in appDataFolder + the save code as the media part.
+pub fn drive_create_body(code: &str) -> (String, String) {
+    drive_create_body_named(DRIVE_SAVE_NAME, code)
 }
 
 /// Download URL for one file id.
@@ -159,6 +235,54 @@ mod tests {
         assert_eq!(drive_find_save_file(&v).as_deref(), Some("y"));
         let empty: Value = serde_json::from_str(r#"{"files":[]}"#).unwrap();
         assert_eq!(drive_find_save_file(&empty), None);
+    }
+
+    #[test]
+    fn list_slots_url_and_create_slot_body() {
+        let u = drive_list_slots_url();
+        assert!(u.contains("spaces=appDataFolder"));
+        assert!(u.contains("trashed%3Dfalse"));
+        assert!(!u.contains("hunterstory_save_code.txt"));
+
+        let (body, ctype) = drive_create_slot_body(1, "HS1.xyz");
+        assert!(ctype.starts_with("multipart/related; boundary="));
+        assert!(body.contains(r#""name":"hunterstory_cloud_slot_2.txt""#));
+        assert!(body.contains(r#""parents":["appDataFolder"]"#));
+        assert!(body.contains("HS1.xyz"));
+    }
+
+    #[test]
+    fn find_slot_files_handles_legacy_fallback_and_override() {
+        // Legacy file only -> read slot 0 falls back, write slot 0 stays None.
+        let legacy_only: Value = serde_json::from_str(
+            r#"{"files":[{"id":"leg","name":"hunterstory_save_code.txt"},{"id":"s3","name":"hunterstory_cloud_slot_3.txt"}]}"#,
+        )
+        .unwrap();
+        let f1 = drive_find_slot_files(&legacy_only);
+        assert_eq!(f1.read_ids[0].as_deref(), Some("leg"));
+        assert_eq!(f1.write_ids[0], None);
+        assert_eq!(f1.read_ids[1], None);
+        assert_eq!(f1.write_ids[1], None);
+        assert_eq!(f1.read_ids[2].as_deref(), Some("s3"));
+        assert_eq!(f1.write_ids[2].as_deref(), Some("s3"));
+
+        // Explicit slot 1 supersedes legacy file for both read and write.
+        let all: Value = serde_json::from_str(
+            r#"{"files":[
+                {"id":"leg","name":"hunterstory_save_code.txt"},
+                {"id":"s1","name":"hunterstory_cloud_slot_1.txt"},
+                {"id":"s2","name":"hunterstory_cloud_slot_2.txt"},
+                {"id":"s3","name":"hunterstory_cloud_slot_3.txt"}
+            ]}"#,
+        )
+        .unwrap();
+        let f2 = drive_find_slot_files(&all);
+        assert_eq!(f2.read_ids[0].as_deref(), Some("s1"));
+        assert_eq!(f2.write_ids[0].as_deref(), Some("s1"));
+        assert_eq!(f2.read_ids[1].as_deref(), Some("s2"));
+        assert_eq!(f2.write_ids[1].as_deref(), Some("s2"));
+        assert_eq!(f2.read_ids[2].as_deref(), Some("s3"));
+        assert_eq!(f2.write_ids[2].as_deref(), Some("s3"));
     }
 
     #[test]

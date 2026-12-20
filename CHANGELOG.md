@@ -9,6 +9,21 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
+## [2.1.1] — 2026-12-20
+
+### Added
+
+- **3 independent Google Drive cloud save slots:** `appDataFolder` now stores `hunterstory_cloud_slot_{1..3}.txt` (with read-only fallback on Cloud Slot 1 for legacy `hunterstory_save_code.txt`). Cloud Upload uses a 2-step flow (pick Local Slot 1–3 → pick Cloud Slot 1–3 with `UPLOAD HERE` / `OVERWRITE` previews) and Cloud Download lets you pick an occupied Cloud Slot 1–3 before choosing a local destination slot across Web, Desktop, Android, and iOS.
+- **More Options navigation bar:** replaced the single bottom-left blue `Options` button with side-by-side `MISSION` (orange) and `OPTIONS` (Missions-page teal `[0, 153, 102]`) SWF buttons matching Curiosity Shop's bottom-right layout.
+
+### Changed
+
+- **Vectorized combo/multiplier burst circle:** replaced the raster `burst` sprite (`DefineSprite 1440` `blit_cxform`) in combat with a crisp vector `fill_stroke_ellipse` matching exact SWF `DefineShape 1439` / `DefineSprite 1440` / `DefineSprite 1441` radii, alpha fade, and 5 multiplier colors.
+
+### Fixed
+
+- **Curiosity Shop button actions:** fixed the swapped hit zones on `MISSION` (left, now opens `Panel::Menu`) and `SHOP` (right, now opens `Panel::Shop`).
+
 ## [2.1.0] — 2026-12-20
 
 ### Added

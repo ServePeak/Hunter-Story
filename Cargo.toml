@@ -13,7 +13,7 @@ default-members = ["crates/hs-core", "crates/hs-assets", "crates/hs-render", "cr
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "2.1.0"
+version = "2.1.1"
 
 # cont686 optimization roadmap Phase 0: opt-level 3 + LTO unlocks
 # cross-crate inlining (AssetPack::rect, apply_commas, ab_glyph traits).

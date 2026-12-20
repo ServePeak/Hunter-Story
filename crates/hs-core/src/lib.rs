@@ -24,9 +24,9 @@ pub use save::{
     RES_DYNAMIC, SLOT_COUNT,
 };
 pub use sim::{
-    as_round, latest_side, save_age_text, save_date_text, save_summary_text, Arrow, DmgNum,
-    Monster, PendingImport, Phase, PickIcon, Results, Sim, SlotChoice, SlotFlow, SlotPicker,
-    GRAVITY, GROUND_Y, HUNTER_X, HUNTER_Y, STAGE_H, STAGE_W,
+    as_round, latest_side, save_age_text, save_date_text, save_summary_text, Arrow, CloudSlotBank,
+    DmgNum, Monster, PendingImport, Phase, PickIcon, Results, Sim, SlotChoice, SlotFlow,
+    SlotPicker, GRAVITY, GROUND_Y, HUNTER_X, HUNTER_Y, STAGE_H, STAGE_W,
 };
 
 /// Port of AS2 `apply_commas` (frame_1 helper): joins digit groups with commas.

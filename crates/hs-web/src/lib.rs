@@ -8,11 +8,11 @@ mod vector_canvas;
 
 use hs_assets::AssetPack;
 use hs_core::cloud::{
-    drive_create_body, drive_download_url, drive_error_detail, drive_find_save_file,
-    drive_list_url, drive_upload_url, is_sign_in_cancel, url_encode as url_encode_form,
-    DRIVE_SCOPE, SIGN_IN_CANCELLED,
+    drive_create_slot_body, drive_download_url, drive_error_detail, drive_find_slot_files,
+    drive_list_slots_url, drive_upload_url, is_sign_in_cancel, url_encode as url_encode_form,
+    DriveSlotFiles, CLOUD_SLOT_COUNT, DRIVE_SCOPE, SIGN_IN_CANCELLED,
 };
-use hs_core::{Phase, Save, Sim, SlotBank, SlotChoice, SlotFlow};
+use hs_core::{CloudSlotBank, Phase, Save, Sim, SlotBank, SlotChoice, SlotFlow};
 use hs_render::{hit_test, DrawCmd, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -48,7 +48,7 @@ struct State {
     prof: Prof,
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
-    cloud_upload_code: Option<String>,
+    pending_drive: Option<PendingDriveOp>,
     // 1.4.1: last live (devicePixelRatio, visualViewport.scale, inner_w,
     // inner_h); the rAF poll re-fits on zoom/DSF-only changes that fire no
     // resize/ResizeObserver event (Chromium). None = baseline not sampled.
@@ -752,10 +752,11 @@ impl State {
                 true
             }
             UiAction::CloudDownload => {
-                // Fetch worker; the downloaded code opens the destination picker.
-                self.sim.transfer_msg = "Downloading from Google Drive...".to_string();
+                // Fetch the 3 cloud slots; opening CloudDownloadSource picker when ready.
+                self.sim.transfer_msg = "Loading cloud save slots from Google Drive...".to_string();
+                self.pending_drive = Some(PendingDriveOp::FetchForDownload);
                 self.scene_dirty = true;
-                self.cloud_download_async();
+                self.drive_with_token();
                 true
             }
             UiAction::PickSlot(slot) => {
@@ -805,17 +806,44 @@ impl State {
                         };
                         self.panel = Panel::Transfer;
                     }
-                    SlotChoice::Upload { save, .. } => {
-                        // Stash the chosen slot's code; the existing Drive
-                        // sign-in/fetch chain uploads it (drive_with_access_token).
-                        match hs_core::encode_save_code(&save) {
-                            Ok(code) => {
-                                self.cloud_upload_code = Some(code);
-                                self.panel = Panel::Transfer;
-                                self.cloud_upload_async();
-                            }
-                            Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                    SlotChoice::Upload {
+                        save,
+                        slot: local_slot,
+                    } => {
+                        // Step 1 picked a local slot; fetch the 3 cloud slots so Step 2 can pick a target.
+                        self.sim.transfer_msg =
+                            "Loading cloud save slots from Google Drive...".to_string();
+                        self.pending_drive =
+                            Some(PendingDriveOp::FetchForUpload { save, local_slot });
+                        self.panel = Panel::Transfer;
+                        self.drive_with_token();
+                    }
+                    SlotChoice::CloudUploadCommit {
+                        save,
+                        local_slot,
+                        cloud_slot,
+                        existing_file_id,
+                    } => match hs_core::encode_save_code(&save) {
+                        Ok(code) => {
+                            self.sim.transfer_msg = format!(
+                                "Uploading Local Slot {} to Cloud Slot {}...",
+                                local_slot + 1,
+                                cloud_slot + 1
+                            );
+                            self.pending_drive = Some(PendingDriveOp::UploadSlot {
+                                code,
+                                local_slot,
+                                cloud_slot,
+                                existing_file_id,
+                            });
+                            self.panel = Panel::Transfer;
+                            self.drive_with_token();
                         }
+                        Err(e) => self.sim.transfer_msg = format!("Encode failed: {e}"),
+                    },
+                    SlotChoice::CloudDownloadPicked { .. } => {
+                        // Core transitioned slot_picker to SlotFlow::Import for choosing the local slot.
+                        self.panel = Panel::SlotPicker;
                     }
                     SlotChoice::Invalid => {
                         // Empty source / bad index: picker stays; msg set by core.
@@ -973,12 +1001,12 @@ impl State {
     /// stored+fresh passes through; stale+refresh-token refreshes via
     /// fetch; otherwise GIS one-click sign-in (needs a client id);
     /// none of those -> guidance message.
-    fn drive_with_token(&mut self, upload: bool) {
+    fn drive_with_token(&mut self) {
         let now = wall_now_ms_js() / 1000;
         let access = google_access_token();
         let expires = google_expires_at();
         if !access.trim().is_empty() && expires > now + 60 {
-            self.drive_with_access_token(access, upload);
+            self.drive_with_access_token(access);
             return;
         }
         let refresh = google_refresh_token();
@@ -1012,13 +1040,15 @@ impl State {
                                 s.sim.transfer_msg =
                                     "Google token refresh failed. Sign in again via Cloud upload."
                                         .to_string();
+                                s.pending_drive = None;
                                 s.scene_dirty = true;
                             } else {
-                                s.drive_with_access_token(tok, upload);
+                                s.drive_with_access_token(tok);
                             }
                         }
                         Err(e) => {
                             s.sim.transfer_msg = format!("Google token refresh failed: {e}");
+                            s.pending_drive = None;
                             s.scene_dirty = true;
                         }
                     }
@@ -1027,14 +1057,15 @@ impl State {
             return;
         }
         if !client_id.trim().is_empty() {
-            self.drive_sign_in_gis(upload);
+            self.drive_sign_in_gis();
             return;
         }
+        self.pending_drive = None;
         self.sim.transfer_msg = "No Google sign-in yet. Paste 'GOOGLE_CLIENT <id>.apps.googleusercontent.com' via Import code (see README), then try again — or paste 'TOKEN <access-token>'.".to_string();
         self.scene_dirty = true;
     }
 
-    fn drive_sign_in_gis(&mut self, upload: bool) {
+    fn drive_sign_in_gis(&mut self) {
         let client_id = google_client_id();
         let state = match self_state_clone() {
             Some(st) => st,
@@ -1045,6 +1076,7 @@ impl State {
         {
             Ok(v) => v,
             Err(_) => {
+                self.pending_drive = None;
                 self.sim.transfer_msg =
                     "Google sign-in library not loaded yet — wait a moment and retry.".to_string();
                 self.scene_dirty = true;
@@ -1070,6 +1102,7 @@ impl State {
         {
             Some(f) => f,
             None => {
+                self.pending_drive = None;
                 self.sim.transfer_msg = "Google sign-in unavailable in this browser.".to_string();
                 self.scene_dirty = true;
                 return;
@@ -1085,23 +1118,19 @@ impl State {
         };
         set("client_id", &client_id);
         set("scope", DRIVE_SCOPE);
-        // Ask for a refresh token document-side too (GIS returns one on
-        // first consent); callback stores tokens then continues the
-        // pending Drive action. `upload` rides the closure.
         let cb = Closure::wrap(Box::new(move |resp: wasm_bindgen::JsValue| {
             let access =
                 js_sys::Reflect::get(&resp, &wasm_bindgen::JsValue::from_str("access_token"))
                     .ok()
                     .and_then(|v| v.as_string())
                     .unwrap_or_default();
-            // GIS reports failure (incl. the user closing the popup) in
-            // `error`; a cancel gets one plain message, not debug text.
             let err = js_sys::Reflect::get(&resp, &wasm_bindgen::JsValue::from_str("error"))
                 .ok()
                 .and_then(|v| v.as_string())
                 .unwrap_or_default();
             let mut st = state.borrow_mut();
             if access.trim().is_empty() {
+                st.pending_drive = None;
                 st.sim.transfer_msg = if is_sign_in_cancel(&err) {
                     SIGN_IN_CANCELLED.to_string()
                 } else if err.trim().is_empty() {
@@ -1115,7 +1144,7 @@ impl State {
             store_drive_tokens(&access, "", 3600);
             st.sim.transfer_msg = "Signed in to Google. Continuing cloud transfer...".to_string();
             st.scene_dirty = true;
-            st.drive_with_access_token(access, upload);
+            st.drive_with_access_token(access);
         }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
         let _ = js_sys::Reflect::set(
             &cfg,
@@ -1125,6 +1154,7 @@ impl State {
         let client_v = match init_fn.call1(&oauth2, &cfg) {
             Ok(v) => v,
             Err(_) => {
+                self.pending_drive = None;
                 self.sim.transfer_msg = "Google sign-in failed to start.".to_string();
                 self.scene_dirty = true;
                 return;
@@ -1144,61 +1174,138 @@ impl State {
         let _ = req_fn.call1(&client_v, &js_sys::Object::new());
     }
 
-    fn drive_with_access_token(&mut self, token: String, upload: bool) {
-        let state = match self_state_clone() {
-            Some(st) => st,
-            None => return,
+    fn drive_with_access_token(&mut self, token: String) {
+        let Some(op) = self.pending_drive.take() else {
+            return;
         };
-        let stashed = self.cloud_upload_code.take();
-        let code = if upload {
-            // Prefer the slot chosen in the upload picker (stashed by the
-            // PickSlot outcome); fall back to the active save for safety.
-            if let Some(c) = stashed {
-                c
-            } else {
-                match hs_core::encode_save_code(&self.sim.save) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        self.sim.transfer_msg = format!("Encode failed: {e}");
-                        self.scene_dirty = true;
-                        return;
-                    }
-                }
-            }
-        } else {
-            String::new()
+        let Some(state) = self_state_clone() else {
+            return;
         };
-        let list_url = drive_list_url();
-        let list_token = token.clone();
-        fetch_json(&list_url, "GET", list_token.trim(), None, move |result| {
-            let mut s = state.borrow_mut();
-            let found = match result {
-                Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| drive_find_save_file(&v)),
-                Err(e) => {
-                    s.sim.transfer_msg = format!("Google Drive lookup failed: {e}");
-                    s.scene_dirty = true;
-                    return;
-                }
-            };
-            if upload {
-                s.drive_upload_with_token(token, code, found);
-            } else {
-                match found {
-                    Some(id) => s.drive_download_with_token(token, id),
-                    None => {
-                        s.sim.transfer_msg =
-                            "No cloud save in your Google Drive app data yet. Cloud upload first."
-                                .to_string();
+        match op {
+            PendingDriveOp::FetchForUpload { save, local_slot } => {
+                let list_url = drive_list_slots_url();
+                let tok = token.clone();
+                fetch_json(&list_url, "GET", tok.trim(), None, move |result| {
+                    let files = match result {
+                        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                            Ok(v) => drive_find_slot_files(&v),
+                            Err(e) => {
+                                let mut s = state.borrow_mut();
+                                s.sim.transfer_msg = format!("Google Drive lookup failed: {e}");
+                                s.scene_dirty = true;
+                                return;
+                            }
+                        },
+                        Err(e) => {
+                            let mut s = state.borrow_mut();
+                            s.sim.transfer_msg = format!("Google Drive lookup failed: {e}");
+                            s.scene_dirty = true;
+                            return;
+                        }
+                    };
+                    let bank = CloudSlotBank {
+                        write_ids: files.write_ids.clone(),
+                        ..CloudSlotBank::default()
+                    };
+                    fetch_cloud_slots_web(state, token, files, 0, bank, move |s, res| {
+                        match res {
+                            Ok(cloud) => {
+                                s.sim.open_cloud_upload_picker(*save, local_slot, cloud);
+                                s.panel = Panel::SlotPicker;
+                            }
+                            Err(e) => s.sim.transfer_msg = e,
+                        }
                         s.scene_dirty = true;
-                    }
+                    });
+                });
+            }
+            PendingDriveOp::FetchForDownload => {
+                let list_url = drive_list_slots_url();
+                let tok = token.clone();
+                fetch_json(&list_url, "GET", tok.trim(), None, move |result| {
+                    let files = match result {
+                        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                            Ok(v) => drive_find_slot_files(&v),
+                            Err(e) => {
+                                let mut s = state.borrow_mut();
+                                s.sim.transfer_msg = format!("Google Drive lookup failed: {e}");
+                                s.scene_dirty = true;
+                                return;
+                            }
+                        },
+                        Err(e) => {
+                            let mut s = state.borrow_mut();
+                            s.sim.transfer_msg = format!("Google Drive lookup failed: {e}");
+                            s.scene_dirty = true;
+                            return;
+                        }
+                    };
+                    let bank = CloudSlotBank {
+                        write_ids: files.write_ids.clone(),
+                        ..CloudSlotBank::default()
+                    };
+                    fetch_cloud_slots_web(state, token, files, 0, bank, move |s, res| {
+                        match res {
+                            Ok(cloud) => {
+                                if s.sim.open_cloud_download_picker(cloud) {
+                                    s.panel = Panel::SlotPicker;
+                                }
+                            }
+                            Err(e) => s.sim.transfer_msg = e,
+                        }
+                        s.scene_dirty = true;
+                    });
+                });
+            }
+            PendingDriveOp::UploadSlot {
+                code,
+                local_slot,
+                cloud_slot,
+                existing_file_id,
+            } => {
+                if let Some(id) = existing_file_id.filter(|s| !s.trim().is_empty()) {
+                    self.drive_upload_slot_with_token(
+                        token,
+                        local_slot,
+                        cloud_slot,
+                        code,
+                        Some(id),
+                    );
+                } else {
+                    let list_url = drive_list_slots_url();
+                    let tok = token.clone();
+                    fetch_json(&list_url, "GET", tok.trim(), None, move |result| {
+                        let mut s = state.borrow_mut();
+                        let found = match result {
+                            Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+                                .ok()
+                                .and_then(|v| {
+                                    drive_find_slot_files(&v)
+                                        .write_ids
+                                        .get(cloud_slot as usize)
+                                        .and_then(|o| o.clone())
+                                }),
+                            Err(e) => {
+                                s.sim.transfer_msg = format!("Google Drive lookup failed: {e}");
+                                s.scene_dirty = true;
+                                return;
+                            }
+                        };
+                        s.drive_upload_slot_with_token(token, local_slot, cloud_slot, code, found);
+                    });
                 }
             }
-        });
+        }
     }
 
-    fn drive_upload_with_token(&mut self, token: String, code: String, existing: Option<String>) {
+    fn drive_upload_slot_with_token(
+        &mut self,
+        token: String,
+        local_slot: u8,
+        cloud_slot: u8,
+        code: String,
+        existing: Option<String>,
+    ) {
         let state = match self_state_clone() {
             Some(st) => st,
             None => return,
@@ -1211,49 +1318,73 @@ impl State {
                 code.clone(),
             ),
             None => {
-                let (body, ctype) = drive_create_body(&code);
+                let (body, ctype) = drive_create_slot_body(cloud_slot, &code);
                 ("POST", ctype, body)
             }
         };
         fetch_raw(&url, method, token.trim(), &ctype, body, move |result| {
             let mut s = state.borrow_mut();
             s.sim.transfer_msg = match result {
-                Ok(()) => "Cloud uploaded to Google Drive (hidden app data folder). Download anywhere signed in to the same Google account.".to_string(),
+                Ok(()) => format!(
+                    "Uploaded Local Slot {} to Cloud Slot {} (Google Drive app data folder). Download anywhere signed in to the same Google account.",
+                    local_slot + 1,
+                    cloud_slot + 1
+                ),
                 Err(e) => format!("Google Drive upload failed: {e}"),
             };
             s.scene_dirty = true;
         });
     }
+}
 
-    fn drive_download_with_token(&mut self, token: String, file_id: String) {
-        let state = match self_state_clone() {
-            Some(st) => st,
-            None => return,
-        };
-        let url = drive_download_url(&file_id);
-        fetch_text(&url, token.trim(), move |result| {
-            let mut s = state.borrow_mut();
-            match result {
-                Ok(text) => {
-                    let code = text.trim().to_string();
-                    drop(s);
-                    import_code_text(state, &code, "Google Drive cloud save");
-                }
-                Err(e) => {
-                    s.sim.transfer_msg = format!("Google Drive download failed: {e}");
-                    s.scene_dirty = true;
-                }
+enum PendingDriveOp {
+    FetchForUpload {
+        save: Box<Save>,
+        local_slot: u8,
+    },
+    FetchForDownload,
+    UploadSlot {
+        code: String,
+        local_slot: u8,
+        cloud_slot: u8,
+        existing_file_id: Option<String>,
+    },
+}
+
+fn fetch_cloud_slots_web<F>(
+    state: Rc<RefCell<State>>,
+    token: String,
+    files: DriveSlotFiles,
+    mut idx: usize,
+    bank: CloudSlotBank,
+    on_done: F,
+) where
+    F: FnOnce(&mut State, Result<CloudSlotBank, String>) + 'static,
+{
+    while idx < CLOUD_SLOT_COUNT && files.read_ids[idx].is_none() {
+        idx += 1;
+    }
+    if idx >= CLOUD_SLOT_COUNT {
+        let mut s = state.borrow_mut();
+        on_done(&mut s, Ok(bank));
+        return;
+    }
+    let id = files.read_ids[idx].clone().unwrap_or_default();
+    let url = drive_download_url(&id);
+    let tok = token.clone();
+    fetch_text(&url, tok.trim(), move |result| match result {
+        Ok(text) => {
+            let mut bank = bank;
+            if let Ok(save) = hs_core::decode_save_code(text.trim()) {
+                bank.slots[idx] = Some(save);
             }
-        });
-    }
-
-    fn cloud_upload_async(&mut self) {
-        self.drive_with_token(true);
-    }
-
-    fn cloud_download_async(&mut self) {
-        self.drive_with_token(false);
-    }
+            fetch_cloud_slots_web(state, token, files, idx + 1, bank, on_done);
+        }
+        Err(e) => {
+            let mut s = state.borrow_mut();
+            on_done(&mut s, Err(format!("Google Drive download failed: {e}")));
+        }
+    });
 }
 
 fn load_bank() -> SlotBank {
@@ -1593,7 +1724,7 @@ pub fn start() {
         prof: Prof::new(),
         canvas: canvas.clone(),
         ctx,
-        cloud_upload_code: None,
+        pending_drive: None,
         pres_sig: None,
     }));
     STATE_KEY.with(|c| *c.borrow_mut() = Some(state.clone()));
