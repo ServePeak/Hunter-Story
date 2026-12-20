@@ -1029,12 +1029,154 @@ def main():
         f"/// Untouched SWF badge shield bitmap (`DefineBitsLossless2 1592`, {bw}x{bh} straight RGBA).",
         f"pub const BADGE_SHIELD_1592_W: u32 = {bw};",
         f"pub const BADGE_SHIELD_1592_H: u32 = {bh};",
-        f"pub const BADGE_SHIELD_1592_RGBA: [u8; {len(brgba)}] = [",
+        f"pub static BADGE_SHIELD_1592_RGBA: [u8; {len(brgba)}] = [",
     ])
     for i in range(0, len(brgba), 16):
         chunk = ", ".join(str(v) for v in brgba[i : i + 16])
         out.append(f"    {chunk},")
     out.extend(["];", ""])
+
+    # 9. Untouched SWF skill icons (skills 1..=24 bitmaps + skill 25 vector shape 1303)
+    lossless_tags = {}
+    for t in tags:
+        if t.attrib.get("type") in ("DefineBitsLosslessTag", "DefineBitsLossless2Tag"):
+            lossless_tags[t.attrib["characterID"]] = t
+
+    def decode_lossless(cid, flip_x=False):
+        el = lossless_tags[cid]
+        fmt = int(el.attrib["bitmapFormat"])
+        if fmt != 3:
+            raise RuntimeError(f"Unexpected bitmapFormat {fmt} for bitmap {cid}")
+        w = int(el.attrib["bitmapWidth"])
+        h = int(el.attrib["bitmapHeight"])
+        ct = int(el.attrib["bitmapColorTableSize"]) + 1
+        raw = zlib.decompress(bytes.fromhex(el.attrib["zlibBitmapData"]))
+        has_alpha = el.attrib["type"] == "DefineBitsLossless2Tag"
+        bpe = 4 if has_alpha else 3
+        pal = []
+        for i in range(ct):
+            r, g, b = raw[i * bpe : i * bpe + 3]
+            a = raw[i * bpe + 3] if has_alpha else 255
+            if 0 < a < 255:
+                r = min(255, round(r * 255.0 / a))
+                g = min(255, round(g * 255.0 / a))
+                b = min(255, round(b * 255.0 / a))
+            elif a == 0:
+                r, g, b = 0, 0, 0
+            pal.append((r, g, b, a))
+        off = ct * bpe
+        stride = (w + 3) & ~3
+        rgba = []
+        for y in range(h):
+            row = off + y * stride
+            for x in range(w):
+                sx = (w - 1 - x) if flip_x else x
+                rgba.extend(pal[raw[row + sx]])
+        return w, h, rgba
+
+    def emit_static_rgba(sym_name, w, h, rgba, doc):
+        out.append(f"/// {doc} ({w}x{h} straight RGBA).")
+        out.append(f"static {sym_name}: [u8; {len(rgba)}] = [")
+        for i in range(0, len(rgba), 16):
+            chunk = ", ".join(str(v) for v in rgba[i : i + 16])
+            out.append(f"    {chunk},")
+        out.extend(["];", ""])
+
+    skill_bmps = [
+        (1, "1241", False),
+        (2, "1253", False),
+        (3, "1244", False),
+        (4, "1247", False),
+        (5, "1265", False),
+        (6, "1250", False),
+        (7, "1267", False),
+        (8, "1269", False),
+        (9, "1271", False),
+        (10, "1273", False),
+        (11, "1275", False),
+        (12, "1277", False),
+        (13, "1279", False),
+        (14, "1281", False),
+        (15, "1283", False),
+        (16, "1285", False),
+        (17, "1287", False),
+        (18, "1289", False),
+        (19, "1291", True),
+        (20, "1293", False),
+        (21, "1295", False),
+        (22, "1297", False),
+        (23, "1299", False),
+        (24, "1301", False),
+    ]
+    skill_dims = {}
+    for sk_id, cid, flip_x in skill_bmps:
+        sw, sh, srgba = decode_lossless(cid, flip_x=flip_x)
+        skill_dims[sk_id] = (sw, sh)
+        flip_note = ", flipped horizontally" if flip_x else ""
+        tag_kind = lossless_tags[cid].attrib["type"][:-3]
+        emit_static_rgba(
+            f"SKILL_ICON_{sk_id}_RGBA",
+            sw,
+            sh,
+            srgba,
+            f"Skill #{sk_id} icon (`{tag_kind} {cid}`{flip_note})",
+        )
+    # Skill #20 is unflipped on grid (DefineShape 1322) and flipped in popup (DefineShape 1294).
+    p20_w, p20_h, p20_rgba = decode_lossless("1293", flip_x=True)
+    emit_static_rgba(
+        "SKILL_ICON_20_POPUP_RGBA",
+        p20_w,
+        p20_h,
+        p20_rgba,
+        "Skill #20 popup icon (`DefineBitsLossless 1293`, flipped horizontally per DefineShape 1294)",
+    )
+
+    # Skill #25 exact vector shape (DefineShape 1303)
+    s1303 = parse_swf_shape(shapes["1303"], "1303")
+    s1303_bg_loops = get_fill_loops_for_color(s1303, (255, 3, 74, 255), "1303_bg")
+    s1303_tri_loops = get_fill_loops_for_color(s1303, (102, 102, 102, 255), "1303_tri")
+    if not s1303_bg_loops or not s1303_tri_loops:
+        raise RuntimeError("Failed to extract DefineShape 1303 loops for skill #25")
+    s1303_outer_loop = [max(s1303_bg_loops, key=loop_bbox_area)]
+    write_ops_const(out, "SKILL_25_BG_OPS", loops_to_ops(s1303_outer_loop, twip_to_px))
+    write_ops_const(out, "SKILL_25_TRI_OPS", loops_to_ops(s1303_tri_loops, twip_to_px))
+
+    out.extend([
+        "/// Draw an untouched SWF skill icon (`skill_id` in `1..=25`) at `(x, y)`.",
+        "/// Skills 1..=24 use exact SWF `DefineBitsLossless[2]` RGBA bitmaps (32x32 or 32x31);",
+        "/// skill 25 (`DefineShape 1303`) draws exact SWF vector paths.",
+        "pub fn draw_skill_icon(",
+        "    fb: &mut Framebuffer,",
+        "    skill_id: usize,",
+        "    x: f32,",
+        "    y: f32,",
+        "    for_popup: bool,",
+        ") {",
+        "    if skill_id == 25 {",
+        "        draw_fill_transformed(fb, SKILL_25_BG_OPS, x, y, 1.0, 1.0, [255, 3, 74, 255]);",
+        "        draw_stroke_transformed(fb, SKILL_25_BG_OPS, x, y, 1.0, 1.0, 1.0, [0, 0, 0, 255], true);",
+        "        draw_fill_transformed(fb, SKILL_25_TRI_OPS, x, y, 1.0, 1.0, [102, 102, 102, 255]);",
+        "        draw_stroke_transformed(fb, SKILL_25_TRI_OPS, x, y, 1.0, 1.0, 1.0, [0, 0, 0, 255], true);",
+        "        return;",
+        "    }",
+        "    let img: Option<(u32, u32, &'static [u8])> = match skill_id {",
+    ])
+    for sk_id in range(1, 25):
+        sw, sh = skill_dims[sk_id]
+        if sk_id == 20:
+            out.append(
+                f"        20 if for_popup => Some(({p20_w}, {p20_h}, &SKILL_ICON_20_POPUP_RGBA)),"
+            )
+        out.append(f"        {sk_id} => Some(({sw}, {sh}, &SKILL_ICON_{sk_id}_RGBA)),")
+    out.extend([
+        "        _ => None,",
+        "    };",
+        "    if let Some((w, h, rgba)) = img {",
+        "        fb.blit_static_rgba(w, h, rgba, x, y, w as f32, h as f32);",
+        "    }",
+        "}",
+        "",
+    ])
 
     with open(OUT_PATH, "w", encoding="utf-8") as f:
         f.write("\n".join(out))

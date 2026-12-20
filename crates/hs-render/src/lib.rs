@@ -882,6 +882,21 @@ impl Renderer {
         );
     }
 
+    /// Draw the untouched 32×32 golden shield (`DefineBitsLossless2 1592`) on a badge card.
+    /// SWF `DefineSprite 1600` frames 2/3 place shape `1593` at `(-7.7, -6.2)` scaled `0.5×`,
+    /// yielding exact card-relative bounds `(cx - 1.0, cy - 3.0, 32.0, 32.0)`.
+    fn draw_badge_card_shield(fb: &mut Framebuffer, cx: i32, cy: i32) {
+        fb.blit_static_rgba(
+            swf_vectors::BADGE_SHIELD_1592_W,
+            swf_vectors::BADGE_SHIELD_1592_H,
+            &swf_vectors::BADGE_SHIELD_1592_RGBA,
+            cx as f32 - 1.0,
+            cy as f32 - 3.0,
+            32.0,
+            32.0,
+        );
+    }
+
     /// Base RGB color of each in-game fired arrow (`DefineShape 1158..1170`).
     fn arrow_base_rgb(st: i32) -> [i32; 3] {
         match st {
@@ -1417,7 +1432,7 @@ impl Renderer {
             }
             Panel::Badges => {
                 fb.fill_rect(0, 0, 640, 300, WHITE);
-                self.render_badges(sim, pack, fb, zones);
+                self.render_badges(sim, fb, zones);
             }
             Panel::TotalStats => {
                 fb.fill_rect(0, 0, 640, 300, WHITE);
@@ -1425,7 +1440,7 @@ impl Renderer {
             }
             Panel::SecretBadges => {
                 fb.fill_rect(0, 0, 640, 300, WHITE);
-                self.render_secret_badges(sim, pack, fb, zones);
+                self.render_secret_badges(sim, fb, zones);
             }
             Panel::DeleteConfirm => {
                 fb.fill_rect(0, 0, 640, 300, WHITE);
@@ -1528,24 +1543,17 @@ impl Renderer {
             }
             Panel::Skills => {
                 fb.fill_rect(0, 0, 640, 300, WHITE);
-                self.render_hub(sim, pack, fb, zones, s.skillpage);
+                self.render_hub(sim, fb, zones, s.skillpage);
             }
             _ => {
                 fb.fill_rect(0, 0, 640, 300, WHITE);
-                self.render_hub(sim, pack, fb, zones, s.skillpage);
+                self.render_hub(sim, fb, zones, s.skillpage);
             }
         }
         let _ = (s, page);
     }
 
-    fn render_hub(
-        &self,
-        sim: &Sim,
-        pack: &AssetPack,
-        fb: &mut Framebuffer,
-        zones: &mut Vec<Zone>,
-        skills: bool,
-    ) {
+    fn render_hub(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>, skills: bool) {
         let s = &sim.save;
         // 1224 missions sprite abs origin (235,-54); rows at rel y 45*i+11, x455 abs
         let off = (s.pageoffset.clamp(0.0, 85.0)) as i32;
@@ -1839,7 +1847,7 @@ impl Renderer {
         self.draw_text_rot90_ccw(fb, 11.5, 68.5, 11.0, BLACK, true, "Skill");
         self.draw_text_rot90_ccw(fb, 11.5, 105.0, 11.0, BLACK, true, "Stats");
         if skills {
-            self.render_skillstat(sim, pack, fb, zones);
+            self.render_skillstat(sim, fb, zones);
         } else {
             self.render_stats(sim, fb);
         }
@@ -2026,13 +2034,7 @@ impl Renderer {
         }
     }
 
-    fn render_skillstat(
-        &self,
-        sim: &Sim,
-        pack: &AssetPack,
-        fb: &mut Framebuffer,
-        zones: &mut Vec<Zone>,
-    ) {
+    fn render_skillstat(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
         // 1331 abs origin (32,52) (1375@(18,-46)+1363@(8,59)+1333@(59,117)+1331@(-53,-78)).
         const TAB_COLORS: [[u8; 4]; 6] = [
             [153, 153, 153, 255],
@@ -2053,28 +2055,10 @@ impl Renderer {
             [0, 0, 0, 255],
             TAB_COLORS[tab - 1],
         );
-        // Blit only the 32x32 skill icons (cropped cleanly from skillgrid).
-        if let Some(gr) = pack.rect("skillgrid", tab - 1) {
-            for &(_, cx, cy) in skill_cells_for_tab(tab).iter() {
-                let ir = hs_assets::Rect {
-                    x: gr.x + (6 + cx) as u32,
-                    y: gr.y + (12 + cy) as u32,
-                    w: 32,
-                    h: 32,
-                    ox: 0.0,
-                    oy: 0.0,
-                    frame: 0,
-                };
-                fb.blit_at(
-                    pack,
-                    ir,
-                    (32 + cx) as f32,
-                    (52 + cy) as f32,
-                    1.0,
-                    false,
-                    1.0,
-                );
-            }
+        // Draw untouched SWF skill icons directly (DefineBitsLossless[2] 1..=24 + vector 25),
+        // avoiding FFDec's baked skillinfo_mc hover popup in skillgrid frames 2..6.
+        for &(n, cx, cy) in skill_cells_for_tab(tab).iter() {
+            swf_vectors::draw_skill_icon(fb, n, (32 + cx) as f32, (52 + cy) as f32, false);
         }
         // spleft 1240 rel1331 (34,185) => abs (66,237)
         self.draw_field(
@@ -2174,7 +2158,7 @@ impl Renderer {
             for (n, cx, cy) in skill_cells_for_tab(tab).iter() {
                 let (gx, gy) = ((32 + cx) as f32, (52 + cy) as f32);
                 if mx >= gx && mx < gx + 32.0 && my >= gy && my < gy + 32.0 {
-                    self.render_skill_popup(sim, pack, fb, *n, mx, my);
+                    self.render_skill_popup(sim, fb, *n, mx, my);
                     break;
                 }
             }
@@ -2194,15 +2178,7 @@ impl Renderer {
         }
     }
 
-    fn render_skill_popup(
-        &self,
-        sim: &Sim,
-        pack: &AssetPack,
-        fb: &mut Framebuffer,
-        n: usize,
-        mx: f32,
-        my: f32,
-    ) {
+    fn render_skill_popup(&self, sim: &Sim, fb: &mut Framebuffer, n: usize, mx: f32, my: f32) {
         // 1304 frame2: bg 1256 navy (0,0,102) 182x120 at (-4.3,-4.3) scale(1,1.304); fields rel below.
         let mut info = sim.save.skill_info(n);
         if n == 24 && sim.popup_allows {
@@ -2252,22 +2228,8 @@ impl Renderer {
         let pk: [u8; 3] = [255, 204, 204];
         let hc = if info.red { red } else { wh };
         let tc = if info.red { wh } else { pk };
-        // Icon tile: SWF per-skill frames place a 32x32 shape at local (0,0); the pack
-        // frame is the whole 1304 export whose canvas origin sits at bounds-min
-        // (-4.3,-4.3), so the tile lives at export (+4,+4). Crop exactly that (cont666);
-        // the old (0,0,40x40) crop shifted the icon +4,+4 with navy margin showing.
-        if let Some(fr) = pack.rect("skillinfo", n) {
-            let ir = hs_assets::Rect {
-                x: fr.x + 4,
-                y: fr.y + 4,
-                w: 32,
-                h: 32,
-                ox: 0.0,
-                oy: 0.0,
-                frame: 0,
-            };
-            fb.blit_at(pack, ir, ox as f32, oy as f32, 1.0, false, 1.0);
-        }
+        // Draw untouched SWF skill icon directly (clean corners, exact horizontal flip for #19/#20).
+        swf_vectors::draw_skill_icon(fb, n, ox as f32, oy as f32, true);
         self.draw_field_b(
             fb,
             ox as f32 + 39.0,
@@ -4808,13 +4770,7 @@ impl Renderer {
         ); // btn1588 place (500.25,242.1) shape1521 (-1.6,-1.6,75.6,50.3)
     }
 
-    fn render_secret_badges(
-        &self,
-        sim: &Sim,
-        pack: &AssetPack,
-        fb: &mut Framebuffer,
-        zones: &mut Vec<Zone>,
-    ) {
+    fn render_secret_badges(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
         // Frame 11: badge_mc 1600 @(398.35,-88.65) same card code as frame10; sbadgepageoffset; arrows 1611/1612; back 1604 -> frame10.
         let s = &sim.save;
         let off = s.sbadgepageoffset.clamp(0.0, 20.0) as i32;
@@ -4882,7 +4838,6 @@ impl Renderer {
                 break;
             }
             let (cx, cy) = if j < 3 { (20, 80 + 65 * j) } else { (296, 15) };
-            fb.fill_rect(cx, cy, 262, 60, WHITE);
             let b = BADGES
                 .iter()
                 .find(|b| b.key == ["x1", "x2", "x3", "x4"][idx]);
@@ -4900,17 +4855,7 @@ impl Renderer {
                         [217, 64, 79, 255]
                     };
                     fb.fill_rect_cov(cx as f32 - 5.7, cy as f32 - 6.3, 275.5, 64.0, bgc); // cont685: shape1256 scaled true geometry (was fitted hard 262x60)
-                    self.blit(
-                        fb,
-                        pack,
-                        if seen { "badgeicon" } else { "badgeicon3" },
-                        0,
-                        cx as f32 - 0.7,
-                        cy as f32 - 1.3,
-                        1.0,
-                        false,
-                        1.0,
-                    ); // pack art already at display size (gold ink 23px @rect(5,6)); lands gold at rel (3.3,1.7) like SWF 1593@0.5
+                    Self::draw_badge_card_shield(fb, cx, cy);
                     self.draw_field_b(
                         fb,
                         cx as f32 + 39.0,
@@ -4947,18 +4892,14 @@ impl Renderer {
                     ); // 1599 place (2.45,36.15) fh11 (cont681)
                 }
             } else {
-                fb.blit_cxform_scaled(
-                    pack,
-                    pack.rect("badgeicon", 0),
-                    cx as f32 - 0.7,
-                    cy as f32 - 1.3,
-                    1.0,
-                    false,
-                    1.0,
-                    [0, 0, 0],
-                    [0, 0, 0],
-                    87,
-                ); // 1600 f1: neg mults clamp to black silhouette, alpha87
+                // 1600 f1: full-card shape 1256 with negative RGB mults (black) at alphaMult 87/256 over white -> [168,168,168]
+                fb.fill_rect_cov(
+                    cx as f32 - 5.7,
+                    cy as f32 - 6.3,
+                    275.5,
+                    64.0,
+                    [168, 168, 168, 255],
+                );
                 self.draw_field_b(
                     fb,
                     cx as f32 + 1.5,
@@ -4983,13 +4924,7 @@ impl Renderer {
         ); // 1604 shape1152 hit 35x29
     }
 
-    fn render_badges(
-        &self,
-        sim: &Sim,
-        pack: &AssetPack,
-        fb: &mut Framebuffer,
-        zones: &mut Vec<Zone>,
-    ) {
+    fn render_badges(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
         let s = &sim.save;
         let off = s.badgepageoffset.clamp(0.0, 20.0) as i32;
         let mut earned = 0i64;
@@ -5064,7 +4999,6 @@ impl Renderer {
                 (296, 15 + 65 * (j - 3))
             };
             let b = BADGES.get((bid - 1) as usize);
-            fb.fill_rect(cx, cy, 262, 60, WHITE);
             if let Some(b) = b {
                 let has = s.badge(b.key);
                 let highbadge = BADGES
@@ -5090,17 +5024,7 @@ impl Renderer {
                         [217, 64, 79, 255]
                     }; // 1593 alpha192 navy/red over white
                     fb.fill_rect_cov(cx as f32 - 5.7, cy as f32 - 6.3, 275.5, 64.0, bgc); // cont685: shape1256 scaled true geometry (was fitted hard 262x60)
-                    self.blit(
-                        fb,
-                        pack,
-                        if seen { "badgeicon" } else { "badgeicon3" },
-                        0,
-                        cx as f32 - 0.7,
-                        cy as f32 - 1.3,
-                        1.0,
-                        false,
-                        1.0,
-                    ); // pack art at display size; gold ink lands rel (3.3,1.7) (SWF 1593@0.5 ink)
+                    Self::draw_badge_card_shield(fb, cx, cy);
                     self.draw_field_b(
                         fb,
                         cx as f32 + 39.0,
@@ -5136,19 +5060,14 @@ impl Renderer {
                         None,
                     ); // 1596 place (2.45,36.15) fh11 (cont681)
                 } else {
-                    // Locked frame1: shield icon + bname "#bid" in grey (1591 color 204,204,204, font1205)
-                    fb.blit_cxform_scaled(
-                        pack,
-                        pack.rect("badgeicon", 0),
-                        cx as f32 - 0.7,
-                        cy as f32 - 1.3,
-                        1.0,
-                        false,
-                        1.0,
-                        [0, 0, 0],
-                        [0, 0, 0],
-                        87,
-                    ); // 1600 f1: neg mults clamp to black silhouette, alpha87 // 1600 f1 icon alphaMult 87/256
+                    // 1600 f1: full-card shape 1256 with negative RGB mults (black) at alphaMult 87/256 over white -> [168,168,168]
+                    fb.fill_rect_cov(
+                        cx as f32 - 5.7,
+                        cy as f32 - 6.3,
+                        275.5,
+                        64.0,
+                        [168, 168, 168, 255],
+                    );
                     self.draw_field_b(
                         fb,
                         cx as f32 + 1.5,
@@ -7974,9 +7893,10 @@ mod tests {
             .unwrap();
         let after = &cmds[bg_idx + 1..];
         assert!(
-            after
-                .iter()
-                .any(|c| matches!(c, DrawCmd::Image { .. } | DrawCmd::GlyphRun { .. })),
+            after.iter().any(|c| matches!(
+                c,
+                DrawCmd::StaticImage { .. } | DrawCmd::Image { .. } | DrawCmd::GlyphRun { .. }
+            )),
             "popup icon/text commands must follow the background fill"
         );
     }
@@ -8025,7 +7945,8 @@ mod tests {
             .filter(|c| {
                 matches!(
                     c,
-                    DrawCmd::Image { sw, sh, .. } if (*sw - 32.0).abs() < 0.01 && (*sh - 32.0).abs() < 0.01
+                    DrawCmd::StaticImage { dw, dh, .. }
+                        if (*dw - 32.0).abs() < 0.01 && (31.0..=32.0).contains(dh)
                 )
             })
             .count();
@@ -8061,6 +7982,197 @@ mod tests {
                 }
             )),
             "Stats mode must not emit the old white-out FillRect over skills"
+        );
+    }
+
+    #[test]
+    fn badge_cards_have_no_white_bleed_and_locked_card_is_full_gray() {
+        use crate::vector::DrawCmd;
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let px_rgb = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * fb.w + x) * 4) as usize;
+            [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+        };
+
+        // Reproduce the user's save: level 137 with no badges yet. Entering Badges
+        // runs badgemenutest() which unlocks #2..#5 (unseen) and leaves #1 locked.
+        let save = hs_core::Save {
+            level: 137.0,
+            lastver: 122.0,
+            ..hs_core::Save::default()
+        };
+        let mut sim = hs_core::Sim::new(save);
+        sim.view_badges();
+        sim.badge_seen_snap = sim.badge_seen_snapshot();
+
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        r.render(&sim, &pack, Panel::Badges, 0, &mut fb);
+        let cmds = fb.take_commands().expect("recording active");
+
+        // Locked card #1 at (20, 80): full gray [168, 168, 168] card with NO shield icon.
+        assert_eq!(px_rgb(&fb, 200, 100), [168, 168, 168]);
+        assert_eq!(px_rgb(&fb, 250, 120), [168, 168, 168]);
+        let mut found_num1 = false;
+        for y in 82..112 {
+            for x in 22..56 {
+                if px_rgb(&fb, x, y) == [204, 204, 204] {
+                    found_num1 = true;
+                }
+            }
+        }
+        assert!(found_num1, "locked card #1 must draw '#1' in [204,204,204]");
+
+        // Earned unseen card #2 at (20, 145): red [217, 64, 79] with transparent shield corners.
+        assert_eq!(px_rgb(&fb, 19, 142), [217, 64, 79]);
+        assert_eq!(px_rgb(&fb, 50, 142), [217, 64, 79]);
+        let has_gold = (143..173).any(|y| {
+            (20..50).any(|x| {
+                let c = px_rgb(&fb, x, y);
+                c[0] > 200 && c[1] > 160 && c[2] < 80
+            })
+        });
+        assert!(has_gold, "earned card #2 must draw golden shield pixels");
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                DrawCmd::StaticImage {
+                    w: 32,
+                    h: 32,
+                    x,
+                    y,
+                    dw: 32.0,
+                    dh: 32.0,
+                    ..
+                } if (*x - 19.0).abs() < 0.01 && (*y - 142.0).abs() < 0.01
+            )),
+            "earned card #2 must emit StaticImage shield at (19.0, 142.0, 32x32)"
+        );
+
+        // Seen card #2 after re-entering Badges: navy [64, 64, 140] with zero white bleed.
+        sim.view_badges();
+        sim.badge_seen_snap = sim.badge_seen_snapshot();
+        let mut fb_seen = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Badges, 0, &mut fb_seen);
+        assert_eq!(px_rgb(&fb_seen, 19, 142), [64, 64, 140]);
+        assert_eq!(px_rgb(&fb_seen, 50, 142), [64, 64, 140]);
+
+        // Secret badges: x1 locked gray, x2 earned unseen red -> seen navy.
+        let mut ssave = hs_core::Save {
+            lastver: 122.0,
+            hasxbadge: true,
+            ..hs_core::Save::default()
+        };
+        ssave.badgx[1] = true;
+        let mut ssim = hs_core::Sim::new(ssave);
+        ssim.badge_seen_snap = ssim.badge_seen_snapshot();
+        let mut fb_sec = Framebuffer::new();
+        r.render(&ssim, &pack, Panel::SecretBadges, 0, &mut fb_sec);
+        assert_eq!(px_rgb(&fb_sec, 200, 100), [168, 168, 168]);
+        assert_eq!(px_rgb(&fb_sec, 19, 142), [217, 64, 79]);
+        assert_eq!(px_rgb(&fb_sec, 50, 142), [217, 64, 79]);
+        ssim.save.badge_seen.insert("x2".to_string(), true);
+        ssim.badge_seen_snap = ssim.badge_seen_snapshot();
+        let mut fb_sec_seen = Framebuffer::new();
+        r.render(&ssim, &pack, Panel::SecretBadges, 0, &mut fb_sec_seen);
+        assert_eq!(px_rgb(&fb_sec_seen, 19, 142), [64, 64, 140]);
+        assert_eq!(px_rgb(&fb_sec_seen, 50, 142), [64, 64, 140]);
+    }
+
+    #[test]
+    fn skill_icons_all_tabs_clean_without_popup_overlap() {
+        let pack = AssetPack::load();
+        let mut r = Renderer::new(&pack);
+        r.mouse = (-100.0, -100.0);
+        let px_rgb = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * fb.w + x) * 4) as usize;
+            [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+        };
+
+        let render_tab = |tab: usize| -> Framebuffer {
+            let save = hs_core::Save {
+                lastver: 122.0,
+                level: 137.0,
+                skillpage: true,
+                skilltab: tab,
+                rank1sp: 42.0,
+                rank2sp: 45.0,
+                rank3sp: 120.0,
+                rank4sp: 150.0,
+                rank5sp: 90.0,
+                ..hs_core::Save::default()
+            };
+            let sim = hs_core::Sim::new(save);
+            let mut fb = Framebuffer::new();
+            r.render(&sim, &pack, Panel::Skills, 0, &mut fb);
+            fb
+        };
+
+        // Tab 2 (pink): transparent corner of skill #10 at (96, 116) must be pure pink.
+        let fb2 = render_tab(2);
+        assert_eq!(px_rgb(&fb2, 96, 116), [255, 204, 204]);
+
+        // Tab 3 (teal): transparent corners of skill #13 (96, 116) and #15 (160, 116).
+        let fb3 = render_tab(3);
+        assert_eq!(px_rgb(&fb3, 96, 116), [153, 204, 204]);
+        assert_eq!(px_rgb(&fb3, 160, 116), [153, 204, 204]);
+
+        // Tab 4 (yellow): gap between cells (128, 132) must be yellow, and no navy popup
+        // pixels may appear inside skill #18 (96, 116) or #17 (160, 116).
+        let fb4 = render_tab(4);
+        assert_eq!(px_rgb(&fb4, 128, 132), [255, 255, 102]);
+        for (bx, by) in [(96u32, 116u32), (160, 116)] {
+            let has_navy = (by..by + 32).any(|y| {
+                (bx..bx + 32).any(|x| {
+                    let c = px_rgb(&fb4, x, y);
+                    c == [0, 0, 102] || c == [64, 64, 102]
+                })
+            });
+            assert!(
+                !has_navy,
+                "Tab 4 skill cell ({bx},{by}) must not contain baked popup navy pixels"
+            );
+        }
+
+        // Tab 5 (white): transparent corner of skill #22 at (96, 116) must be white,
+        // and vector skill #25 at (32, 116) must show pink bg + gray triangle.
+        let fb5 = render_tab(5);
+        assert_eq!(px_rgb(&fb5, 96, 116), [255, 255, 255]);
+        let has_pink = (116..148).any(|y| (32..64).any(|x| px_rgb(&fb5, x, y) == [255, 3, 74]));
+        let has_gray = (116..148).any(|y| (32..64).any(|x| px_rgb(&fb5, x, y) == [102, 102, 102]));
+        assert!(
+            has_pink,
+            "skill #25 must render pink rounded rect [255,3,74]"
+        );
+        assert!(
+            has_gray,
+            "skill #25 must render gray triangle [102,102,102]"
+        );
+
+        // Hovering skill #25 on Tab 5 renders its vector icon cleanly over the popup backdrop.
+        r.mouse = (48.0, 132.0);
+        let save5 = hs_core::Save {
+            lastver: 122.0,
+            level: 137.0,
+            skillpage: true,
+            skilltab: 5,
+            rank1sp: 42.0,
+            rank2sp: 45.0,
+            rank3sp: 120.0,
+            rank4sp: 150.0,
+            rank5sp: 90.0,
+            ..hs_core::Save::default()
+        };
+        let sim5 = hs_core::Sim::new(save5);
+        let mut fb5_pop = Framebuffer::new();
+        r.render(&sim5, &pack, Panel::Skills, 0, &mut fb5_pop);
+        let pop_pink = (132..164).any(|y| (48..80).any(|x| px_rgb(&fb5_pop, x, y) == [255, 3, 74]));
+        let pop_gray =
+            (132..164).any(|y| (48..80).any(|x| px_rgb(&fb5_pop, x, y) == [102, 102, 102]));
+        assert!(
+            pop_pink && pop_gray,
+            "skill #25 popup must render vector icon"
         );
     }
 

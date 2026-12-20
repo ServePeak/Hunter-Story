@@ -9,6 +9,14 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
+## [2.0.1] — 2026-12-20
+
+### Fixed
+
+- **Badge card icons & locked badge cards** (all quality modes): replaced the white-masked `badgeicon`/`badgeicon3` atlas crops on earned `Badges` and `Secret Badges` cards with the untouched transparent `32×32` `DefineBitsLossless2 1592` shield bitmap (`DrawCmd::StaticImage`) at exact SWF card coordinates, eliminating white background bleed. Fixed locked badge cards (e.g. `#1`) to render the full-card gray `[168, 168, 168]` SWF frame-1 backdrop without a bogus shield silhouette so locked `#N` numbers are clearly visible.
+- **Skill icons overlapped by hover popup on Tabs 2–5** (all quality modes): replaced cropped `skillgrid`/`skillinfo` atlas tiles (where FFDec baked `skillinfo_mc` over cells `(64, 64)` and `(128, 64)`) with all 25 untouched SWF skill icons extracted directly from `analysis/hunter.xml` (`DefineBitsLossless[2]` bitmaps for skills `#1–#24` preserving native `32×31` dims and exact horizontal flips for `#19`/`#20`, plus exact vector paths for `#25` `DefineShape 1303`).
+- **Web Pages cache-busting**: appended `?v=__HS_VERSION__` to `./hs_web.js` and `./hs_web_bg.wasm` in `web/index.html` so new deployments immediately load fresh JS/WASM instead of stale 10-minute cached bundles.
+
 ## [2.0.0] — 2026-12-20
 
 ### Added
