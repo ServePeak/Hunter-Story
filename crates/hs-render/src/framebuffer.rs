@@ -604,8 +604,8 @@ impl Framebuffer {
         }
     }
 
-    /// Draw a static embedded straight-RGBA bitmap into `(x, y, dw, dh)` using
-    /// clamped premultiplied bilinear interpolation with analytic rect-edge coverage.
+    /// Draw a static embedded straight-RGBA pixel-art bitmap into `(x, y, dw, dh)` using
+    /// nearest-neighbor pixel scaling with analytic rect-edge coverage.
     #[allow(clippy::too_many_arguments)]
     pub fn blit_static_rgba(
         &mut self,
@@ -617,7 +617,31 @@ impl Framebuffer {
         dw: f32,
         dh: f32,
     ) {
-        if w == 0 || h == 0 || dw <= 0.0 || dh <= 0.0 || rgba.len() < (w * h * 4) as usize {
+        self.blit_static_rgba_alpha(w, h, rgba, x, y, dw, dh, 1.0);
+    }
+
+    /// Draw a static embedded straight-RGBA bitmap into `(x, y, dw, dh)` with
+    /// global opacity `alpha` in `[0.0, 1.0]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_static_rgba_alpha(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: &'static [u8],
+        x: f32,
+        y: f32,
+        dw: f32,
+        dh: f32,
+        alpha: f32,
+    ) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if w == 0
+            || h == 0
+            || dw <= 0.0
+            || dh <= 0.0
+            || alpha <= 0.0
+            || rgba.len() < (w * h * 4) as usize
+        {
             return;
         }
         self.rec(DrawCmd::StaticImage {
@@ -628,6 +652,7 @@ impl Framebuffer {
             y,
             dw,
             dh,
+            alpha,
         });
         let _sem = self.sem();
         let x0 = x.floor().max(0.0) as i32;
@@ -640,58 +665,36 @@ impl Framebuffer {
         self.mark_dirty(y0, y1);
         let max_sx = (w - 1) as i32;
         let max_sy = (h - 1) as i32;
-        let sample_pm = |sx: i32, sy: i32| -> [f32; 4] {
-            let cx = sx.clamp(0, max_sx) as usize;
-            let cy = sy.clamp(0, max_sy) as usize;
-            let o = (cy * w as usize + cx) * 4;
-            let a = rgba[o + 3] as f32 / 255.0;
-            [
-                rgba[o] as f32 * a,
-                rgba[o + 1] as f32 * a,
-                rgba[o + 2] as f32 * a,
-                a,
-            ]
-        };
         for py in y0..y1 {
             let oy = ((py as f32 + 1.0).min(y + dh) - (py as f32).max(y)).max(0.0);
             if oy <= 0.0 {
                 continue;
             }
-            let v = ((py as f32 + 0.5 - y) / dh) * (h as f32) - 0.5;
-            let sy0 = v.floor() as i32;
-            let fy = (v - sy0 as f32).clamp(0.0, 1.0);
+            let sy = ((((py as f32 + 0.5 - y) / dh) * (h as f32)).floor() as i32).clamp(0, max_sy)
+                as usize;
+            let row = sy * w as usize;
             for px in x0..x1 {
                 let ox = ((px as f32 + 1.0).min(x + dw) - (px as f32).max(x)).max(0.0);
-                let cov = ox * oy;
+                let cov = ox * oy * alpha;
                 if cov <= 0.003 {
                     continue;
                 }
-                let u = ((px as f32 + 0.5 - x) / dw) * (w as f32) - 0.5;
-                let sx0 = u.floor() as i32;
-                let fx = (u - sx0 as f32).clamp(0.0, 1.0);
-                let c00 = sample_pm(sx0, sy0);
-                let c10 = sample_pm(sx0 + 1, sy0);
-                let c01 = sample_pm(sx0, sy0 + 1);
-                let c11 = sample_pm(sx0 + 1, sy0 + 1);
-                let w00 = (1.0 - fx) * (1.0 - fy);
-                let w10 = fx * (1.0 - fy);
-                let w01 = (1.0 - fx) * fy;
-                let w11 = fx * fy;
-                let pr = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) * cov;
-                let pg = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) * cov;
-                let pb = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) * cov;
-                let pa = (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11) * cov;
+                let sx = ((((px as f32 + 0.5 - x) / dw) * (w as f32)).floor() as i32)
+                    .clamp(0, max_sx) as usize;
+                let o = (row + sx) * 4;
+                let pa = (rgba[o + 3] as f32 / 255.0) * cov;
                 if pa <= 0.001 {
                     continue;
                 }
                 if let Some(i) = self.idx(px, py) {
                     let inv = 1.0 - pa;
-                    self.pixels[i] =
-                        (pr + self.pixels[i] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                    self.pixels[i + 1] = (pg + self.pixels[i + 1] as f32 * inv)
+                    self.pixels[i] = (rgba[o] as f32 * pa + self.pixels[i] as f32 * inv)
                         .round()
                         .clamp(0.0, 255.0) as u8;
-                    self.pixels[i + 2] = (pb + self.pixels[i + 2] as f32 * inv)
+                    self.pixels[i + 1] = (rgba[o + 1] as f32 * pa + self.pixels[i + 1] as f32 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    self.pixels[i + 2] = (rgba[o + 2] as f32 * pa + self.pixels[i + 2] as f32 * inv)
                         .round()
                         .clamp(0.0, 255.0) as u8;
                     self.pixels[i + 3] = 255;
@@ -2451,8 +2454,10 @@ mod recorder_tests {
             let i = ((y * fb.w + x) * 4) as usize;
             [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
         };
-        let tl = px(&fb, 10, 10);
-        assert!(tl[0] > 220 && tl[1] < 40, "top-left red, got {tl:?}");
+        // Nearest-neighbor pixel scaling: crisp boundary between red [10..13] and green [14..17].
+        assert_eq!(px(&fb, 10, 10), [255, 0, 0]);
+        assert_eq!(px(&fb, 13, 10), [255, 0, 0]);
+        assert_eq!(px(&fb, 14, 10), [0, 255, 0]);
         // 3px stroke centered on y=20 spans [18.5, 21.5]: pixel 18 is 50% black/white,
         // pixels 19 & 20 are solid black, pixel 21 is 50% black/pink, pixel 22 is solid pink.
         assert_eq!(px(&fb, 70, 19), [0, 0, 0]);

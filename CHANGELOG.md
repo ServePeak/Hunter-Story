@@ -9,6 +9,23 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
+## [2.1.0] — 2026-12-20
+
+### Added
+
+- **Uncompressed 32×32 pixel-art skill, badge, and HUD icons (`New` quality):** tracked the 20 uncompressed source PNGs in `assets/icons/` and updated `tools/gen_swf_vectors.py` to generate crisp 32×32 straight-RGBA sprites for skills `#1–#25`, the badge shield (`badges.png`), combat HUD `arrowtype`/`shottype`, and Options Key Config hotkey icons.
+- **Rebuilt derived icons matching MapleStory's classic pixel style:** `#2 Critical Force` with a clean white background, `#5 Critical Chance`, framed `#6/#8/#11` quiver icons, `#16 Bow Expertise` with clean transparent corners and denoised whites/blacks, V-job `#21 Advanced Booster` (with clean pink border corners), `#22 Skip Arrow` (vertically flipped burst flood-filled to neon green/cyan-white), `#23 Judgment Arrows`, `#25 B55 S.PIKE` (redrawn in the matching 32×32 rounded-square pink pixel-art style), and padded 32×32 `Normal Arrows` HUD icon.
+- **Quality-aware icon sets:** **`Original`** quality retains the untouched original SWF bitmaps (`1241–1301`, `1411`, `1592`) and original SWF vector `#25` (`DefineShape 1303`), while **`New`** quality renders the uncompressed/rebuilt pixel-art icons.
+
+### Changed
+
+- **Nearest-neighbor pixel scaling for `StaticImage` icons:** disabled image smoothing during icon draws on both Web Canvas2D (`imageSmoothingEnabled = false` scoped inside `save()`/`restore()`) and the CPU framebuffer (`blit_static_rgba_alpha`) so 64×64 badge shields and high-DPR icons stay crisp without bilinear blur.
+- Added global `alpha` support to `DrawCmd::StaticImage` and routed combat HUD (`arrowtype`/`shottype`) and Options Key Config hotkey icons through `swf_vectors`.
+
+### Fixed
+
+- Realigned Tab 5 skill `#21` (`Advanced Booster`) from `(1, 0)` to `(0, 0)` so its icon, hit box, and hover popup align identically to `#1/#7/#14/#16/#24` on the other tabs.
+
 ## [2.0.1] — 2026-12-20
 
 ### Fixed

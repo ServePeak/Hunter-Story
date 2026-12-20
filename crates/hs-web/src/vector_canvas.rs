@@ -404,13 +404,21 @@ impl VectorReplayer {
                 y,
                 dw,
                 dh,
+                alpha,
             } => {
                 let Some(img) = self.get_static_image(*w, *h, rgba) else {
                     return false;
                 };
+                // Pixel-art skill/badge icons: nearest-neighbor scaling keeps edges crisp.
+                main.save();
+                main.set_image_smoothing_enabled(false);
+                if *alpha < 0.999 {
+                    main.set_global_alpha(*alpha as f64);
+                }
                 let _ = main.draw_image_with_html_canvas_element_and_dw_and_dh(
                     &img, *x as f64, *y as f64, *dw as f64, *dh as f64,
                 );
+                main.restore();
                 true
             }
 

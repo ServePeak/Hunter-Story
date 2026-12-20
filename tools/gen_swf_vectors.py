@@ -12,11 +12,613 @@ import math
 import os
 import xml.etree.ElementTree as ET
 import zlib
-from collections import defaultdict
+from collections import defaultdict, deque
+
+from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 XML_PATH = os.path.join(ROOT, "analysis", "hunter.xml")
+ICONS_DIR = os.path.join(ROOT, "assets", "icons")
 OUT_PATH = os.path.join(ROOT, "crates", "hs-render", "src", "swf_vectors.rs")
+
+# Exact 6 transparent pixels per corner of a standard 32x32 MapleStory skill icon.
+ICON_CORNER_PIXELS = {
+    (0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (0, 2),
+    (31, 0), (30, 0), (29, 0), (31, 1), (30, 1), (31, 2),
+    (0, 31), (1, 31), (2, 31), (0, 30), (1, 30), (0, 29),
+    (31, 31), (30, 31), (29, 31), (31, 30), (30, 30), (31, 29),
+}
+
+
+def lerp_rgb(c0, c1, t):
+    t = max(0.0, min(1.0, t))
+    return (
+        int(round(c0[0] + (c1[0] - c0[0]) * t)),
+        int(round(c0[1] + (c1[1] - c0[1]) * t)),
+        int(round(c0[2] + (c1[2] - c0[2]) * t)),
+    )
+
+
+def sample_ramp(ramp, t):
+    """Sample a piecewise-linear RGB ramp `[(pos, (r, g, b)), ...]` at `t` in [0, 1]."""
+    t = max(0.0, min(1.0, t))
+    if t <= ramp[0][0]:
+        return ramp[0][1]
+    for i in range(len(ramp) - 1):
+        p0, c0 = ramp[i]
+        p1, c1 = ramp[i + 1]
+        if t <= p1:
+            span = max(1e-6, p1 - p0)
+            return lerp_rgb(c0, c1, (t - p0) / span)
+    return ramp[-1][1]
+
+
+def luma(rgb):
+    return (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
+
+
+def make_skill_frame(bg_rgb=(255, 255, 255), bevel_tl=(187, 204, 221), bevel_br=(136, 170, 204)):
+    """Build a standard 32x32 rounded-square MapleStory skill icon frame."""
+    im = Image.new("RGBA", (32, 32), (*bg_rgb, 255))
+    px = im.load()
+    for y in range(32):
+        for x in range(32):
+            if (x, y) in ICON_CORNER_PIXELS:
+                px[x, y] = (0, 0, 0, 0)
+    # 1px #000000 outer rounded-square border
+    for i in range(3, 29):
+        px[i, 0] = (0, 0, 0, 255)
+        px[i, 31] = (0, 0, 0, 255)
+        px[0, i] = (0, 0, 0, 255)
+        px[31, i] = (0, 0, 0, 255)
+    for cx, cy in [
+        (2, 1), (1, 2), (29, 1), (30, 2),
+        (1, 29), (2, 30), (30, 29), (29, 30),
+    ]:
+        px[cx, cy] = (0, 0, 0, 255)
+    # 1px inner bevel
+    for i in range(3, 29):
+        px[i, 1] = (*bevel_tl, 255)
+        px[1, i] = (*bevel_tl, 255)
+        px[i, 30] = (*bevel_br, 255)
+        px[30, i] = (*bevel_br, 255)
+    px[2, 2] = (*bevel_tl, 255)
+    px[29, 2] = (*bevel_br, 255)
+    px[2, 29] = (*bevel_tl, 255)
+    px[29, 29] = (*bevel_br, 255)
+    return im
+
+
+def load_icon_png(filename, flip_x=False, flip_y=False):
+    im = Image.open(os.path.join(ICONS_DIR, filename)).convert("RGBA")
+    if flip_x:
+        im = im.transpose(Image.FLIP_LEFT_RIGHT)
+    if flip_y:
+        im = im.transpose(Image.FLIP_TOP_BOTTOM)
+    return im
+
+
+def im_to_rgba_list(im):
+    data = []
+    for r, g, b, a in im.getdata():
+        data.extend((r, g, b, a))
+    return im.width, im.height, data
+
+
+def build_framed_quiver(filename):
+    frame = make_skill_frame()
+    fg = load_icon_png(filename)
+    frame.alpha_composite(fg, (0, 0))
+    return frame
+
+
+def build_skill_2_crit_force():
+    """Rebuild #2 Critical Force from critical force.png with a clean white background."""
+    src = load_icon_png("critical force.png")
+    out = make_skill_frame((255, 255, 255), (187, 204, 221), (136, 170, 204))
+    sp = src.load()
+    op = out.load()
+
+    # Flood-fill the fist from its center seed (20, 18) stopped by black outlines.
+    fist_mask = set()
+    q = deque([(20, 18)])
+    while q:
+        cx, cy = q.popleft()
+        if (cx, cy) in fist_mask or not (1 <= cx <= 30 and 1 <= cy <= 30):
+            continue
+        r, g, b, a = sp[cx, cy]
+        if a < 200 or (r < 40 and g < 40 and b < 40):
+            continue
+        fist_mask.add((cx, cy))
+        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+            if (nx, ny) not in fist_mask:
+                q.append((nx, ny))
+
+    for y in range(1, 31):
+        for x in range(1, 31):
+            sr, sg, sb, sa = sp[x, y]
+            if (x, y) in ICON_CORNER_PIXELS:
+                op[x, y] = (0, 0, 0, 0)
+                continue
+            if sa > 200 and sr <= 20 and sg <= 20 and sb <= 20:
+                op[x, y] = (0, 0, 0, 255)
+                continue
+            if (x, y) in fist_mask:
+                op[x, y] = (sr, sg, sb, 255)
+                continue
+            if sr > sg + 25 and sr > sb + 25:
+                op[x, y] = (sr, sg, sb, 255)
+                continue
+            if x in (1, 30) or y in (1, 30):
+                continue
+            op[x, y] = (255, 255, 255, 255)
+
+    for i in range(3, 29):
+        op[i, 0] = (0, 0, 0, 255)
+        op[i, 31] = (0, 0, 0, 255)
+        op[0, i] = (0, 0, 0, 255)
+        op[31, i] = (0, 0, 0, 255)
+    for cx, cy in [
+        (2, 1), (1, 2), (29, 1), (30, 2),
+        (1, 29), (2, 30), (30, 29), (29, 30),
+    ]:
+        op[cx, cy] = (0, 0, 0, 255)
+    return out
+
+
+def build_skill_5_crit_chance(swf_1265):
+    """Rebuild #5 Critical Chance from uncompressed critical force.png + SWF 1265 reference."""
+    src = load_icon_png("critical force.png")
+    out = make_skill_frame((255, 255, 255), (187, 204, 221), (136, 170, 204))
+    sp = src.load()
+    rp = swf_1265.load()
+    op = out.load()
+
+    fist_ramp = [
+        (0.0, (120, 132, 134)),
+        (0.45, (147, 158, 159)),
+        (0.75, (172, 180, 181)),
+        (1.0, (207, 207, 207)),
+    ]
+    burst_ramp = [
+        (0.0, (0, 128, 255)),
+        (0.32, (0, 198, 255)),
+        (0.68, (0, 232, 240)),
+        (1.0, (175, 255, 255)),
+    ]
+
+    # Classify non-border, non-outline pixels inside the 32x32 icon.
+    # Flood-fill the fist from its center seed (20, 18) stopped by dark outlines.
+    fist_mask = set()
+    q = deque([(20, 18)])
+    while q:
+        cx, cy = q.popleft()
+        if (cx, cy) in fist_mask or not (1 <= cx <= 30 and 1 <= cy <= 30):
+            continue
+        r, g, b, a = sp[cx, cy]
+        if a < 200 or (r < 40 and g < 40 and b < 40):
+            continue
+        fist_mask.add((cx, cy))
+        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+            if (nx, ny) not in fist_mask:
+                q.append((nx, ny))
+
+    for y in range(1, 31):
+        for x in range(1, 31):
+            sr, sg, sb, sa = sp[x, y]
+            rr, rg, rb, ra = rp[x, y]
+            if (x, y) in ICON_CORNER_PIXELS:
+                op[x, y] = (0, 0, 0, 0)
+                continue
+            # Keep frame bevel on outer ring unless covered by black outline/fist art.
+            is_black_outline = sa > 200 and sr <= 20 and sg <= 20 and sb <= 20
+            if is_black_outline:
+                op[x, y] = (0, 0, 0, 255)
+                continue
+            if (x, y) in fist_mask:
+                # Map uncompressed fist luminance smoothly onto SWF 1265 cool gray ramp.
+                lum = luma((sr, sg, sb))
+                # Critical Force fist spans ~0.72..1.0 luminance; normalize cleanly.
+                t = (lum - 0.72) / 0.28
+                c = sample_ramp(fist_ramp, t)
+                op[x, y] = (*c, 255)
+                continue
+            # Burst spikes: reddish/orange pixels in critical force.png (or blue-cyan in SWF 1265).
+            is_src_burst = sr > sg + 25 and sr > sb + 25
+            is_ref_burst = ra > 200 and rb > rr + 40 and (rg > rr + 30 or rb > 180) and not (
+                rr == 189 and rg == 207 and rb == 222
+            ) and not (rr == 139 and rg == 168 and rb == 192)
+            if is_src_burst:
+                lum = luma((sr, sg, sb))
+                # Critical Force spikes span ~0.34 (dark red 170,51,51) to ~0.70 (gold 187,153,68).
+                t = (lum - 0.30) / 0.42
+                c = sample_ramp(burst_ramp, t)
+                op[x, y] = (*c, 255)
+                continue
+            if is_ref_burst and not (x in (1, 30) or y in (1, 30)):
+                # Fallback for any tiny burst anti-alias pixel missed by color threshold.
+                op[x, y] = (rr, rg, rb, 255)
+                continue
+            # Otherwise keep the crisp white frame (or bevel on row/col 1, 30).
+            if x in (1, 30) or y in (1, 30):
+                # Preserve fist pixels that touch the right/bottom border.
+                continue
+            op[x, y] = (255, 255, 255, 255)
+    # Restore outer black rounded border except where the fist crosses? Wait: preserve SWF 1265 black border.
+    for i in range(3, 29):
+        op[i, 0] = (0, 0, 0, 255)
+        op[i, 31] = (0, 0, 0, 255)
+        op[0, i] = (0, 0, 0, 255)
+        op[31, i] = (0, 0, 0, 255)
+    for cx, cy in [
+        (2, 1), (1, 2), (29, 1), (30, 2),
+        (1, 29), (2, 30), (30, 29), (29, 30),
+    ]:
+        op[cx, cy] = (0, 0, 0, 255)
+    return out
+
+
+def build_skill_16_bow_expertise(swf_1285):
+    """Clean #16 Bow Expertise SWF 1285: transparent corners, crisp frame, denoised whites/blacks."""
+    out = swf_1285.copy().convert("RGBA")
+    op = out.load()
+    bevel_tl = (187, 204, 221, 255)
+    bevel_br = (136, 170, 204, 255)
+    for y in range(32):
+        for x in range(32):
+            if (x, y) in ICON_CORNER_PIXELS:
+                op[x, y] = (0, 0, 0, 0)
+                continue
+            r, g, b, _a = op[x, y]
+            if min(r, g, b) >= 244:
+                op[x, y] = (255, 255, 255, 255)
+            elif max(r, g, b) <= 14:
+                op[x, y] = (0, 0, 0, 255)
+            else:
+                op[x, y] = (r, g, b, 255)
+    # Restore crisp 1px outer border and inner bevel.
+    for i in range(3, 29):
+        op[i, 0] = (0, 0, 0, 255)
+        op[i, 31] = (0, 0, 0, 255)
+        op[0, i] = (0, 0, 0, 255)
+        op[31, i] = (0, 0, 0, 255)
+    for cx, cy in [
+        (2, 1), (1, 2), (29, 1), (30, 2),
+        (1, 29), (2, 30), (30, 29), (29, 30),
+    ]:
+        op[cx, cy] = (0, 0, 0, 255)
+    for i in range(3, 29):
+        op[i, 1] = bevel_tl
+        op[1, i] = bevel_tl
+        op[i, 30] = bevel_br
+        op[30, i] = bevel_br
+    op[2, 2] = bevel_tl
+    op[29, 2] = bevel_br
+    op[2, 29] = bevel_tl
+    op[29, 29] = bevel_br
+    return out
+
+
+def build_skill_21_adv_booster():
+    """Rebuild #21 Advanced Booster (V job) from uncompressed bow booster.png."""
+    src = load_icon_png("bow booster.png")
+    bg_pink = (255, 3, 74)
+    out = make_skill_frame(bg_pink, bg_pink, bg_pink)
+    sp = src.load()
+    op = out.load()
+
+    plus_ramp = [
+        (0.0, (168, 0, 0)),
+        (0.32, (252, 0, 4)),
+        (0.66, (255, 140, 20)),
+        (1.0, (252, 227, 88)),
+    ]
+
+    for y in range(1, 31):
+        for x in range(1, 31):
+            sr, sg, sb, sa = sp[x, y]
+            if sa == 0:
+                continue
+            # Keep crisp black outlines.
+            if sr <= 20 and sg <= 20 and sb <= 20:
+                op[x, y] = (0, 0, 0, 255)
+                continue
+            # Skip outer standard frame bevels (including the 4 inner bevel corners).
+            if (
+                x in (1, 30)
+                or y in (1, 30)
+                or (x, y) in ((2, 2), (29, 2), (2, 29), (29, 29))
+            ) and (
+                (sr, sg, sb) in (
+                    (187, 204, 221), (136, 170, 204), (204, 204, 204),
+                    (255, 255, 255), (187, 187, 187),
+                )
+            ):
+                continue
+            # Pure white background & light gray anti-alias halo -> V-job pink.
+            if (sr, sg, sb) in ((255, 255, 255), (204, 204, 204), (187, 187, 187)):
+                op[x, y] = (*bg_pink, 255)
+                continue
+            # Green '+' sign in lower-right corner -> fiery red/orange/gold ramp.
+            if x >= 19 and y >= 19 and sg >= sr and sg >= sb and (sg > sr or sg > sb):
+                t = (sg - 95.0) / 135.0
+                t = t * 0.72 + (1.0 - (y - 20.0) / 8.0) * 0.28
+                c = sample_ramp(plus_ramp, t)
+                op[x, y] = (*c, 255)
+                continue
+            # Red/white arrow fletching in lower-left -> crisp red/white preserved.
+            if x <= 10 and y >= 19 and sr > sb + 20:
+                op[x, y] = (sr, sg, sb, 255)
+                continue
+            # Cool-tinted motion trail / drop-shadow behind bow (gray/blue-gray pixels)
+            # -> subtle muted rose blended over V-job pink matching SWF 1295.
+            is_cool_trail = (
+                sb >= sr - 5
+                and max(sr, sg, sb) - min(sr, sg, sb) <= 38
+                and (sr, sg, sb) not in ((85, 85, 68), (51, 51, 34))
+            )
+            if is_cool_trail:
+                lum = luma((sr, sg, sb))
+                # Darker swoosh pixels tint more strongly toward muted rose (178, 73, 114).
+                t = max(0.18, min(0.65, 1.15 - lum))
+                op[x, y] = (*lerp_rgb(bg_pink, (178, 73, 114), t), 255)
+                continue
+            # Bow wood / string / arrow tip: keep uncompressed shading warmed toward gold.
+            warm = (
+                min(255, int(round(sr * 1.15 + 18))),
+                min(255, int(round(sg * 0.98 + 4))),
+                max(0, int(round(sb * 0.55))),
+            )
+            op[x, y] = (*warm, 255)
+    # Restore crisp 1px outer border.
+    for i in range(3, 29):
+        op[i, 0] = (0, 0, 0, 255)
+        op[i, 31] = (0, 0, 0, 255)
+        op[0, i] = (0, 0, 0, 255)
+        op[31, i] = (0, 0, 0, 255)
+    for cx, cy in [
+        (2, 1), (1, 2), (29, 1), (30, 2),
+        (1, 29), (2, 30), (30, 29), (29, 30),
+    ]:
+        op[cx, cy] = (0, 0, 0, 255)
+    return out
+
+
+def build_skill_22_skip_arrow():
+    """Rebuild #22 Skip Arrow (V job) from vertically flipped arrow bomb.png."""
+    src = load_icon_png("arrow bomb.png", flip_y=True)
+    bg_pink = (255, 3, 74)
+    bevel_tl = (244, 50, 105)
+    bevel_br = (200, 81, 130)
+    out = make_skill_frame(bg_pink, bevel_tl, bevel_br)
+    sp = src.load()
+    op = out.load()
+
+    burst_ramp = [
+        (0.0, (54, 144, 0)),
+        (0.38, (54, 246, 0)),
+        (0.75, (53, 255, 199)),
+        (1.0, (185, 255, 255)),
+    ]
+
+    # Flood-fill outer background + halo from the inner ring (stopped by black outlines)
+    # so interior white/gray burst core and bomb specular highlights stay untouched!
+    outer_bg_colors = {
+        (255, 255, 255), (204, 204, 204), (187, 204, 221), (136, 170, 204),
+    }
+    outer_bg = set()
+    q = deque()
+    for i in range(1, 31):
+        for pt in ((i, 1), (i, 30), (1, i), (30, i)):
+            if pt not in outer_bg:
+                r, g, b, a = sp[pt[0], pt[1]]
+                if a > 0 and (r, g, b) in outer_bg_colors:
+                    outer_bg.add(pt)
+                    q.append(pt)
+    while q:
+        cx, cy = q.popleft()
+        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+            if 1 <= nx <= 30 and 1 <= ny <= 30 and (nx, ny) not in outer_bg:
+                r, g, b, a = sp[nx, ny]
+                if a > 0 and (r, g, b) in outer_bg_colors:
+                    outer_bg.add((nx, ny))
+                    q.append((nx, ny))
+
+    for y in range(1, 31):
+        for x in range(1, 31):
+            sr, sg, sb, sa = sp[x, y]
+            if sa == 0:
+                continue
+            # Keep crisp black outlines.
+            if sr <= 20 and sg <= 20 and sb <= 20:
+                op[x, y] = (0, 0, 0, 255)
+                continue
+            # Outer background & bevel ring.
+            if (x, y) in outer_bg:
+                if x == 1 or y == 1 or (x == 2 and y == 2) or (x == 2 and y == 29):
+                    op[x, y] = (*bevel_tl, 255)
+                elif x == 30 or y == 30 or (x == 29 and y == 2) or (x == 29 and y == 29):
+                    op[x, y] = (*bevel_br, 255)
+                else:
+                    op[x, y] = (*bg_pink, 255)
+                continue
+            # Arrow fletching (top-left quadrant in vertically flipped image): preserve red/white.
+            if x <= 12 and y <= 14 and (sr > sg + 25 or (sr == sg == sb)):
+                op[x, y] = (sr, sg, sb, 255)
+                continue
+            # Metallic bomb casing (bottom-right quadrant in flipped image): preserve neutral gray/white.
+            if x >= 17 and y >= 15 and max(sr, sg, sb) - min(sr, sg, sb) <= 25:
+                op[x, y] = (sr, sg, sb, 255)
+                continue
+            # Explosion burst (including white-hot interior core) -> neon green/cyan ramp.
+            lum = luma((sr, sg, sb))
+            t = (lum - 0.34) / 0.64
+            op[x, y] = (*sample_ramp(burst_ramp, t), 255)
+    return out
+
+
+def build_skill_23_judgment_arrows(swf_1299):
+    """Rebuild #23 Judgment Arrows (V job) from bronze arrows.png + SWF 1299 region guide."""
+    src = load_icon_png("bronze arrows.png")
+    bg_pink = (255, 3, 74)
+    out = make_skill_frame(bg_pink, bg_pink, bg_pink)
+    sp = src.load()
+    rp = swf_1299.load()
+    op = out.load()
+
+    wood_ramp = [
+        (0.0, (120, 8, 8)),
+        (0.30, (235, 32, 10)),
+        (0.65, (255, 152, 12)),
+        (1.0, (255, 238, 100)),
+    ]
+    cap_ramp = [
+        (0.0, (210, 90, 90)),
+        (0.38, (255, 165, 160)),
+        (0.68, (255, 238, 232)),
+        (1.0, (255, 255, 255)),
+    ]
+    feather_ramp = [
+        (0.0, (185, 12, 10)),
+        (0.32, (255, 165, 20)),
+        (0.66, (255, 240, 50)),
+        (1.0, (255, 255, 185)),
+    ]
+    strap_ramp = [
+        (0.0, (110, 4, 4)),
+        (0.55, (225, 12, 12)),
+        (1.0, (255, 48, 20)),
+    ]
+
+    for y in range(32):
+        for x in range(32):
+            sr, sg, sb, sa = sp[x, y]
+            if sa < 128:
+                continue
+            # Keep crisp black outlines.
+            if sr <= 20 and sg <= 20 and sb <= 20:
+                op[x, y] = (0, 0, 0, 255)
+                continue
+            rr, rg, rb, _ra = rp[x, y]
+            lum = luma((sr, sg, sb))
+            # Use SWF 1299's exact color family to pick the ramp, and bronze arrows.png's
+            # uncompressed luminance for smooth shading!
+            is_ref_white_cap = rr >= 210 and rg >= 120 and rb >= 120
+            is_ref_yellow_gold = rr >= 210 and rg >= 190 and rb <= 170
+            is_ref_strap = rr >= 120 and rg <= 40 and rb <= 40 and y >= 13 and x >= 15
+            if is_ref_white_cap:
+                t = (lum - 0.14) / 0.56
+                op[x, y] = (*sample_ramp(cap_ramp, t), 255)
+            elif is_ref_yellow_gold or (x >= 20 and y <= 13 and sb > sr + 10):
+                t = (lum - 0.12) / 0.58
+                op[x, y] = (*sample_ramp(feather_ramp, t), 255)
+            elif is_ref_strap or (x >= 16 and y >= 20):
+                t = (lum - 0.06) / 0.30
+                op[x, y] = (*sample_ramp(strap_ramp, t), 255)
+            else:
+                t = (lum - 0.12) / 0.58
+                op[x, y] = (*sample_ramp(wood_ramp, t), 255)
+    # Restore crisp 1px outer border.
+    for i in range(3, 29):
+        op[i, 0] = (0, 0, 0, 255)
+        op[i, 31] = (0, 0, 0, 255)
+        op[0, i] = (0, 0, 0, 255)
+        op[31, i] = (0, 0, 0, 255)
+    for cx, cy in [
+        (2, 1), (1, 2), (29, 1), (30, 2),
+        (1, 29), (2, 30), (30, 29), (29, 30),
+    ]:
+        op[cx, cy] = (0, 0, 0, 255)
+    return out
+
+
+def bresenham_line(x0, y0, x1, y1):
+    """Yield integer pixel coordinates along the line from (x0, y0) to (x1, y1)."""
+    dx = abs(x1 - x0)
+    dy = -abs(y1 - y0)
+    sx = 1 if x0 < x1 else -1
+    sy = 1 if y0 < y1 else -1
+    err = dx + dy
+    x, y = x0, y0
+    while True:
+        yield (x, y)
+        if x == x1 and y == y1:
+            break
+        e2 = 2 * err
+        if e2 >= dy:
+            err += dy
+            x += sx
+        if e2 <= dx:
+            err += dx
+            y += sy
+
+
+def build_skill_25_b55_spike():
+    """Redraw #25 B55 S.PIKE as a crisp 32x32 pixel-art icon matching the other V-job icons."""
+    bg_pink = (255, 3, 74)
+    out = make_skill_frame(bg_pink, bg_pink, bg_pink)
+    op = out.load()
+
+    # Classic DefineShape 1303 triangle vertices snapped cleanly to integer interior pixels.
+    p0 = (11, 5)
+    p1 = (29, 25)
+    p2 = (3, 20)
+
+    def edge(a, b, px_x, px_y):
+        return (px_x - a[0]) * (b[1] - a[1]) - (px_y - a[1]) * (b[0] - a[0])
+
+    outline = set()
+    for a, b in ((p0, p1), (p1, p2), (p2, p0)):
+        for pt in bresenham_line(a[0], a[1], b[0], b[1]):
+            outline.add(pt)
+
+    # Interior pixels (strictly inside triangle, not on outline).
+    area_sign = 1 if edge(p0, p1, p2[0], p2[1]) >= 0 else -1
+    interior = set()
+    for y in range(1, 31):
+        for x in range(1, 31):
+            if (x, y) in outline:
+                continue
+            e0 = edge(p0, p1, x, y) * area_sign
+            e1 = edge(p1, p2, x, y) * area_sign
+            e2 = edge(p2, p0, x, y) * area_sign
+            if e0 >= 0 and e1 >= 0 and e2 >= 0:
+                interior.add((x, y))
+
+    # Fill classic gray body #666666, then add crisp 1px pixel-art bevel shading.
+    for x, y in interior:
+        op[x, y] = (102, 102, 102, 255)
+    for x, y in interior:
+        if (x, y + 1) in outline:
+            op[x, y] = (68, 68, 68, 255)
+        elif (x, y - 1) in outline or (x - 1, y) in outline:
+            op[x, y] = (136, 136, 136, 255)
+    for x, y in outline:
+        if 1 <= x <= 30 and 1 <= y <= 30:
+            op[x, y] = (0, 0, 0, 255)
+
+    # Restore crisp 1px outer border.
+    for i in range(3, 29):
+        op[i, 0] = (0, 0, 0, 255)
+        op[i, 31] = (0, 0, 0, 255)
+        op[0, i] = (0, 0, 0, 255)
+        op[31, i] = (0, 0, 0, 255)
+    for cx, cy in [
+        (2, 1), (1, 2), (29, 1), (30, 2),
+        (1, 29), (2, 30), (30, 29), (29, 30),
+    ]:
+        op[cx, cy] = (0, 0, 0, 255)
+    return out
+
+
+def build_normal_arrows_1411(swf_1411):
+    """Pad SWF 1411 (32x31) to 32x32 by adding the missing bottom border row."""
+    out = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    out.paste(swf_1411, (0, 0))
+    op = out.load()
+    for x in range(3, 29):
+        op[x, 31] = (0, 0, 0, 255)
+    return out
 
 
 def fmt_f32(v):
@@ -995,54 +1597,26 @@ def main():
         "",
     ])
 
-    # 8. Untouched SWF badge header shield bitmap (DefineBitsLossless2 1592, 32x32)
-    b1592 = None
-    for t in tags:
-        if t.attrib.get("type") == "DefineBitsLossless2Tag" and t.attrib.get("characterID") == "1592":
-            b1592 = t
-            break
-    if b1592 is None:
-        raise RuntimeError("DefineBitsLossless2 1592 not found in hunter.xml")
-    bw = int(b1592.attrib["bitmapWidth"])
-    bh = int(b1592.attrib["bitmapHeight"])
-    ct_size = int(b1592.attrib["bitmapColorTableSize"]) + 1
-    braw = zlib.decompress(bytes.fromhex(b1592.attrib["zlibBitmapData"]))
-    bpal = []
-    for i in range(ct_size):
-        r, g, b, a = braw[i * 4 : i * 4 + 4]
-        if 0 < a < 255:
-            r = min(255, round(r * 255.0 / a))
-            g = min(255, round(g * 255.0 / a))
-            b = min(255, round(b * 255.0 / a))
-        elif a == 0:
-            r, g, b = 0, 0, 0
-        bpal.append((r, g, b, a))
-    boff = ct_size * 4
-    bstride = (bw + 3) & ~3
-    brgba = []
-    for y in range(bh):
-        row = boff + y * bstride
-        for x in range(bw):
-            brgba.extend(bpal[braw[row + x]])
+    # 8. Badge header/card shield bitmaps: New (assets/icons/badges.png) + Original (SWF 1592)
+    badge_new_im = load_icon_png("badges.png")
+    bnw, bnh, bnrgba = im_to_rgba_list(badge_new_im)
 
     out.extend([
-        f"/// Untouched SWF badge shield bitmap (`DefineBitsLossless2 1592`, {bw}x{bh} straight RGBA).",
-        f"pub const BADGE_SHIELD_1592_W: u32 = {bw};",
-        f"pub const BADGE_SHIELD_1592_H: u32 = {bh};",
-        f"pub static BADGE_SHIELD_1592_RGBA: [u8; {len(brgba)}] = [",
+        f"/// New-quality uncompressed badge shield bitmap (`assets/icons/badges.png`, {bnw}x{bnh} straight RGBA).",
+        f"static BADGE_SHIELD_NEW_RGBA: [u8; {len(bnrgba)}] = [",
     ])
-    for i in range(0, len(brgba), 16):
-        chunk = ", ".join(str(v) for v in brgba[i : i + 16])
+    for i in range(0, len(bnrgba), 16):
+        chunk = ", ".join(str(v) for v in bnrgba[i : i + 16])
         out.append(f"    {chunk},")
     out.extend(["];", ""])
 
-    # 9. Untouched SWF skill icons (skills 1..=24 bitmaps + skill 25 vector shape 1303)
+    # 9. Lossless SWF decoder shared by Original-quality icons and rebuild guides.
     lossless_tags = {}
     for t in tags:
         if t.attrib.get("type") in ("DefineBitsLosslessTag", "DefineBitsLossless2Tag"):
             lossless_tags[t.attrib["characterID"]] = t
 
-    def decode_lossless(cid, flip_x=False):
+    def decode_lossless_image(cid, flip_x=False):
         el = lossless_tags[cid]
         fmt = int(el.attrib["bitmapFormat"])
         if fmt != 3:
@@ -1066,13 +1640,14 @@ def main():
             pal.append((r, g, b, a))
         off = ct * bpe
         stride = (w + 3) & ~3
-        rgba = []
+        im = Image.new("RGBA", (w, h))
+        px = im.load()
         for y in range(h):
             row = off + y * stride
             for x in range(w):
                 sx = (w - 1 - x) if flip_x else x
-                rgba.extend(pal[raw[row + sx]])
-        return w, h, rgba
+                px[x, y] = pal[raw[row + sx]]
+        return im
 
     def emit_static_rgba(sym_name, w, h, rgba, doc):
         out.append(f"/// {doc} ({w}x{h} straight RGBA).")
@@ -1082,7 +1657,92 @@ def main():
             out.append(f"    {chunk},")
         out.extend(["];", ""])
 
-    skill_bmps = [
+    bow, boh, borgba = im_to_rgba_list(decode_lossless_image("1592"))
+    emit_static_rgba(
+        "BADGE_SHIELD_ORIG_RGBA",
+        bow,
+        boh,
+        borgba,
+        "Original SWF badge shield bitmap (`DefineBitsLossless2 1592`)",
+    )
+
+    skill_images = {
+        1: (load_icon_png("bow mastery.png"), "assets/icons/bow mastery.png"),
+        2: (
+            build_skill_2_crit_force(),
+            "rebuilt from critical force.png with clean white background",
+        ),
+        3: (load_icon_png("arrow blow.png"), "assets/icons/arrow blow.png"),
+        4: (load_icon_png("double shot.png"), "assets/icons/double shot.png"),
+        5: (
+            build_skill_5_crit_chance(decode_lossless_image("1265")),
+            "rebuilt from critical force.png + SWF 1265",
+        ),
+        6: (build_framed_quiver("bronze arrows.png"), "framed assets/icons/bronze arrows.png"),
+        7: (load_icon_png("bow booster.png"), "assets/icons/bow booster.png"),
+        8: (build_framed_quiver("steel arrows.png"), "framed assets/icons/steel arrows.png"),
+        9: (load_icon_png("iron arrow.png"), "assets/icons/iron arrow.png"),
+        10: (load_icon_png("arrow bomb.png"), "assets/icons/arrow bomb.png"),
+        11: (build_framed_quiver("fury arrows.png"), "framed assets/icons/fury arrows.png"),
+        12: (load_icon_png("power arrow.png"), "assets/icons/power arrow.png"),
+        13: (load_icon_png("strafe.png"), "assets/icons/strafe.png"),
+        14: (load_icon_png("mp recovery.png"), "assets/icons/mp recovery.png"),
+        15: (load_icon_png("power knockback.png"), "assets/icons/power knockback.png"),
+        16: (
+            build_skill_16_bow_expertise(decode_lossless_image("1285")),
+            "cleaned SWF 1285 with transparent corners",
+        ),
+        17: (load_icon_png("dragon pulse.png"), "assets/icons/dragon pulse.png"),
+        18: (load_icon_png("hurricane.png"), "assets/icons/hurricane.png"),
+        19: (
+            load_icon_png("pierce arrow.png", flip_x=True),
+            "assets/icons/pierce arrow.png, flipped horizontally",
+        ),
+        20: (load_icon_png("snipe.png"), "assets/icons/snipe.png"),
+        21: (build_skill_21_adv_booster(), "rebuilt V-job from bow booster.png"),
+        22: (build_skill_22_skip_arrow(), "rebuilt V-job from flipped arrow bomb.png"),
+        23: (
+            build_skill_23_judgment_arrows(decode_lossless_image("1299")),
+            "rebuilt V-job from bronze arrows.png + SWF 1299",
+        ),
+        24: (load_icon_png("go outside.png"), "assets/icons/go outside.png"),
+        25: (build_skill_25_b55_spike(), "pixel-art V-job B55 S.PIKE matching DefineShape 1303"),
+    }
+    skill_dims = {}
+    for sk_id in range(1, 26):
+        sim_img, desc = skill_images[sk_id]
+        sw, sh, srgba = im_to_rgba_list(sim_img)
+        skill_dims[sk_id] = (sw, sh)
+        emit_static_rgba(
+            f"SKILL_ICON_{sk_id}_RGBA",
+            sw,
+            sh,
+            srgba,
+            f"New-quality skill #{sk_id} icon ({desc})",
+        )
+    # Skill #20 is unflipped on grid (DefineShape 1322) and flipped in popup/HUD (DefineShape 1294).
+    p20_im = load_icon_png("snipe.png", flip_x=True)
+    p20_w, p20_h, p20_rgba = im_to_rgba_list(p20_im)
+    emit_static_rgba(
+        "SKILL_ICON_20_POPUP_RGBA",
+        p20_w,
+        p20_h,
+        p20_rgba,
+        "New-quality skill #20 popup/HUD icon (assets/icons/snipe.png, flipped horizontally per DefineShape 1294)",
+    )
+    # Combat HUD Normal Arrows (`arrowtype` frame 0), padded 32x31 -> 32x32.
+    na_im = build_normal_arrows_1411(decode_lossless_image("1411"))
+    na_w, na_h, na_rgba = im_to_rgba_list(na_im)
+    emit_static_rgba(
+        "NORMAL_ARROWS_1411_RGBA",
+        na_w,
+        na_h,
+        na_rgba,
+        "New-quality combat HUD Normal Arrows icon (SWF 1411 padded to 32x32)",
+    )
+
+    # Original-quality untouched SWF skill icons (1..=24 bitmaps + #20 popup + 1411 + skill #25 vector 1303).
+    orig_skill_bmps = [
         (1, "1241", False),
         (2, "1253", False),
         (3, "1244", False),
@@ -1108,72 +1768,175 @@ def main():
         (23, "1299", False),
         (24, "1301", False),
     ]
-    skill_dims = {}
-    for sk_id, cid, flip_x in skill_bmps:
-        sw, sh, srgba = decode_lossless(cid, flip_x=flip_x)
-        skill_dims[sk_id] = (sw, sh)
+    orig_skill_dims = {}
+    for sk_id, cid, flip_x in orig_skill_bmps:
+        ow, oh, orgba = im_to_rgba_list(decode_lossless_image(cid, flip_x=flip_x))
+        orig_skill_dims[sk_id] = (ow, oh)
         flip_note = ", flipped horizontally" if flip_x else ""
         tag_kind = lossless_tags[cid].attrib["type"][:-3]
         emit_static_rgba(
-            f"SKILL_ICON_{sk_id}_RGBA",
-            sw,
-            sh,
-            srgba,
-            f"Skill #{sk_id} icon (`{tag_kind} {cid}`{flip_note})",
+            f"SKILL_ICON_ORIG_{sk_id}_RGBA",
+            ow,
+            oh,
+            orgba,
+            f"Original SWF skill #{sk_id} icon (`{tag_kind} {cid}`{flip_note})",
         )
-    # Skill #20 is unflipped on grid (DefineShape 1322) and flipped in popup (DefineShape 1294).
-    p20_w, p20_h, p20_rgba = decode_lossless("1293", flip_x=True)
+    op20_w, op20_h, op20_rgba = im_to_rgba_list(decode_lossless_image("1293", flip_x=True))
     emit_static_rgba(
-        "SKILL_ICON_20_POPUP_RGBA",
-        p20_w,
-        p20_h,
-        p20_rgba,
-        "Skill #20 popup icon (`DefineBitsLossless 1293`, flipped horizontally per DefineShape 1294)",
+        "SKILL_ICON_ORIG_20_POPUP_RGBA",
+        op20_w,
+        op20_h,
+        op20_rgba,
+        "Original SWF skill #20 popup/HUD icon (`DefineBitsLossless 1293`, flipped horizontally)",
+    )
+    ona_w, ona_h, ona_rgba = im_to_rgba_list(decode_lossless_image("1411"))
+    emit_static_rgba(
+        "NORMAL_ARROWS_ORIG_1411_RGBA",
+        ona_w,
+        ona_h,
+        ona_rgba,
+        "Original SWF combat HUD Normal Arrows icon (`DefineBitsLossless2 1411`)",
     )
 
-    # Skill #25 exact vector shape (DefineShape 1303)
+    # Original SWF skill #25 vector shape (DefineShape 1303).
     s1303 = parse_swf_shape(shapes["1303"], "1303")
     s1303_bg_loops = get_fill_loops_for_color(s1303, (255, 3, 74, 255), "1303_bg")
     s1303_tri_loops = get_fill_loops_for_color(s1303, (102, 102, 102, 255), "1303_tri")
     if not s1303_bg_loops or not s1303_tri_loops:
         raise RuntimeError("Failed to extract DefineShape 1303 loops for skill #25")
     s1303_outer_loop = [max(s1303_bg_loops, key=loop_bbox_area)]
-    write_ops_const(out, "SKILL_25_BG_OPS", loops_to_ops(s1303_outer_loop, twip_to_px))
-    write_ops_const(out, "SKILL_25_TRI_OPS", loops_to_ops(s1303_tri_loops, twip_to_px))
+    write_ops_const(out, "SKILL_25_ORIG_BG_OPS", loops_to_ops(s1303_outer_loop, twip_to_px))
+    write_ops_const(out, "SKILL_25_ORIG_TRI_OPS", loops_to_ops(s1303_tri_loops, twip_to_px))
 
     out.extend([
-        "/// Draw an untouched SWF skill icon (`skill_id` in `1..=25`) at `(x, y)`.",
-        "/// Skills 1..=24 use exact SWF `DefineBitsLossless[2]` RGBA bitmaps (32x32 or 32x31);",
-        "/// skill 25 (`DefineShape 1303`) draws exact SWF vector paths.",
+        "/// Draw the badge shield icon (`use_new` selects uncompressed `badges.png` vs SWF `1592`).",
+        "pub fn draw_badge_shield(",
+        "    fb: &mut Framebuffer,",
+        "    x: f32,",
+        "    y: f32,",
+        "    dw: f32,",
+        "    dh: f32,",
+        "    use_new: bool,",
+        ") {",
+        "    let (w, h, rgba): (u32, u32, &'static [u8]) = if use_new {",
+        f"        ({bnw}, {bnh}, &BADGE_SHIELD_NEW_RGBA)",
+        "    } else {",
+        f"        ({bow}, {boh}, &BADGE_SHIELD_ORIG_RGBA)",
+        "    };",
+        "    fb.blit_static_rgba(w, h, rgba, x, y, dw, dh);",
+        "}",
+        "",
+        "/// Draw a skill icon (`skill_id` in `1..=25`) at `(x, y)` with `alpha`.",
+        "/// `use_new` selects the 2.1.0 uncompressed/rebuilt icons; `false` uses original SWF sprites.",
+        "pub fn draw_skill_icon_alpha(",
+        "    fb: &mut Framebuffer,",
+        "    skill_id: usize,",
+        "    x: f32,",
+        "    y: f32,",
+        "    for_popup: bool,",
+        "    alpha: f32,",
+        "    use_new: bool,",
+        ") {",
+        "    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;",
+        "    if a == 0 {",
+        "        return;",
+        "    }",
+        "    if !use_new && skill_id == 25 {",
+        "        draw_fill_transformed(fb, SKILL_25_ORIG_BG_OPS, x, y, 1.0, 1.0, [255, 3, 74, a]);",
+        "        draw_stroke_transformed(fb, SKILL_25_ORIG_BG_OPS, x, y, 1.0, 1.0, 1.0, [0, 0, 0, a], true);",
+        "        draw_fill_transformed(fb, SKILL_25_ORIG_TRI_OPS, x, y, 1.0, 1.0, [102, 102, 102, a]);",
+        "        draw_stroke_transformed(fb, SKILL_25_ORIG_TRI_OPS, x, y, 1.0, 1.0, 1.0, [0, 0, 0, a], true);",
+        "        return;",
+        "    }",
+        "    let img: Option<(u32, u32, &'static [u8])> = if use_new {",
+        "        match skill_id {",
+    ])
+    for sk_id in range(1, 26):
+        sw, sh = skill_dims[sk_id]
+        if sk_id == 20:
+            out.append(
+                f"            20 if for_popup => Some(({p20_w}, {p20_h}, &SKILL_ICON_20_POPUP_RGBA)),"
+            )
+        out.append(f"            {sk_id} => Some(({sw}, {sh}, &SKILL_ICON_{sk_id}_RGBA)),")
+    out.extend([
+        "            _ => None,",
+        "        }",
+        "    } else {",
+        "        match skill_id {",
+    ])
+    for sk_id in range(1, 25):
+        ow, oh = orig_skill_dims[sk_id]
+        if sk_id == 20:
+            out.append(
+                f"            20 if for_popup => Some(({op20_w}, {op20_h}, &SKILL_ICON_ORIG_20_POPUP_RGBA)),"
+            )
+        out.append(f"            {sk_id} => Some(({ow}, {oh}, &SKILL_ICON_ORIG_{sk_id}_RGBA)),")
+    out.extend([
+        "            _ => None,",
+        "        }",
+        "    };",
+        "    if let Some((w, h, rgba)) = img {",
+        "        fb.blit_static_rgba_alpha(w, h, rgba, x, y, w as f32, h as f32, alpha);",
+        "    }",
+        "}",
+        "",
+        "/// Draw a skill icon (`skill_id` in `1..=25`) at `(x, y)` at full opacity.",
         "pub fn draw_skill_icon(",
         "    fb: &mut Framebuffer,",
         "    skill_id: usize,",
         "    x: f32,",
         "    y: f32,",
         "    for_popup: bool,",
+        "    use_new: bool,",
         ") {",
-        "    if skill_id == 25 {",
-        "        draw_fill_transformed(fb, SKILL_25_BG_OPS, x, y, 1.0, 1.0, [255, 3, 74, 255]);",
-        "        draw_stroke_transformed(fb, SKILL_25_BG_OPS, x, y, 1.0, 1.0, 1.0, [0, 0, 0, 255], true);",
-        "        draw_fill_transformed(fb, SKILL_25_TRI_OPS, x, y, 1.0, 1.0, [102, 102, 102, 255]);",
-        "        draw_stroke_transformed(fb, SKILL_25_TRI_OPS, x, y, 1.0, 1.0, 1.0, [0, 0, 0, 255], true);",
-        "        return;",
+        "    draw_skill_icon_alpha(fb, skill_id, x, y, for_popup, 1.0, use_new);",
+        "}",
+        "",
+        "/// Draw the combat HUD `arrowtype` icon (`0..=4` = normal, bronze, steel, fury, judgment).",
+        "pub fn draw_arrowtype_icon(fb: &mut Framebuffer, atf: usize, x: f32, y: f32, use_new: bool) {",
+        "    match atf {",
+        "        0 if use_new => {",
+        f"            fb.blit_static_rgba({na_w}, {na_h}, &NORMAL_ARROWS_1411_RGBA, x, y, {na_w}.0, {na_h}.0);",
+        "        }",
+        "        0 => {",
+        f"            fb.blit_static_rgba({ona_w}, {ona_h}, &NORMAL_ARROWS_ORIG_1411_RGBA, x, y, {ona_w}.0, {ona_h}.0);",
+        "        }",
+        "        1 => draw_skill_icon(fb, 6, x, y, false, use_new),",
+        "        2 => draw_skill_icon(fb, 8, x, y, false, use_new),",
+        "        3 => draw_skill_icon(fb, 11, x, y, false, use_new),",
+        "        4 => draw_skill_icon(fb, 23, x, y, false, use_new),",
+        "        _ => {}",
         "    }",
-        "    let img: Option<(u32, u32, &'static [u8])> = match skill_id {",
-    ])
-    for sk_id in range(1, 25):
-        sw, sh = skill_dims[sk_id]
-        if sk_id == 20:
-            out.append(
-                f"        20 if for_popup => Some(({p20_w}, {p20_h}, &SKILL_ICON_20_POPUP_RGBA)),"
-            )
-        out.append(f"        {sk_id} => Some(({sw}, {sh}, &SKILL_ICON_{sk_id}_RGBA)),")
-    out.extend([
+        "}",
+        "",
+        "/// Draw a `shottype` HUD/options icon (`st` in `2..=14`) at `(x, y)` with `alpha`.",
+        "pub fn draw_shottype_icon(",
+        "    fb: &mut Framebuffer,",
+        "    st: i32,",
+        "    x: f32,",
+        "    y: f32,",
+        "    alpha: f32,",
+        "    use_new: bool,",
+        ") {",
+        "    let Some((skill_id, for_popup)) = (match st {",
+        "        2 => Some((3, false)),",
+        "        3 => Some((4, false)),",
+        "        4 => Some((9, false)),",
+        "        5 => Some((10, false)),",
+        "        6 => Some((12, false)),",
+        "        7 => Some((13, false)),",
+        "        8 => Some((15, false)),",
+        "        9 => Some((17, false)),",
+        "        10 => Some((18, false)),",
+        "        11 => Some((19, false)),",
+        "        12 => Some((20, true)),",
+        "        13 => Some((22, false)),",
+        "        14 => Some((25, false)),",
         "        _ => None,",
+        "    }) else {",
+        "        return;",
         "    };",
-        "    if let Some((w, h, rgba)) = img {",
-        "        fb.blit_static_rgba(w, h, rgba, x, y, w as f32, h as f32);",
-        "    }",
+        "    draw_skill_icon_alpha(fb, skill_id, x, y, for_popup, alpha, use_new);",
         "}",
         "",
     ])

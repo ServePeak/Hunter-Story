@@ -869,32 +869,17 @@ impl Renderer {
         );
     }
 
-    /// Draw the untouched 32×32 golden shield (`DefineBitsLossless2 1592`) at SWF header size (64×64).
-    fn draw_badge_header_shield(fb: &mut Framebuffer) {
-        fb.blit_static_rgba(
-            swf_vectors::BADGE_SHIELD_1592_W,
-            swf_vectors::BADGE_SHIELD_1592_H,
-            &swf_vectors::BADGE_SHIELD_1592_RGBA,
-            13.4,
-            6.4,
-            64.0,
-            64.0,
-        );
+    /// Draw the 32×32 golden badge shield at SWF header size (64×64).
+    /// `use_new` selects uncompressed `assets/icons/badges.png`; `false` uses SWF `1592`.
+    fn draw_badge_header_shield(fb: &mut Framebuffer, use_new: bool) {
+        swf_vectors::draw_badge_shield(fb, 13.4, 6.4, 64.0, 64.0, use_new);
     }
 
-    /// Draw the untouched 32×32 golden shield (`DefineBitsLossless2 1592`) on a badge card.
+    /// Draw the 32×32 golden badge shield on a badge card.
     /// SWF `DefineSprite 1600` frames 2/3 place shape `1593` at `(-7.7, -6.2)` scaled `0.5×`,
     /// yielding exact card-relative bounds `(cx - 1.0, cy - 3.0, 32.0, 32.0)`.
-    fn draw_badge_card_shield(fb: &mut Framebuffer, cx: i32, cy: i32) {
-        fb.blit_static_rgba(
-            swf_vectors::BADGE_SHIELD_1592_W,
-            swf_vectors::BADGE_SHIELD_1592_H,
-            &swf_vectors::BADGE_SHIELD_1592_RGBA,
-            cx as f32 - 1.0,
-            cy as f32 - 3.0,
-            32.0,
-            32.0,
-        );
+    fn draw_badge_card_shield(fb: &mut Framebuffer, cx: i32, cy: i32, use_new: bool) {
+        swf_vectors::draw_badge_shield(fb, cx as f32 - 1.0, cy as f32 - 3.0, 32.0, 32.0, use_new);
     }
 
     /// Base RGB color of each in-game fired arrow (`DefineShape 1158..1170`).
@@ -1428,7 +1413,7 @@ impl Renderer {
             }
             Panel::Options => {
                 fb.fill_rect(0, 0, 640, 300, WHITE);
-                self.render_options(sim, pack, fb, zones);
+                self.render_options(sim, fb, zones);
             }
             Panel::Badges => {
                 fb.fill_rect(0, 0, 640, 300, WHITE);
@@ -2057,8 +2042,9 @@ impl Renderer {
         );
         // Draw untouched SWF skill icons directly (DefineBitsLossless[2] 1..=24 + vector 25),
         // avoiding FFDec's baked skillinfo_mc hover popup in skillgrid frames 2..6.
+        let use_new = sim.is_vector_quality();
         for &(n, cx, cy) in skill_cells_for_tab(tab).iter() {
-            swf_vectors::draw_skill_icon(fb, n, (32 + cx) as f32, (52 + cy) as f32, false);
+            swf_vectors::draw_skill_icon(fb, n, (32 + cx) as f32, (52 + cy) as f32, false, use_new);
         }
         // spleft 1240 rel1331 (34,185) => abs (66,237)
         self.draw_field(
@@ -2228,8 +2214,8 @@ impl Renderer {
         let pk: [u8; 3] = [255, 204, 204];
         let hc = if info.red { red } else { wh };
         let tc = if info.red { wh } else { pk };
-        // Draw untouched SWF skill icon directly (clean corners, exact horizontal flip for #19/#20).
-        swf_vectors::draw_skill_icon(fb, n, ox as f32, oy as f32, true);
+        // Draw skill icon directly (clean corners, exact horizontal flip for #19/#20).
+        swf_vectors::draw_skill_icon(fb, n, ox as f32, oy as f32, true, sim.is_vector_quality());
         self.draw_field_b(
             fb,
             ox as f32 + 39.0,
@@ -3016,13 +3002,7 @@ impl Renderer {
         (self.text_width_bold(19.0, &up) + 16.0).ceil()
     }
 
-    fn render_options(
-        &self,
-        sim: &Sim,
-        pack: &AssetPack,
-        fb: &mut Framebuffer,
-        zones: &mut Vec<Zone>,
-    ) {
+    fn render_options(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
         let s = &sim.save;
         // Draw order follows SWF 1533 depths: keyboard_mc d1 (digit dim) < hotkey_mc d7
         // (pick icons) < fcurhotkey d11 (follow icon) < qual_txt d14 < toggles d23/d27.
@@ -3115,17 +3095,7 @@ impl Renderer {
                 let st = ic.st.clamp(1, 14);
                 let hovered = mx >= ax - 0.5 && mx < ax + 32.5 && my >= ay - 0.5 && my < ay + 32.5;
                 if hovered && st >= 2 {
-                    self.blit(
-                        fb,
-                        pack,
-                        "shottype",
-                        (st - 1) as usize,
-                        ax,
-                        ay,
-                        1.0,
-                        false,
-                        1.0,
-                    );
+                    swf_vectors::draw_shottype_icon(fb, st, ax, ay, 1.0, sim.is_vector_quality());
                     swf_vectors::draw_stroke_transformed(
                         fb,
                         swf_vectors::HOTKEY_FRAME_OPS,
@@ -3153,16 +3123,13 @@ impl Renderer {
                     );
                 } else {
                     if st >= 2 {
-                        self.blit(
+                        swf_vectors::draw_shottype_icon(
                             fb,
-                            pack,
-                            "shottype",
-                            (st - 1) as usize,
+                            st,
                             ax,
                             ay,
                             1.0,
-                            false,
-                            1.0,
+                            sim.is_vector_quality(),
                         );
                     } else {
                         Self::draw_intro_arrow(fb, ax + 8.5, ay + 13.35, 1.0, [0, 0, 0, 255]);
@@ -3208,16 +3175,13 @@ impl Renderer {
                 }
             }
             if (2..=14).contains(&st) {
-                self.blit(
+                swf_vectors::draw_shottype_icon(
                     fb,
-                    pack,
-                    "shottype",
-                    (st - 1) as usize,
+                    st,
                     px as f32,
                     py as f32,
-                    1.0,
-                    false,
                     195.0 / 256.0,
+                    sim.is_vector_quality(),
                 );
             }
         } else {
@@ -3241,16 +3205,13 @@ impl Renderer {
                     }
                 }
                 if st > 1 {
-                    self.blit(
+                    swf_vectors::draw_shottype_icon(
                         fb,
-                        pack,
-                        "shottype",
-                        (st.clamp(1, 14) - 1) as usize,
+                        st.clamp(1, 14),
                         mx,
                         my - 32.0,
-                        1.0,
-                        false,
                         195.0 / 256.0,
+                        sim.is_vector_quality(),
                     );
                 }
             }
@@ -3510,7 +3471,6 @@ impl Renderer {
                 ); // btn1513 hit shape1512 33x33 @-0.5,-0.5
             }
         }
-        let _ = pack;
     }
 
     /// More Options panel (shell feature, Options sub-view): resolution
@@ -4775,7 +4735,7 @@ impl Renderer {
         let s = &sim.save;
         let off = s.sbadgepageoffset.clamp(0.0, 20.0) as i32;
         let earned = (0..4).filter(|&i| s.badgx[i]).count();
-        Self::draw_badge_header_shield(fb);
+        Self::draw_badge_header_shield(fb, sim.is_vector_quality());
         fb.fill_path(swf_vectors::SECRET_BADGES_TITLE_OPS, [255, 0, 0, 255]);
         Self::draw_arrow_tri(fb, 592.3, 12.35, 2);
         Self::draw_arrow_tri(fb, 593.9, 212.0, 3);
@@ -4855,7 +4815,7 @@ impl Renderer {
                         [217, 64, 79, 255]
                     };
                     fb.fill_rect_cov(cx as f32 - 5.7, cy as f32 - 6.3, 275.5, 64.0, bgc); // cont685: shape1256 scaled true geometry (was fitted hard 262x60)
-                    Self::draw_badge_card_shield(fb, cx, cy);
+                    Self::draw_badge_card_shield(fb, cx, cy, sim.is_vector_quality());
                     self.draw_field_b(
                         fb,
                         cx as f32 + 39.0,
@@ -4933,7 +4893,7 @@ impl Renderer {
                 earned += 1;
             }
         } // howmanybadges=86 loop; text still says 83 (SWF verbatim)
-        Self::draw_badge_header_shield(fb);
+        Self::draw_badge_header_shield(fb, sim.is_vector_quality());
         fb.fill_path(swf_vectors::BADGES_TITLE_OPS, [255, 204, 0, 255]);
         Self::draw_arrow_tri(fb, 592.3, 12.35, 2);
         Self::draw_arrow_tri(fb, 593.9, 212.0, 3);
@@ -5024,7 +4984,7 @@ impl Renderer {
                         [217, 64, 79, 255]
                     }; // 1593 alpha192 navy/red over white
                     fb.fill_rect_cov(cx as f32 - 5.7, cy as f32 - 6.3, 275.5, 64.0, bgc); // cont685: shape1256 scaled true geometry (was fitted hard 262x60)
-                    Self::draw_badge_card_shield(fb, cx, cy);
+                    Self::draw_badge_card_shield(fb, cx, cy, sim.is_vector_quality());
                     self.draw_field_b(
                         fb,
                         cx as f32 + 39.0,
@@ -5716,7 +5676,7 @@ impl Renderer {
         } else {
             4
         };
-        self.blit(fb, pack, "arrowtype", atf, 153.3, 29.05, 1.0, false, 1.0); // 1414 abs (153.3,29.05) (cont685: was integer-snapped)
+        swf_vectors::draw_arrowtype_icon(fb, atf, 153.3, 29.05, sim.is_vector_quality()); // 1414 abs (153.3,29.05)
         if atf > 0 {
             self.draw_field_b(
                 fb,
@@ -5737,17 +5697,15 @@ impl Renderer {
             sim.shottype
         }; // 1443 keyPress: icon shows pending skill dimmed
         if show_st > 1 {
-            self.blit(
+            swf_vectors::draw_shottype_icon(
                 fb,
-                pack,
-                "shottype",
-                (show_st.clamp(1, 14) - 1) as usize,
+                show_st.clamp(1, 14),
                 205.35,
                 28.05,
-                1.0,
-                false,
                 sta,
-            ); // 1415 abs (205.35,28.05) (cont685: was integer-snapped)
+                sim.is_vector_quality(),
+            );
+            // 1415 abs (205.35,28.05)
         }
         self.draw_field(
             fb,
@@ -6040,7 +5998,7 @@ fn skill_cells_for_tab(tab: usize) -> &'static [(usize, i32, i32)] {
             (18, 64, 64),
             (17, 128, 64),
         ],
-        5 => &[(21, 1, 0), (23, 64, 0), (25, 0, 64), (22, 64, 64)],
+        5 => &[(21, 0, 0), (23, 64, 0), (25, 0, 64), (22, 64, 64)],
         _ => &[(24, 0, 0)], // tab6: sk24 only (cont479; was sk25)
     }
 }
@@ -8136,7 +8094,7 @@ mod tests {
         }
 
         // Tab 5 (white): transparent corner of skill #22 at (96, 116) must be white,
-        // and vector skill #25 at (32, 116) must show pink bg + gray triangle.
+        // and pixel-art skill #25 at (32, 116) must show pink bg + gray triangle.
         let fb5 = render_tab(5);
         assert_eq!(px_rgb(&fb5, 96, 116), [255, 255, 255]);
         let has_pink = (116..148).any(|y| (32..64).any(|x| px_rgb(&fb5, x, y) == [255, 3, 74]));
@@ -8150,7 +8108,7 @@ mod tests {
             "skill #25 must render gray triangle [102,102,102]"
         );
 
-        // Hovering skill #25 on Tab 5 renders its vector icon cleanly over the popup backdrop.
+        // Hovering skill #25 on Tab 5 renders its pixel-art icon cleanly over the popup backdrop.
         r.mouse = (48.0, 132.0);
         let save5 = hs_core::Save {
             lastver: 122.0,
@@ -8172,8 +8130,159 @@ mod tests {
             (132..164).any(|y| (48..80).any(|x| px_rgb(&fb5_pop, x, y) == [102, 102, 102]));
         assert!(
             pop_pink && pop_gray,
-            "skill #25 popup must render vector icon"
+            "skill #25 popup must render pixel-art icon"
         );
+    }
+
+    #[test]
+    fn uncompressed_icons_have_transparent_corners_and_hud_routing() {
+        use crate::vector::DrawCmd;
+        let pack = AssetPack::load();
+        let mut r = Renderer::new(&pack);
+        r.mouse = (-100.0, -100.0);
+        let px_rgb = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * fb.w + x) * 4) as usize;
+            [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+        };
+
+        // Tab 4 (yellow [255, 255, 102]): every skill #16..#20 now has transparent 6-px corners!
+        let save4 = hs_core::Save {
+            lastver: 122.0,
+            level: 137.0,
+            skillpage: true,
+            skilltab: 4,
+            rank4sp: 150.0,
+            ..hs_core::Save::default()
+        };
+        let sim4 = hs_core::Sim::new(save4);
+        let mut fb4 = Framebuffer::new();
+        r.render(&sim4, &pack, Panel::Skills, 0, &mut fb4);
+        // Check top-left corner of all 5 cells on Tab 4 (x, y from render_skillstat layout).
+        for (cx, cy) in [(32u32, 52u32), (96, 52), (160, 52), (96, 116), (160, 116)] {
+            assert_eq!(
+                px_rgb(&fb4, cx, cy),
+                [255, 255, 102],
+                "Tab 4 icon at ({cx},{cy}) must have transparent corner over yellow panel"
+            );
+        }
+
+        // Tab 5 skill #21 ("Advanced Booster") must align at (32, 52) like other tabs' top-left icon.
+        let save5 = hs_core::Save {
+            lastver: 122.0,
+            level: 137.0,
+            skillpage: true,
+            skilltab: 5,
+            rank5sp: 90.0,
+            ..hs_core::Save::default()
+        };
+        let sim5 = hs_core::Sim::new(save5);
+        let mut fb5 = Framebuffer::new();
+        r.render(&sim5, &pack, Panel::Skills, 0, &mut fb5);
+        assert_eq!(px_rgb(&fb5, 32, 52), [255, 255, 255]);
+        assert_eq!(px_rgb(&fb5, 35, 52), [0, 0, 0]);
+        assert_eq!(px_rgb(&fb5, 32, 55), [0, 0, 0]);
+
+        // Tab 1 skill #2 ("Critical Force") in New quality has a clean white background (no [85,102,136] slate).
+        let save1 = hs_core::Save {
+            lastver: 122.0,
+            level: 137.0,
+            skillpage: true,
+            skilltab: 1,
+            rank1sp: 42.0,
+            ..hs_core::Save::default()
+        };
+        let sim1 = hs_core::Sim::new(save1);
+        let mut fb1 = Framebuffer::new();
+        r.render(&sim1, &pack, Panel::Skills, 0, &mut fb1);
+        let has_slate_bg =
+            (52..84).any(|y| (160..192).any(|x| px_rgb(&fb1, x, y) == [85, 102, 136]));
+        assert!(
+            !has_slate_bg,
+            "New-quality skill #2 (Critical Force) must not have blue-gray background"
+        );
+        assert_eq!(px_rgb(&fb1, 165, 57), [255, 255, 255]);
+
+        // All 25 New-quality pixel-art skill icons draw cleanly with transparent (0,0) corner.
+        for sk in 1..=25 {
+            let mut fb = Framebuffer::new();
+            fb.fill_rect(0, 0, 64, 64, [12, 234, 56, 255]);
+            swf_vectors::draw_skill_icon(&mut fb, sk, 10.0, 10.0, false, true);
+            assert_eq!(
+                px_rgb(&fb, 10, 10),
+                [12, 234, 56],
+                "skill #{sk} corner (0,0) must be transparent"
+            );
+        }
+
+        // arrowtype (0..=4) emits StaticImage commands with full opacity in both qualities.
+        for use_new in [true, false] {
+            let mut fb_at = Framebuffer::new();
+            fb_at.start_recording();
+            for atf in 0..=4 {
+                swf_vectors::draw_arrowtype_icon(&mut fb_at, atf, 10.0 * atf as f32, 10.0, use_new);
+            }
+            let at_cmds = fb_at.take_commands().expect("recording active");
+            assert_eq!(at_cmds.len(), 5);
+            assert!(at_cmds.iter().all(|c| matches!(
+                c,
+                DrawCmd::StaticImage { alpha, .. } if (*alpha - 1.0).abs() < 0.001
+            )));
+        }
+
+        // shottype (New quality): st=12, 13, 14 all emit StaticImage honoring alpha.
+        let mut fb_st = Framebuffer::new();
+        fb_st.start_recording();
+        swf_vectors::draw_shottype_icon(&mut fb_st, 12, 10.0, 10.0, 0.5, true);
+        swf_vectors::draw_shottype_icon(&mut fb_st, 13, 50.0, 10.0, 0.75, true);
+        swf_vectors::draw_shottype_icon(&mut fb_st, 14, 90.0, 10.0, 0.5, true);
+        let st_cmds = fb_st.take_commands().expect("recording active");
+        assert!(st_cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::StaticImage { alpha, .. } if (*alpha - 0.5).abs() < 0.001
+        )));
+        assert!(st_cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::StaticImage { alpha, .. } if (*alpha - 0.75).abs() < 0.001
+        )));
+        assert!(st_cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::StaticImage {
+                w: 32,
+                h: 32,
+                x,
+                alpha,
+                ..
+            } if (*x - 90.0).abs() < 0.001 && (*alpha - 0.5).abs() < 0.001
+        )));
+
+        // Original quality keeps untouched SWF sprites:
+        // - Tab 4 skill #16 (32, 52) retains SWF opaque white corner
+        // - shottype st=14 (#25) emits original SWF vector FillPath
+        let save4_orig = hs_core::Save {
+            lastver: 122.0,
+            level: 137.0,
+            skillpage: true,
+            skilltab: 4,
+            rank4sp: 150.0,
+            quality: hs_core::save::QUAL_ORIGINAL,
+            ..hs_core::Save::default()
+        };
+        let sim4_orig = hs_core::Sim::new(save4_orig);
+        let mut fb4_orig = Framebuffer::new();
+        r.render(&sim4_orig, &pack, Panel::Skills, 0, &mut fb4_orig);
+        assert_eq!(px_rgb(&fb4_orig, 32, 52), [255, 255, 255]);
+
+        let mut fb_st_orig = Framebuffer::new();
+        fb_st_orig.start_recording();
+        swf_vectors::draw_shottype_icon(&mut fb_st_orig, 14, 90.0, 10.0, 0.5, false);
+        let st_orig_cmds = fb_st_orig.take_commands().expect("recording active");
+        assert!(st_orig_cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::FillPath {
+                color: [255, 3, 74, 128],
+                ..
+            }
+        )));
     }
 
     #[test]

@@ -165,8 +165,8 @@ pub enum DrawCmd {
         cxform: Option<[i32; 7]>,
     },
 
-    /// Static embedded straight-RGBA bitmap drawn with bilinear smoothing
-    /// (SWF clipped smoothed bitmap fill, e.g. DefineBitsLossless2 1592).
+    /// Static embedded straight-RGBA pixel-art bitmap drawn with nearest-neighbor
+    /// pixel scaling (skill icons, badge shield, combat/options HUD icons).
     StaticImage {
         w: u32,
         h: u32,
@@ -175,6 +175,7 @@ pub enum DrawCmd {
         y: f32,
         dw: f32,
         dh: f32,
+        alpha: f32,
     },
 
     /// Axis-aligned solid rect, integer stage px.
