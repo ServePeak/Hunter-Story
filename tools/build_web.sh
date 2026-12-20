@@ -32,6 +32,17 @@ cid = os.environ.get("HS_GOOGLE_CLIENT_ID", "").replace("\\", "").replace('"', "
 text = open(path).read()
 open(path, "w").write(text.replace("__HS_GOOGLE_CLIENT_ID_VALUE__", cid))
 PYEOF
+# Stamp the git short hash so the running build is identifiable.
+python3 - "$DIST/index.html" <<'PYEOF'
+import subprocess, sys
+path = sys.argv[1]
+try:
+    ver = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+except Exception:
+    ver = "unknown"
+text = open(path).read()
+open(path, "w").write(text.replace("__HS_VERSION__", ver))
+PYEOF
 cp web/icon.png "$DIST/icon.png"
 echo "ok: $DIST ($(du -sh "$DIST" | cut -f1))"
 

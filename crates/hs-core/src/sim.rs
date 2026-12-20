@@ -152,7 +152,7 @@ impl Sim {
         let mut rng = || 0.5f64;
         let mut save = save;
         save.migrate_with_now(&mut rng, now_ms);
-        save.quality = 2; // SWF _quality is runtime-only, boots HIGH every session (cont459)
+        save.quality = crate::save::normalise_quality(save.quality); // persist Original/New; legacy HIGH/BEST -> New
         save.res_scale = crate::save::normalise_res_scale(save.res_scale); // legacy 4x/Dynamic ids -> Dynamic
         let expmulti = 1.0 + save.expbonus * 0.07;
         let mesomulti = 1.0 + save.mesobonus * 0.15;
@@ -694,25 +694,24 @@ impl Sim {
         }
         self.bowpower = 0.0;
     }
-    /// Cycle quality LOW->MEDIUM->HIGH->BEST->LOW (btn 1517).
+    /// Whether high-DPR vectorized rendering ("New") is active;
+    /// false selects the original 640x300 pixelation ("Original").
+    pub fn is_vector_quality(&self) -> bool {
+        crate::save::normalise_quality(self.save.quality) == crate::save::QUAL_NEW
+    }
+    /// Toggle quality between New (vectorized) and Original (640x300 raster).
     pub fn cycle_quality(&mut self) {
-        // btn 1517: HIGH->BEST, MEDIUM->HIGH, LOW->MEDIUM, BEST->LOW (quality idx 0..3); qual_txt.text = _quality (uppercase)
-        self.save.quality = match self.save.quality {
-            2 => 3,
-            1 => 2,
-            0 => 1,
-            _ => 0,
+        self.save.quality = if self.is_vector_quality() {
+            crate::save::QUAL_ORIGINAL
+        } else {
+            crate::save::QUAL_NEW
         };
         self.qual_touched = true;
     }
-    /// Quality label exactly as the SWF shows it in the options header.
+    /// Quality label shown in the options header ("New" or "Original").
     pub fn qual_display(&self) -> &'static str {
-        // 1533 load sets qual_txt.text = _root._quality ("HIGH" default) on entry,
-        // overwriting the field's "High" initialText before first paint (cont681;
-        // title-case display was ours-only).
         self.quality_name()
     }
-    /// Quality id name: LOW/MEDIUM/HIGH/BEST.
     /// Resolution scale label ("1x"/"2x"/"Dynamic") from the save.
     pub fn res_scale_name(&self) -> &'static str {
         crate::save::res_scale_name(self.save.res_scale)
@@ -728,7 +727,11 @@ impl Sim {
     }
 
     pub fn quality_name(&self) -> &'static str {
-        ["LOW", "MEDIUM", "HIGH", "BEST"][(self.save.quality.min(3)) as usize]
+        if self.is_vector_quality() {
+            "New"
+        } else {
+            "Original"
+        }
     }
     /// Snapshot of earned badges (ids 1..=86, plus secrets) for "new" marks.
     pub fn badge_seen_snapshot(&mut self) -> Vec<bool> {
@@ -2413,7 +2416,7 @@ impl Sim {
         self.pick_icons.clear();
         self.dumppts_toggled = false;
         self.qual_touched = false;
-        self.save.quality = 2;
+        self.save.quality = crate::save::QUAL_NEW;
         self.maxcounter = 0;
         self.combotime = 0.0;
         self.absplash = 0;
@@ -2577,7 +2580,7 @@ impl Sim {
             save.migrate(&mut || r(self));
             self.save = save;
         }
-        self.save.quality = 2; // runtime-only, boots HIGH (cont459)
+        self.save.quality = crate::save::normalise_quality(self.save.quality); // persist Original/New; legacy HIGH/BEST -> New
         self.phase = Phase::Menu;
         self.results = None;
         self.mission = None;
@@ -5186,5 +5189,36 @@ mod slot_flow_tests {
         assert_eq!(sim.slots.active, 1);
         assert_eq!(sim.save.level, 7.0, "running game reloaded from slot 1");
         assert!(sim.slots.slots[0].is_some() && sim.slots.slots[1].is_some());
+    }
+
+    #[test]
+    fn quality_toggles_between_new_and_original_and_persists() {
+        let mut sim = Sim::new(Save::default());
+        assert_eq!(sim.qual_display(), "New");
+        assert!(sim.is_vector_quality());
+
+        sim.cycle_quality();
+        assert_eq!(sim.qual_display(), "Original");
+        assert!(!sim.is_vector_quality());
+        assert_eq!(sim.save.quality, crate::save::QUAL_ORIGINAL);
+
+        let reloaded = Sim::new(sim.save.clone());
+        assert_eq!(reloaded.qual_display(), "Original");
+        assert!(!reloaded.is_vector_quality());
+
+        for legacy in [2u8, 3u8] {
+            let s = Save {
+                quality: legacy,
+                ..Save::default()
+            };
+            let lsim = Sim::new(s);
+            assert_eq!(lsim.qual_display(), "New");
+            assert!(lsim.is_vector_quality());
+            assert_eq!(lsim.save.quality, crate::save::QUAL_NEW);
+        }
+
+        sim.cycle_quality();
+        assert_eq!(sim.qual_display(), "New");
+        assert!(sim.is_vector_quality());
     }
 }

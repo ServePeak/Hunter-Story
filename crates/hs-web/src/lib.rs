@@ -4,6 +4,7 @@
 //! dirty-band canvas upload, rAF-gated rendering) for the browser.
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // deliberate NaN guards (cont357 parity)
 #![allow(clippy::collapsible_if)] // nested badge gates are not collapsible (cont913)
+mod vector_canvas;
 
 use hs_assets::AssetPack;
 use hs_core::cloud::{
@@ -12,14 +13,12 @@ use hs_core::cloud::{
     DRIVE_SCOPE, SIGN_IN_CANCELLED,
 };
 use hs_core::{Phase, Save, Sim, SlotBank, SlotChoice, SlotFlow};
-use hs_render::{hit_test, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
+use hs_render::{hit_test, DrawCmd, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
 use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{
-    CanvasRenderingContext2d, HtmlCanvasElement, ImageData, KeyboardEvent, PointerEvent,
-};
+use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, KeyboardEvent, PointerEvent};
 
 const STEP: f64 = 1.0 / 30.0;
 const SAVE_KEY: &str = "hunterstory_save";
@@ -35,9 +34,9 @@ struct State {
     mouse: (f64, f64),
     // Shared pointer state machine (cont934).
     ptr: hs_render::PointerState<i32>,
-    cursor_pointer: bool,             // hover-cursor latch (cont641 #9)
-    hover_fp: Option<UiAction>,       // cont789 NEW-29a: last hover fingerprint
-    put_fn: Option<js_sys::Function>, // cont789 LOOP7: cached putImageData (was Reflect per band upload)
+    cursor_pointer: bool,                  // hover-cursor latch (cont641 #9)
+    hover_fp: Option<UiAction>,            // cont789 NEW-29a: last hover fingerprint
+    replay: vector_canvas::VectorReplayer, // 2.0.0 high-DPR Canvas2D command replay
     last: f64,
     acc: f64,
     dirty: bool,
@@ -45,8 +44,6 @@ struct State {
     // cache the canvas rect (layout query per pointer event was a thrash risk).
     scene_dirty: bool,
     prev_phase: Phase,
-    rendered_panel: Panel,
-    full_upload: bool,
     rect_cache: Option<(f64, f64, f64, f64, f64, f64)>, // left, top, cw, ch, client_left, client_top
     prof: Prof,
     canvas: HtmlCanvasElement,
@@ -1391,11 +1388,22 @@ impl State {
             let _ = html.style().set_property("width", &format!("{dw:.0}px"));
             let _ = html.style().set_property("height", &format!("{dh:.0}px"));
         }
-        self.canvas.set_width(W);
-        self.canvas.set_height(H);
+        // 2.0.0: device-resolution backing store. The CSS box stays dw x dh
+        // (set above); blit maps the 640x300 stage onto these physical px so
+        // vector replay + image draws are crisp under DPR/zoom. Cap the
+        // longest side to bound pinch-zoom/huge-DPR allocation.
+        let mut bw = (dw * k).round().max(W as f64) as u32;
+        let mut bh = (dh * k).round().max(H as f64) as u32;
+        let longest = bw.max(bh);
+        if longest > 4096 {
+            let f = 4096.0 / longest as f64;
+            bw = (bw as f64 * f).round() as u32;
+            bh = (bh as f64 * f).round() as u32;
+        }
+        self.canvas.set_width(bw);
+        self.canvas.set_height(bh);
         self.rect_cache = None;
         self.scene_dirty = true;
-        self.full_upload = true;
     }
     fn press_at_id(&mut self, gx: f64, gy: f64, pid: i32) {
         self.scene_dirty = true; // cont686 H1
@@ -1439,60 +1447,36 @@ impl State {
         store_save(&mut self.sim);
         self.dirty = false;
     }
-    fn blit(&mut self) {
-        // cont686 H1: dirty-band putImageData when only part of the frame changed.
-        // (The dirty-rect overload is web-sys-unstable-gated; invoke via Reflect
-        // with a plain putImageData fallback. ImageData construction still wraps
-        // the full buffer - browsers copy it - so the win is compositing rows.)
+    fn blit(&mut self, cmds: Option<Vec<DrawCmd>>) {
+        // 2.0.0: replay the recorded vector stream to the device-resolution
+        // canvas; unsupported effects or a replay failure fall back to the
+        // bit-exact CPU frame. The visible ctx is never raw putImageData (its
+        // backing is physical px); the raster path stages through a 640x300
+        // offscreen canvas and drawImage-scales it.
         let t0 = if self.prof.on {
             Some(perf_now_ms())
         } else {
             None
         };
-        let data = ImageData::new_with_u8_clamped_array_and_sh(
-            wasm_bindgen::Clamped(&self.fb.pixels[..]),
-            W,
-            H,
-        )
-        .unwrap();
-        let band = if self.full_upload {
-            None
-        } else {
-            self.fb.dirty_band()
-        };
-        let mut done = false;
-        if let Some((y0, y1)) = band {
-            if y1 > y0 {
-                // cont789 LOOP7: cache the Function once (was Reflect get per upload).
-                if self.put_fn.is_none() {
-                    self.put_fn = js_sys::Reflect::get(
-                        &wasm_bindgen::JsCast::unchecked_into::<js_sys::Object>(self.ctx.clone()),
-                        &wasm_bindgen::JsValue::from_str("putImageData"),
-                    )
-                    .ok()
-                    .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
-                }
-                if let Some(f) = &self.put_fn {
-                    let f = f.clone();
-                    let args = js_sys::Array::new();
-                    args.push(&data);
-                    args.push(&0.0f64.into());
-                    args.push(&0.0f64.into());
-                    args.push(&0.0f64.into());
-                    args.push(&(y0 as f64).into());
-                    args.push(&(W as f64).into());
-                    args.push(&((y1 - y0) as f64).into());
-                    let this: wasm_bindgen::JsValue =
-                        wasm_bindgen::JsCast::unchecked_into(self.ctx.clone());
-                    done = f.apply(&this, &args).is_ok();
-                }
+        let dev_w = self.canvas.width() as f64;
+        let dev_h = self.canvas.height() as f64;
+        {
+            let State {
+                replay,
+                ctx,
+                pack,
+                fb,
+                ..
+            } = &mut *self;
+            let replayed = match cmds.as_deref() {
+                Some(c) => replay.try_replay(ctx, pack, c, dev_w, dev_h, &fb.pixels),
+                None => false,
+            };
+            if !replayed {
+                replay.fallback(ctx, &fb.pixels, dev_w, dev_h);
             }
+            fb.reset_dirty();
         }
-        if !done {
-            let _ = self.ctx.put_image_data(&data, 0.0, 0.0);
-        }
-        self.full_upload = false;
-        self.fb.reset_dirty();
         if let Some(t) = t0 {
             self.prof.upload_ms += perf_now_ms() - t;
             self.prof.uploads += 1;
@@ -1525,7 +1509,6 @@ impl State {
     fn invalidate_rect(&mut self) {
         self.rect_cache = None;
         self.scene_dirty = true;
-        self.full_upload = true;
     }
     /// Browser page zoom / visual-viewport scale can change DPR without any
     /// resize or ResizeObserver event (Chromium fires none for DSF-only
@@ -1600,14 +1583,12 @@ pub fn start() {
         },
         cursor_pointer: false,
         hover_fp: None,
-        put_fn: None,
+        replay: vector_canvas::VectorReplayer::new(),
         last: 0.0,
         acc: 0.0,
         dirty: false,
         scene_dirty: true,
         prev_phase: Phase::Menu,
-        rendered_panel: Panel::Intro,
-        full_upload: true,
         rect_cache: None,
         prof: Prof::new(),
         canvas: canvas.clone(),
@@ -1945,13 +1926,9 @@ pub fn start() {
                 let animated = n > 0 && (s.sim.phase == Phase::Combat || s.sim.now_picking);
                 if animated || s.scene_dirty {
                     s.scene_dirty = false;
-                    if s.panel != s.rendered_panel {
-                        s.full_upload = true;
-                        s.rendered_panel = s.panel;
-                    }
                     let t0 = if s.prof.on { Some(perf_now_ms()) } else { None };
                     let (panel, page) = (s.panel, s.page);
-                    {
+                    let cmds = {
                         let State {
                             renderer,
                             sim,
@@ -1960,8 +1937,17 @@ pub fn start() {
                             zones,
                             ..
                         } = &mut *s;
+                        let use_vector = sim.is_vector_quality();
+                        if use_vector {
+                            fb.start_recording();
+                        }
                         renderer.render_into(sim, pack, panel, page, fb, zones);
-                    } // cont686 H13
+                        if use_vector {
+                            fb.take_commands()
+                        } else {
+                            None
+                        }
+                    }; // cont686 H13
                     let hov = match hit_test(&s.zones, s.mouse.0 as f32, s.mouse.1 as f32) {
                         Some(UiAction::SpendSkill(n, _)) => Some(n),
                         _ => None,
@@ -1986,7 +1972,7 @@ pub fn start() {
                             );
                         }
                     }
-                    s.blit();
+                    s.blit(cmds);
                 } else if s.prof.on {
                     s.prof.skipped += 1;
                 }
@@ -2009,7 +1995,7 @@ pub fn start() {
         {
             let mut s = state.borrow_mut();
             let (panel, page) = (s.panel, s.page);
-            {
+            let cmds = {
                 let State {
                     renderer,
                     sim,
@@ -2018,9 +2004,18 @@ pub fn start() {
                     zones,
                     ..
                 } = &mut *s;
+                let use_vector = sim.is_vector_quality();
+                if use_vector {
+                    fb.start_recording();
+                }
                 renderer.render_into(sim, pack, panel, page, fb, zones);
-            } // cont686 H13
-            s.blit();
+                if use_vector {
+                    fb.take_commands()
+                } else {
+                    None
+                }
+            }; // cont686 H13
+            s.blit(cmds);
         }
         let _ = web_sys::window()
             .unwrap()

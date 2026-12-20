@@ -16,9 +16,26 @@ pub enum Val {
 pub fn default_skilltab() -> usize {
     1
 }
-/// Default graphics quality id (HIGH) on a fresh save.
+/// Graphics quality modes persisted in the save:
+/// 0 = Original (640x300 CPU raster / original pixelation),
+/// 1 = New (2.0.0 high-DPR vectorized rendering).
+/// Legacy SWF quality ids (2 = HIGH, 3 = BEST, etc.) normalise to New.
+pub const QUAL_ORIGINAL: u8 = 0;
+pub const QUAL_NEW: u8 = 1;
+
+/// Normalise any persisted quality id: 0 stays Original; 1 and legacy
+/// HIGH/BEST (2/3) or out-of-range values normalise to New.
+pub fn normalise_quality(id: u8) -> u8 {
+    if id == QUAL_ORIGINAL {
+        QUAL_ORIGINAL
+    } else {
+        QUAL_NEW
+    }
+}
+
+/// Default graphics quality id (New / vectorized) on a fresh save.
 pub fn default_quality() -> u8 {
-    2
+    QUAL_NEW
 }
 /// Default resolution scale mode id on a fresh save (Dynamic).
 pub fn default_res_scale() -> u8 {
@@ -313,7 +330,7 @@ impl Default for Save {
             totalgp: 0.0,
             badgeviews: 0.0,
             dmggfx: true,
-            quality: 2,
+            quality: QUAL_NEW,
             res_scale: RES_DYNAMIC,
             saved_at_ms: 0,
             oops: false,
@@ -1542,7 +1559,7 @@ mod partial_load_tests {
         assert_eq!(s.level, 42.0);
         assert_eq!(s.mesos, 777.0);
         assert_eq!(s.yourbow, 9.0);
-        assert_eq!(s.quality, 2); // container default = Save::default() (HIGH)
+        assert_eq!(s.quality, QUAL_NEW); // container default = Save::default() (New)
         assert_eq!(s.skilltab, 1); // field fn default
         assert!(s.badges.is_empty());
     }
@@ -1551,7 +1568,11 @@ mod partial_load_tests {
     fn pure_helpers_match_swf_literals() {
         // cont924 cycle6: pin the small pure helpers (defaults, r0, outside_text).
         assert_eq!(default_skilltab(), 1);
-        assert_eq!(default_quality(), 2);
+        assert_eq!(default_quality(), QUAL_NEW);
+        assert_eq!(normalise_quality(0), QUAL_ORIGINAL);
+        assert_eq!(normalise_quality(1), QUAL_NEW);
+        assert_eq!(normalise_quality(2), QUAL_NEW);
+        assert_eq!(normalise_quality(3), QUAL_NEW);
         assert_eq!(r0(2.4), "2");
         assert_eq!(r0(2.5), "3"); // f64::round: half away from zero
         assert_eq!(r0(-2.5), "-3");

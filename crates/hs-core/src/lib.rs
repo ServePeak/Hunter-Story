@@ -19,8 +19,9 @@ pub use data::{
 };
 pub use data_generated::{BADGES, MISSIONS, WEAPONS};
 pub use save::{
-    decode_save_code, encode_save_code, normalise_res_scale, res_scale_factor, res_scale_name,
-    wall_now_ms, Save, SlotBank, Val, RES_1X, RES_2X, RES_DYNAMIC, SLOT_COUNT,
+    decode_save_code, encode_save_code, normalise_quality, normalise_res_scale, res_scale_factor,
+    res_scale_name, wall_now_ms, Save, SlotBank, Val, QUAL_NEW, QUAL_ORIGINAL, RES_1X, RES_2X,
+    RES_DYNAMIC, SLOT_COUNT,
 };
 pub use sim::{
     as_round, latest_side, save_age_text, save_date_text, save_summary_text, Arrow, DmgNum,

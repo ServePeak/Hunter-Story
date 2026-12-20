@@ -3,6 +3,8 @@
 
 use hs_assets::{AssetPack, Rect, FRAME_H, FRAME_W};
 
+use crate::vector::{DrawCmd, PathGradient, PathOp};
+
 /// Framebuffer width in pixels (stage width).
 pub const W: u32 = FRAME_W;
 /// Framebuffer height in pixels (stage height).
@@ -19,6 +21,11 @@ pub struct Framebuffer {
     // idx() marks every accessed row (superset of written rows - safe).
     dirty_lo: i32,
     dirty_hi: i32,
+    /// Optional 2.0.0 vector command recorder (None = raster-only path).
+    cmds: Option<Vec<DrawCmd>>,
+    /// Composite-op suppression nesting depth. `Cell` so a short-lived RAII
+    /// guard can restore it through `&self` without a `&mut self` borrow.
+    suppress: std::cell::Cell<u32>,
 }
 
 impl Default for Framebuffer {
@@ -28,14 +35,57 @@ impl Default for Framebuffer {
 }
 
 impl Framebuffer {
-    /// Zero-initialised framebuffer.
-    pub fn new() -> Self {
+    /// Zero-initialised framebuffer of custom dimensions (used for high-res vector replay).
+    pub fn new_sized(w: u32, h: u32) -> Self {
         Self {
-            w: W,
-            h: H,
-            pixels: vec![0u8; (W * H * 4) as usize],
+            w,
+            h,
+            pixels: vec![0u8; (w as usize) * (h as usize) * 4],
             dirty_lo: 0,
             dirty_hi: 0,
+            cmds: None,
+            suppress: std::cell::Cell::new(0),
+        }
+    }
+    /// Zero-initialised framebuffer.
+    pub fn new() -> Self {
+        Self::new_sized(W, H)
+    }
+    /// Begin recording high-level draw commands alongside rasterization.
+    pub fn start_recording(&mut self) {
+        self.cmds = Some(Vec::new());
+        self.suppress.set(0);
+    }
+    /// Whether a vector command recorder is active.
+    pub fn recording(&self) -> bool {
+        self.cmds.is_some()
+    }
+    /// Stop recording and return the captured commands (None if never started).
+    pub fn take_commands(&mut self) -> Option<Vec<DrawCmd>> {
+        self.suppress.set(0);
+        self.cmds.take()
+    }
+    /// Push a semantic command unless an outer composite op already records
+    /// it: inner fill/blend runs are part of that one high-level command.
+    fn rec(&mut self, cmd: DrawCmd) {
+        if self.suppress.get() == 0 {
+            if let Some(c) = self.cmds.as_mut() {
+                c.push(cmd);
+            }
+        }
+    }
+    /// Renderer-level hook (e.g. a laid-out text run) to push a command.
+    pub fn emit(&mut self, cmd: DrawCmd) {
+        self.rec(cmd);
+    }
+    /// Enter a composite op: while the returned guard is alive, inner
+    /// low-level fill/blend calls do not emit their own commands. The guard
+    /// restores the prior nesting on any scope/return/panic exit.
+    fn sem(&self) -> SemGuard {
+        let cell = &self.suppress;
+        cell.set(cell.get() + 1);
+        SemGuard {
+            depth: cell as *const std::cell::Cell<u32>,
         }
     }
     /// Mark rows [y0,y1) dirty (direct-write paths that bypass idx()).
@@ -145,6 +195,13 @@ impl Framebuffer {
     }
     /// Fill an axis-aligned rect; clipped once, row-slice copies.
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+        self.rec(DrawCmd::FillRect {
+            x,
+            y,
+            w,
+            h,
+            color: c,
+        });
         // cont686 H8: clip once, then contiguous row-slice copies (was per-pixel idx()).
         let x0 = x.max(0);
         let y0 = y.max(0);
@@ -183,6 +240,13 @@ impl Framebuffer {
     /// Recolor a baked button-state face: fill interior with `c` but restore
     /// dark baked ink (outline + label glyphs) from the pre-fill framebuffer.
     pub fn fill_button_face(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+        self.rec(DrawCmd::ButtonFace {
+            x,
+            y,
+            w,
+            h,
+            color: c,
+        });
         // cont686 H8: in-place - a pixel is restored iff its CURRENT (pre-fill)
         // brightness sum < 420; check before overwriting, no saved Vec needed.
         let x0 = x.max(0);
@@ -209,6 +273,15 @@ impl Framebuffer {
     /// Axis-aligned rounded-rect fill with analytic per-pixel coverage (SWF
     /// shape fills render this way): (x,y,w,h) in px, corner radius r.
     pub fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 4]) {
+        self.rec(DrawCmd::FillRRect {
+            x,
+            y,
+            w,
+            h,
+            r,
+            color: c,
+        });
+        let _sem = self.sem();
         let x0 = x.floor() as i32;
         let x1 = (x + w).ceil() as i32;
         let y0 = y.floor() as i32;
@@ -304,6 +377,16 @@ impl Framebuffer {
         stroke: [u8; 4],
         fill: [u8; 4],
     ) {
+        self.rec(DrawCmd::StrokeFillRect {
+            x,
+            y,
+            w,
+            h,
+            sw,
+            stroke,
+            fill,
+        });
+        let _sem = self.sem();
         fn cov(px: i32, py: i32, x: f32, y: f32, w: f32, h: f32) -> f32 {
             let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
             let oy = ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).max(0.0);
@@ -375,6 +458,14 @@ impl Framebuffer {
     /// for SWF shape fills at fractional origins (cont685; hard fill_rect
     /// edges differ from the player rasterizer on every fractional rect).
     pub fn fill_rect_cov(&mut self, x: f32, y: f32, w: f32, h: f32, c: [u8; 4]) {
+        self.rec(DrawCmd::FillRectCov {
+            x,
+            y,
+            w,
+            h,
+            color: c,
+        });
+        let _sem = self.sem();
         let x0 = x.floor() as i32;
         let x1 = (x + w).ceil() as i32;
         let y0 = y.floor() as i32;
@@ -420,6 +511,15 @@ impl Framebuffer {
     /// Stroke band only (path rect, width sw) with exact area coverage -
     /// for border shapes painted over fills (combat bars, cont685).
     pub fn stroke_rect_cov(&mut self, x: f32, y: f32, w: f32, h: f32, sw: f32, c: [u8; 4]) {
+        self.rec(DrawCmd::StrokeRectCov {
+            x,
+            y,
+            w,
+            h,
+            sw,
+            color: c,
+        });
+        let _sem = self.sem();
         fn cov(px: i32, py: i32, x: f32, y: f32, w: f32, h: f32) -> f32 {
             let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
             let oy = ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).max(0.0);
@@ -469,8 +569,135 @@ impl Framebuffer {
     /// Rounded-rect pill: 1px black stroke (SWF LINESTYLE width=1px centered on
     /// the path edge) + fill inset by the stroke's inner half. Path rect (x,y,w,h).
     pub fn pill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: [u8; 4]) {
-        self.fill_rrect(x - 0.5, y - 0.5, w + 1.0, h + 1.0, r + 0.5, [0, 0, 0, 255]);
-        self.fill_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r.max(0.5), fill);
+        self.rec(DrawCmd::Pill {
+            x,
+            y,
+            w,
+            h,
+            r,
+            fill,
+        });
+        let _sem = self.sem();
+        self.pill_sw(x, y, w, h, r, 1.0, fill);
+    }
+
+    /// Rounded-rect pill rasterized with explicit stroke width `sw` (does not
+    /// record a `DrawCmd::Pill`, so callers like supersampled replay can scale
+    /// stroke thickness without duplicating draw commands).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pill_sw(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, sw: f32, fill: [u8; 4]) {
+        let _sem = self.sem();
+        if (sw - 1.0).abs() <= f32::EPSILON {
+            self.fill_rrect(x - 0.5, y - 0.5, w + 1.0, h + 1.0, r + 0.5, [0, 0, 0, 255]);
+            self.fill_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r.max(0.5), fill);
+        } else {
+            let hw = sw * 0.5;
+            self.fill_rrect(x - hw, y - hw, w + sw, h + sw, r + hw, [0, 0, 0, 255]);
+            self.fill_rrect(
+                x + hw,
+                y + hw,
+                (w - sw).max(0.0),
+                (h - sw).max(0.0),
+                (r - hw).max(0.5),
+                fill,
+            );
+        }
+    }
+
+    /// Draw a static embedded straight-RGBA bitmap into `(x, y, dw, dh)` using
+    /// clamped premultiplied bilinear interpolation with analytic rect-edge coverage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_static_rgba(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: &'static [u8],
+        x: f32,
+        y: f32,
+        dw: f32,
+        dh: f32,
+    ) {
+        if w == 0 || h == 0 || dw <= 0.0 || dh <= 0.0 || rgba.len() < (w * h * 4) as usize {
+            return;
+        }
+        self.rec(DrawCmd::StaticImage {
+            w,
+            h,
+            rgba,
+            x,
+            y,
+            dw,
+            dh,
+        });
+        let _sem = self.sem();
+        let x0 = x.floor().max(0.0) as i32;
+        let x1 = (x + dw).ceil().min(self.w as f32) as i32;
+        let y0 = y.floor().max(0.0) as i32;
+        let y1 = (y + dh).ceil().min(self.h as f32) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.mark_dirty(y0, y1);
+        let max_sx = (w - 1) as i32;
+        let max_sy = (h - 1) as i32;
+        let sample_pm = |sx: i32, sy: i32| -> [f32; 4] {
+            let cx = sx.clamp(0, max_sx) as usize;
+            let cy = sy.clamp(0, max_sy) as usize;
+            let o = (cy * w as usize + cx) * 4;
+            let a = rgba[o + 3] as f32 / 255.0;
+            [
+                rgba[o] as f32 * a,
+                rgba[o + 1] as f32 * a,
+                rgba[o + 2] as f32 * a,
+                a,
+            ]
+        };
+        for py in y0..y1 {
+            let oy = ((py as f32 + 1.0).min(y + dh) - (py as f32).max(y)).max(0.0);
+            if oy <= 0.0 {
+                continue;
+            }
+            let v = ((py as f32 + 0.5 - y) / dh) * (h as f32) - 0.5;
+            let sy0 = v.floor() as i32;
+            let fy = (v - sy0 as f32).clamp(0.0, 1.0);
+            for px in x0..x1 {
+                let ox = ((px as f32 + 1.0).min(x + dw) - (px as f32).max(x)).max(0.0);
+                let cov = ox * oy;
+                if cov <= 0.003 {
+                    continue;
+                }
+                let u = ((px as f32 + 0.5 - x) / dw) * (w as f32) - 0.5;
+                let sx0 = u.floor() as i32;
+                let fx = (u - sx0 as f32).clamp(0.0, 1.0);
+                let c00 = sample_pm(sx0, sy0);
+                let c10 = sample_pm(sx0 + 1, sy0);
+                let c01 = sample_pm(sx0, sy0 + 1);
+                let c11 = sample_pm(sx0 + 1, sy0 + 1);
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                let pr = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) * cov;
+                let pg = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) * cov;
+                let pb = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) * cov;
+                let pa = (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11) * cov;
+                if pa <= 0.001 {
+                    continue;
+                }
+                if let Some(i) = self.idx(px, py) {
+                    let inv = 1.0 - pa;
+                    self.pixels[i] =
+                        (pr + self.pixels[i] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[i + 1] = (pg + self.pixels[i + 1] as f32 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    self.pixels[i + 2] = (pb + self.pixels[i + 2] as f32 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    self.pixels[i + 3] = 255;
+                }
+            }
+        }
     }
     /// Exact area sample of a parallelogram footprint (the dest pixel mapped
     /// into source space) against the rect texel grid: Sutherland-Hodgman
@@ -652,6 +879,23 @@ impl Framebuffer {
         if r.w == 0 || r.h == 0 || sx == 0.0 || sy == 0.0 {
             return;
         }
+        self.rec(DrawCmd::Image {
+            sx: r.x as f32,
+            sy: r.y as f32,
+            sw: r.w as f32,
+            sh: r.h as f32,
+            rx: r.ox,
+            ry: r.oy,
+            ox,
+            oy,
+            scale_x: sx,
+            scale_y: sy,
+            flip,
+            alpha,
+            rotation_deg: None,
+            affine: None,
+            cxform: None,
+        });
         // Exact fractional dest rect (Flash places at fractional coords with
         // analytic coverage). The old round()-snapped origin + stretched fw
         // misplaced edges by up to a pixel at fractional scales (cont575).
@@ -1023,6 +1267,28 @@ impl Framebuffer {
         if scale == 0.0 {
             return;
         }
+        let identity = mult == [256, 256, 256] && add == [0, 0, 0] && amult == 256;
+        self.rec(DrawCmd::Image {
+            sx: r.x as f32,
+            sy: r.y as f32,
+            sw: r.w as f32,
+            sh: r.h as f32,
+            rx: r.ox,
+            ry: r.oy,
+            ox,
+            oy,
+            scale_x: scale,
+            scale_y: scale,
+            flip,
+            alpha,
+            rotation_deg: None,
+            affine: None,
+            cxform: if identity {
+                None
+            } else {
+                Some([mult[0], mult[1], mult[2], add[0], add[1], add[2], amult])
+            },
+        });
         // Same exact fractional dest rect as blit_at_aniso (cont575).
         let (dx0, dx1) = if flip {
             (ox - (r.w as f32 - r.ox) * scale, ox + r.ox * scale)
@@ -1229,6 +1495,28 @@ impl Framebuffer {
         add: [i32; 3],
         amult: i32,
     ) {
+        let identity = mult == [256, 256, 256] && add == [0, 0, 0] && amult == 256;
+        self.rec(DrawCmd::Image {
+            sx: r.x as f32,
+            sy: r.y as f32,
+            sw: r.w as f32,
+            sh: r.h as f32,
+            rx: r.ox,
+            ry: r.oy,
+            ox: cx,
+            oy: cy,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            flip: false,
+            alpha: 1.0,
+            rotation_deg: Some(rot_deg),
+            affine: None,
+            cxform: if identity {
+                None
+            } else {
+                Some([mult[0], mult[1], mult[2], add[0], add[1], add[2], amult])
+            },
+        });
         let rad = rot_deg.to_radians();
         let (sin, cos) = rad.sin_cos();
         // rotation is about the registration point (ox,oy): box must cover the farthest
@@ -1317,6 +1605,23 @@ impl Framebuffer {
         if det.abs() < 1e-9 || r.w == 0 || r.h == 0 {
             return;
         }
+        self.rec(DrawCmd::Image {
+            sx: r.x as f32,
+            sy: r.y as f32,
+            sw: r.w as f32,
+            sh: r.h as f32,
+            rx: r.ox,
+            ry: r.oy,
+            ox,
+            oy,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            flip: false,
+            alpha: 1.0,
+            rotation_deg: None,
+            affine: Some([a, b, c, d]),
+            cxform: None,
+        });
         let corners = [
             (-1.0f32, -1.0f32),
             (r.w as f32 + 1.0, -1.0),
@@ -1365,8 +1670,432 @@ impl Framebuffer {
             }
         }
     }
+    /// Filled and/or stroked closed polygon in stage coordinates (fill first,
+    /// then centered stroke band over it — exact SWF paint order).
+    pub fn fill_stroke_poly(
+        &mut self,
+        points: &[[f32; 2]],
+        sw: f32,
+        stroke: [u8; 4],
+        fill: [u8; 4],
+    ) {
+        self.rec(DrawCmd::FillStrokePoly {
+            points: points.to_vec(),
+            sw,
+            stroke,
+            fill,
+        });
+        let _sem = self.sem();
+        if points.len() < 2 {
+            return;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &[px, py] in points {
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+        let pad = sw.max(0.0) * 0.5 + 1.0;
+        let x0 = (min_x - pad).floor().max(0.0) as i32;
+        let y0 = (min_y - pad).floor().max(0.0) as i32;
+        let x1 = (max_x + pad).ceil().min(self.w as f32) as i32;
+        let y1 = (max_y + pad).ceil().min(self.h as f32) as i32;
+        let n = points.len();
+        let do_fill = fill[3] > 0 && n >= 3;
+        let do_stroke = sw > 0.0 && stroke[3] > 0;
+        let fa = fill[3] as f32 / 255.0;
+        let sa = stroke[3] as f32 / 255.0;
+        let hw = sw * 0.5;
+        fn point_in_poly(px: f32, py: f32, pts: &[[f32; 2]]) -> bool {
+            let mut inside = false;
+            let mut j = pts.len() - 1;
+            for i in 0..pts.len() {
+                let (xi, yi) = (pts[i][0], pts[i][1]);
+                let (xj, yj) = (pts[j][0], pts[j][1]);
+                if (yi > py) != (yj > py) {
+                    let t = (py - yi) / (yj - yi);
+                    if px < xi + t * (xj - xi) {
+                        inside = !inside;
+                    }
+                }
+                j = i;
+            }
+            inside
+        }
+        fn seg_dist(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> f32 {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len2 = dx * dx + dy * dy;
+            if len2 <= 1e-8 {
+                return (px - a[0]).hypot(py - a[1]);
+            }
+            let t = (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0);
+            (px - (a[0] + t * dx)).hypot(py - (a[1] + t * dy))
+        }
+        for py in y0..y1 {
+            for px in x0..x1 {
+                if do_fill {
+                    let mut hits = 0u32;
+                    for sy in 0..4 {
+                        let y = py as f32 + (sy as f32 + 0.5) * 0.25;
+                        for sx in 0..4 {
+                            let x = px as f32 + (sx as f32 + 0.5) * 0.25;
+                            if point_in_poly(x, y, points) {
+                                hits += 1;
+                            }
+                        }
+                    }
+                    if hits > 0 {
+                        let cov = hits as f32 / 16.0;
+                        self.blend(px, py, fill[0], fill[1], fill[2], cov * fa);
+                    }
+                }
+                if do_stroke {
+                    let cx = px as f32 + 0.5;
+                    let cy = py as f32 + 0.5;
+                    let mut d = f32::INFINITY;
+                    for i in 0..n {
+                        d = d.min(seg_dist(cx, cy, points[i], points[(i + 1) % n]));
+                    }
+                    let cov = (hw + 0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.003 {
+                        self.blend(px, py, stroke[0], stroke[1], stroke[2], cov * sa);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Filled and/or stroked ellipse in stage coordinates (fill first, then
+    /// centered stroke band over it — exact SWF paint order).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_stroke_ellipse(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        sw: f32,
+        stroke: [u8; 4],
+        fill: [u8; 4],
+    ) {
+        self.rec(DrawCmd::FillStrokeEllipse {
+            cx,
+            cy,
+            rx,
+            ry,
+            sw,
+            stroke,
+            fill,
+        });
+        let _sem = self.sem();
+        if rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        let hw = sw.max(0.0) * 0.5;
+        let pad = hw + 1.0;
+        let x0 = (cx - rx - pad).floor().max(0.0) as i32;
+        let y0 = (cy - ry - pad).floor().max(0.0) as i32;
+        let x1 = (cx + rx + pad).ceil().min(self.w as f32) as i32;
+        let y1 = (cy + ry + pad).ceil().min(self.h as f32) as i32;
+        let do_fill = fill[3] > 0;
+        let do_stroke = sw > 0.0 && stroke[3] > 0;
+        let fa = fill[3] as f32 / 255.0;
+        let sa = stroke[3] as f32 / 255.0;
+        for py in y0..y1 {
+            let y = py as f32 + 0.5;
+            let ny = (y - cy) / ry;
+            for px in x0..x1 {
+                let x = px as f32 + 0.5;
+                let nx = (x - cx) / rx;
+                let r = nx.hypot(ny);
+                let sd = if r < 1e-6 {
+                    -rx.min(ry)
+                } else {
+                    let grad = (nx / rx).hypot(ny / ry);
+                    (r - 1.0) / grad
+                };
+                if do_fill {
+                    let cov = (0.5 - sd).clamp(0.0, 1.0);
+                    if cov > 0.003 {
+                        self.blend(px, py, fill[0], fill[1], fill[2], cov * fa);
+                    }
+                }
+                if do_stroke {
+                    let cov = (hw + 0.5 - sd.abs()).clamp(0.0, 1.0);
+                    if cov > 0.003 {
+                        self.blend(px, py, stroke[0], stroke[1], stroke[2], cov * sa);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flatten a [`PathOp`] stream into subpaths `(points, closed)`,
+    /// subdividing each quadratic Bézier into 8 linear segments.
+    fn flatten_path_ops(ops: &[PathOp]) -> Vec<(Vec<[f32; 2]>, bool)> {
+        let mut subpaths: Vec<(Vec<[f32; 2]>, bool)> = Vec::new();
+        let mut cur: Vec<[f32; 2]> = Vec::new();
+        let mut last = [0.0f32, 0.0f32];
+        for op in ops {
+            match *op {
+                PathOp::MoveTo(x, y) => {
+                    if !cur.is_empty() {
+                        subpaths.push((std::mem::take(&mut cur), false));
+                    }
+                    cur.push([x, y]);
+                    last = [x, y];
+                }
+                PathOp::LineTo(x, y) => {
+                    if cur.is_empty() {
+                        cur.push(last);
+                    }
+                    cur.push([x, y]);
+                    last = [x, y];
+                }
+                PathOp::QuadTo(cx, cy, ax, ay) => {
+                    if cur.is_empty() {
+                        cur.push(last);
+                    }
+                    let [x0, y0] = last;
+                    const STEPS: usize = 8;
+                    for i in 1..=STEPS {
+                        let t = i as f32 / STEPS as f32;
+                        let mt = 1.0 - t;
+                        let px = mt * mt * x0 + 2.0 * mt * t * cx + t * t * ax;
+                        let py = mt * mt * y0 + 2.0 * mt * t * cy + t * t * ay;
+                        cur.push([px, py]);
+                    }
+                    last = [ax, ay];
+                }
+                PathOp::Close => {
+                    if !cur.is_empty() {
+                        let first = cur[0];
+                        subpaths.push((std::mem::take(&mut cur), true));
+                        last = first;
+                    }
+                }
+            }
+        }
+        if !cur.is_empty() {
+            subpaths.push((cur, false));
+        }
+        subpaths
+    }
+
+    /// Internal 4×4 supersampled scanline even-odd rasterizer shared by solid and gradient fills.
+    fn rasterize_fill_path(&mut self, ops: &[PathOp], mut sample: impl FnMut(f32, f32) -> [u8; 4]) {
+        let _sem = self.sem();
+        let subpaths = Self::flatten_path_ops(ops);
+        let mut edges: Vec<([f32; 2], [f32; 2])> = Vec::new();
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (pts, _closed) in &subpaths {
+            let n = pts.len();
+            if n < 3 {
+                continue;
+            }
+            for &[px, py] in pts {
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+            for i in 0..n {
+                let a = pts[i];
+                let b = pts[(i + 1) % n];
+                if (a[1] - b[1]).abs() > 1e-7 {
+                    edges.push((a, b));
+                }
+            }
+        }
+        if edges.is_empty() {
+            return;
+        }
+        let x0 = min_x.floor().max(0.0) as i32;
+        let y0 = min_y.floor().max(0.0) as i32;
+        let x1 = max_x.ceil().min(self.w as f32) as i32;
+        let y1 = max_y.ceil().min(self.h as f32) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let mut row_edges: Vec<([f32; 2], [f32; 2])> = Vec::new();
+        let mut hits_buf: Vec<u8> = Vec::with_capacity((x1 - x0) as usize);
+        let mut xs: Vec<f32> = Vec::with_capacity(16);
+        for py in y0..y1 {
+            let yf0 = py as f32;
+            let yf1 = yf0 + 1.0;
+            row_edges.clear();
+            for &(a, b) in &edges {
+                let ey0 = a[1].min(b[1]);
+                let ey1 = a[1].max(b[1]);
+                if ey1 > yf0 && ey0 < yf1 {
+                    row_edges.push((a, b));
+                }
+            }
+            if row_edges.is_empty() {
+                continue;
+            }
+            hits_buf.clear();
+            hits_buf.resize((x1 - x0) as usize, 0);
+            for sy in 0..4 {
+                let y = yf0 + (sy as f32 + 0.5) * 0.25;
+                xs.clear();
+                for &(a, b) in &row_edges {
+                    if (a[1] > y) != (b[1] > y) {
+                        let t = (y - a[1]) / (b[1] - a[1]);
+                        xs.push(a[0] + t * (b[0] - a[0]));
+                    }
+                }
+                if xs.len() < 2 {
+                    continue;
+                }
+                xs.sort_unstable_by(|u, v| u.partial_cmp(v).unwrap_or(std::cmp::Ordering::Equal));
+                let mut pair = 0usize;
+                while pair + 1 < xs.len() {
+                    let span_l = xs[pair];
+                    let span_r = xs[pair + 1];
+                    let px_lo = (span_l - 0.125).floor().max(x0 as f32) as i32;
+                    let px_hi = (span_r - 0.125).ceil().min(x1 as f32) as i32;
+                    for px in px_lo..px_hi {
+                        let idx = (px - x0) as usize;
+                        for sx in 0..4 {
+                            let sx_x = px as f32 + (sx as f32 + 0.5) * 0.25;
+                            if sx_x >= span_l && sx_x < span_r {
+                                hits_buf[idx] += 1;
+                            }
+                        }
+                    }
+                    pair += 2;
+                }
+            }
+            for (i, &hits) in hits_buf.iter().enumerate() {
+                if hits > 0 {
+                    let px = x0 + i as i32;
+                    let c = sample(px as f32 + 0.5, py as f32 + 0.5);
+                    let cov = (hits as f32 / 16.0) * (c[3] as f32 / 255.0);
+                    self.blend(px, py, c[0], c[1], c[2], cov);
+                }
+            }
+        }
+    }
+
+    /// Multi-subpath even-odd fill (supports holes and quadratic Bézier curves).
+    pub fn fill_path(&mut self, ops: &[PathOp], color: [u8; 4]) {
+        if color[3] == 0 || ops.is_empty() {
+            return;
+        }
+        self.rec(DrawCmd::FillPath {
+            ops: ops.to_vec(),
+            color,
+        });
+        self.rasterize_fill_path(ops, |_, _| color);
+    }
+
+    /// Multi-subpath even-odd fill painted with a linear or radial gradient.
+    pub fn fill_path_grad(&mut self, ops: &[PathOp], grad: &PathGradient) {
+        if ops.is_empty() {
+            return;
+        }
+        self.rec(DrawCmd::FillPathGrad {
+            ops: ops.to_vec(),
+            grad: grad.clone(),
+        });
+        self.rasterize_fill_path(ops, |x, y| grad.sample(x, y));
+    }
+
+    /// Open or closed path stroke. `round: true` uses Flash-style round caps
+    /// and round joins (exact capsule distance).
+    pub fn stroke_path(&mut self, ops: &[PathOp], width: f32, color: [u8; 4], round: bool) {
+        if color[3] == 0 || width <= 0.0 || ops.is_empty() {
+            return;
+        }
+        self.rec(DrawCmd::StrokePath {
+            ops: ops.to_vec(),
+            width,
+            color,
+            round,
+        });
+        let _sem = self.sem();
+        let subpaths = Self::flatten_path_ops(ops);
+        let mut segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (pts, closed) in &subpaths {
+            let n = pts.len();
+            if n < 2 {
+                continue;
+            }
+            for &[px, py] in pts {
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+            for i in 0..n - 1 {
+                segs.push((pts[i], pts[i + 1]));
+            }
+            if *closed {
+                segs.push((pts[n - 1], pts[0]));
+            }
+        }
+        if segs.is_empty() {
+            return;
+        }
+        let hw = width * 0.5;
+        let pad = hw + 1.5;
+        let x0 = (min_x - pad).floor().max(0.0) as i32;
+        let y0 = (min_y - pad).floor().max(0.0) as i32;
+        let x1 = (max_x + pad).ceil().min(self.w as f32) as i32;
+        let y1 = (max_y + pad).ceil().min(self.h as f32) as i32;
+        let sa = color[3] as f32 / 255.0;
+        let _ = round;
+        fn seg_dist(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> f32 {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len2 = dx * dx + dy * dy;
+            if len2 <= 1e-8 {
+                return (px - a[0]).hypot(py - a[1]);
+            }
+            let t = (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0);
+            (px - (a[0] + t * dx)).hypot(py - (a[1] + t * dy))
+        }
+        let mut row_segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
+        for py in y0..y1 {
+            let cy = py as f32 + 0.5;
+            row_segs.clear();
+            for &(a, b) in &segs {
+                let sy0 = a[1].min(b[1]) - pad;
+                let sy1 = a[1].max(b[1]) + pad;
+                if cy >= sy0 && cy <= sy1 {
+                    row_segs.push((a, b));
+                }
+            }
+            if row_segs.is_empty() {
+                continue;
+            }
+            for px in x0..x1 {
+                let cx = px as f32 + 0.5;
+                let mut d = f32::INFINITY;
+                for &(a, b) in &row_segs {
+                    d = d.min(seg_dist(cx, cy, a, b));
+                }
+                let cov = (hw + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.003 {
+                    self.blend(px, py, color[0], color[1], color[2], cov * sa);
+                }
+            }
+        }
+    }
+
     /// Blit main-timeline frame background `n` (1-based).
     pub fn blit_frame_bg(&mut self, pack: &AssetPack, frame_no: usize) {
+        self.rec(DrawCmd::Background { frame: frame_no });
+        let _sem = self.sem();
         // cont789 #7: decode into a thread-local scratch instead of cloning
         // 768KB per panel paint via frame(). Same bytes (frame_into parity).
         thread_local! { static BG_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -1385,5 +2114,350 @@ impl Framebuffer {
         if !ok {
             self.fill_rect(0, 0, W as i32, H as i32, [32, 32, 40, 255]);
         }
+    }
+}
+
+/// RAII guard restoring the Framebuffer composite-op suppression depth.
+struct SemGuard {
+    depth: *const std::cell::Cell<u32>,
+}
+impl Drop for SemGuard {
+    fn drop(&mut self) {
+        // SAFETY: `depth` points at the owning Framebuffer's `suppress` Cell,
+        // which outlives this method-local guard (guards are never stored or
+        // sent). Only the Cell is dereferenced, via shared interior mutability.
+        let cell = unsafe { &*self.depth };
+        cell.set(cell.get().saturating_sub(1));
+    }
+}
+
+#[cfg(test)]
+mod recorder_tests {
+    use super::Framebuffer;
+    use crate::vector::DrawCmd;
+
+    #[test]
+    fn recorder_captures_shapes_without_changing_pixels() {
+        let mut reference = Framebuffer::new();
+        reference.fill_rect(10, 10, 40, 20, [255, 0, 0, 255]);
+        reference.fill_rrect(100.0, 50.0, 60.0, 30.0, 6.0, [0, 255, 0, 255]);
+        reference.pill(200.0, 100.0, 80.0, 28.0, 14.0, [0, 0, 255, 255]);
+        reference.stroke_fill_rect(
+            300.0,
+            40.0,
+            50.0,
+            40.0,
+            2.0,
+            [0, 0, 0, 255],
+            [255, 255, 0, 255],
+        );
+        reference.fill_button_face(5, 5, 30, 12, [10, 20, 30, 255]);
+        reference.fill_rect_cov(12.5, 200.25, 40.0, 18.0, [1, 2, 3, 255]);
+        reference.stroke_rect_cov(250.5, 200.5, 44.0, 22.0, 1.5, [9, 8, 7, 255]);
+        reference.fill_stroke_poly(
+            &[[20.0, 100.0], [50.0, 90.0], [50.0, 120.0]],
+            1.0,
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+        );
+        reference.fill_stroke_ellipse(
+            120.0,
+            150.0,
+            14.0,
+            13.0,
+            2.0,
+            [0, 0, 0, 255],
+            [0, 200, 0, 255],
+        );
+
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        fb.fill_rect(10, 10, 40, 20, [255, 0, 0, 255]);
+        fb.fill_rrect(100.0, 50.0, 60.0, 30.0, 6.0, [0, 255, 0, 255]);
+        fb.pill(200.0, 100.0, 80.0, 28.0, 14.0, [0, 0, 255, 255]);
+        fb.stroke_fill_rect(
+            300.0,
+            40.0,
+            50.0,
+            40.0,
+            2.0,
+            [0, 0, 0, 255],
+            [255, 255, 0, 255],
+        );
+        fb.fill_button_face(5, 5, 30, 12, [10, 20, 30, 255]);
+        fb.fill_rect_cov(12.5, 200.25, 40.0, 18.0, [1, 2, 3, 255]);
+        fb.stroke_rect_cov(250.5, 200.5, 44.0, 22.0, 1.5, [9, 8, 7, 255]);
+        fb.fill_stroke_poly(
+            &[[20.0, 100.0], [50.0, 90.0], [50.0, 120.0]],
+            1.0,
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+        );
+        fb.fill_stroke_ellipse(
+            120.0,
+            150.0,
+            14.0,
+            13.0,
+            2.0,
+            [0, 0, 0, 255],
+            [0, 200, 0, 255],
+        );
+        let cmds = fb.take_commands().expect("recording active");
+
+        assert_eq!(
+            fb.pixels, reference.pixels,
+            "recording must not alter raster"
+        );
+
+        let tags: Vec<&str> = cmds
+            .iter()
+            .map(|c| match c {
+                DrawCmd::FillRect { .. } => "rect",
+                DrawCmd::FillRRect { .. } => "rrect",
+                DrawCmd::Pill { .. } => "pill",
+                DrawCmd::StrokeFillRect { .. } => "stroke_fill",
+                DrawCmd::ButtonFace { .. } => "button",
+                DrawCmd::DirectWriteRect { .. } => "direct_write",
+                DrawCmd::FillRectCov { .. } => "rect_cov",
+                DrawCmd::StrokeRectCov { .. } => "stroke_cov",
+                DrawCmd::FillStrokePoly { .. } => "poly",
+                DrawCmd::FillStrokeEllipse { .. } => "ellipse",
+                DrawCmd::FillPath { .. } => "fill_path",
+                DrawCmd::FillPathGrad { .. } => "fill_path_grad",
+                DrawCmd::StrokePath { .. } => "stroke_path",
+                DrawCmd::Background { .. } => "bg",
+                DrawCmd::GlyphRun { .. } => "glyph",
+                DrawCmd::Image { .. } => "image",
+                DrawCmd::StaticImage { .. } => "static_image",
+            })
+            .collect();
+        // Composite ops emit one high-level command; their internal fill runs
+        // and the pill's two rrect passes are suppressed, not duplicated.
+        assert_eq!(
+            tags,
+            vec![
+                "rect",
+                "rrect",
+                "pill",
+                "stroke_fill",
+                "button",
+                "rect_cov",
+                "stroke_cov",
+                "poly",
+                "ellipse",
+            ]
+        );
+    }
+
+    #[test]
+    fn poly_and_ellipse_rasterize_interior_and_border() {
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [255, 255, 255, 255]);
+        fb.fill_stroke_poly(
+            &[[10.0, 22.0], [44.0, 10.0], [44.0, 38.0]],
+            1.0,
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+        );
+        let px = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * fb.w + x) * 4) as usize;
+            [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+        };
+        assert_eq!(
+            px(&fb, 35, 24),
+            [255, 0, 0],
+            "triangle interior must be red"
+        );
+        assert_eq!(
+            px(&fb, 5, 24),
+            [255, 255, 255],
+            "outside triangle stays white"
+        );
+        let b = px(&fb, 44, 24);
+        assert_eq!(
+            b,
+            [128, 128, 128],
+            "right edge stroked with 0.5 analytic AA coverage, got {b:?}"
+        );
+
+        fb.fill_stroke_ellipse(
+            100.0,
+            100.0,
+            15.0,
+            14.0,
+            2.0,
+            [0, 0, 0, 255],
+            [0, 255, 0, 255],
+        );
+        assert_eq!(
+            px(&fb, 100, 100),
+            [0, 255, 0],
+            "ellipse interior must be green"
+        );
+        let eb = px(&fb, 100, 86);
+        assert!(
+            eb[0] < 10 && eb[1] < 10 && eb[2] < 10,
+            "ellipse top border must be dark, got {eb:?}"
+        );
+        assert_eq!(
+            px(&fb, 100, 75),
+            [255, 255, 255],
+            "outside ellipse stays white"
+        );
+    }
+
+    #[test]
+    fn fill_and_stroke_path_rasterize_holes_and_round_caps() {
+        use crate::vector::PathOp;
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [255, 255, 255, 255]);
+        let px = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * fb.w + x) * 4) as usize;
+            [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+        };
+        // (a) Square with inner square hole via even-odd FillPath.
+        let donut = [
+            PathOp::MoveTo(10.0, 10.0),
+            PathOp::LineTo(50.0, 10.0),
+            PathOp::LineTo(50.0, 50.0),
+            PathOp::LineTo(10.0, 50.0),
+            PathOp::Close,
+            PathOp::MoveTo(22.0, 22.0),
+            PathOp::LineTo(38.0, 22.0),
+            PathOp::LineTo(38.0, 38.0),
+            PathOp::LineTo(22.0, 38.0),
+            PathOp::Close,
+        ];
+        fb.fill_path(&donut, [255, 0, 0, 255]);
+        assert_eq!(px(&fb, 15, 30), [255, 0, 0], "ring interior must be red");
+        assert_eq!(
+            px(&fb, 30, 30),
+            [255, 255, 255],
+            "even-odd hole center must stay white"
+        );
+
+        // (b) Quadratic curve fills its curved interior.
+        let arch = [
+            PathOp::MoveTo(70.0, 40.0),
+            PathOp::QuadTo(90.0, 0.0, 110.0, 40.0),
+            PathOp::Close,
+        ];
+        fb.fill_path(&arch, [0, 0, 255, 255]);
+        assert_eq!(
+            px(&fb, 90, 25),
+            [0, 0, 255],
+            "quadratic arch interior must be blue"
+        );
+        assert_eq!(
+            px(&fb, 90, 10),
+            [255, 255, 255],
+            "above quadratic apex must stay white"
+        );
+
+        // (c) Open StrokePath with round caps paints beyond endpoints.
+        let bar = [PathOp::MoveTo(140.0, 30.0), PathOp::LineTo(170.0, 30.0)];
+        fb.stroke_path(&bar, 8.0, [0, 0, 0, 255], true);
+        assert_eq!(px(&fb, 155, 30), [0, 0, 0], "stroke center must be black");
+        assert!(
+            px(&fb, 137, 30)[0] < 32,
+            "round cap must extend left of endpoint (140,30)"
+        );
+        assert!(
+            px(&fb, 173, 30)[0] < 32,
+            "round cap must extend right of endpoint (170,30)"
+        );
+        assert_eq!(
+            px(&fb, 134, 30),
+            [255, 255, 255],
+            "beyond round cap radius stays white"
+        );
+    }
+
+    #[test]
+    fn fill_path_grad_rasterizes_linear_and_radial() {
+        use crate::vector::{PathGradient, PathOp};
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [255, 255, 255, 255]);
+        let px = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * fb.w + x) * 4) as usize;
+            [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+        };
+        let rect1 = [
+            PathOp::MoveTo(10.0, 10.0),
+            PathOp::LineTo(110.0, 10.0),
+            PathOp::LineTo(110.0, 50.0),
+            PathOp::LineTo(10.0, 50.0),
+            PathOp::Close,
+        ];
+        let lin = PathGradient::Linear {
+            x0: 10.0,
+            y0: 30.0,
+            x1: 110.0,
+            y1: 30.0,
+            stops: vec![(0.0, [255, 0, 0, 255]), (1.0, [0, 0, 255, 255])],
+        };
+        fb.fill_path_grad(&rect1, &lin);
+        let l = px(&fb, 11, 30);
+        let m = px(&fb, 60, 30);
+        let r = px(&fb, 109, 30);
+        assert!(
+            l[0] > 240 && l[2] < 15,
+            "linear left must be red, got {l:?}"
+        );
+        assert!(
+            m[0] > 110 && m[0] < 145 && m[2] > 110 && m[2] < 145,
+            "linear midpoint must be purple, got {m:?}"
+        );
+        assert!(
+            r[2] > 240 && r[0] < 15,
+            "linear right must be blue, got {r:?}"
+        );
+
+        let rect2 = [
+            PathOp::MoveTo(150.0, 10.0),
+            PathOp::LineTo(210.0, 10.0),
+            PathOp::LineTo(210.0, 70.0),
+            PathOp::LineTo(150.0, 70.0),
+            PathOp::Close,
+        ];
+        let rad = PathGradient::Radial {
+            cx: 180.0,
+            cy: 40.0,
+            r: 30.0,
+            stops: vec![(0.0, [0, 255, 0, 255]), (1.0, [0, 0, 0, 255])],
+        };
+        fb.fill_path_grad(&rect2, &rad);
+        let c = px(&fb, 180, 40);
+        let e = px(&fb, 209, 40);
+        assert!(c[1] > 240, "radial center must be bright green, got {c:?}");
+        assert!(e[1] < 20, "radial edge must be dark, got {e:?}");
+    }
+
+    #[test]
+    fn static_image_and_pill_sw_rasterize_and_record() {
+        static IMG: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, //
+            0, 0, 255, 255, 255, 255, 0, 255,
+        ];
+        let mut fb = Framebuffer::new();
+        fb.fill_rect(0, 0, fb.w as i32, fb.h as i32, [255, 255, 255, 255]);
+        fb.start_recording();
+        fb.blit_static_rgba(2, 2, &IMG, 10.0, 10.0, 8.0, 8.0);
+        fb.pill_sw(40.0, 20.0, 60.0, 30.0, 6.0, 3.0, [204, 0, 102, 255]);
+        let cmds = fb.take_commands().expect("recording active");
+        assert_eq!(cmds.len(), 1, "pill_sw must not emit DrawCmd::Pill");
+        assert!(matches!(cmds[0], DrawCmd::StaticImage { w: 2, h: 2, .. }));
+        let px = |fb: &Framebuffer, x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * fb.w + x) * 4) as usize;
+            [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+        };
+        let tl = px(&fb, 10, 10);
+        assert!(tl[0] > 220 && tl[1] < 40, "top-left red, got {tl:?}");
+        // 3px stroke centered on y=20 spans [18.5, 21.5]: pixel 18 is 50% black/white,
+        // pixels 19 & 20 are solid black, pixel 21 is 50% black/pink, pixel 22 is solid pink.
+        assert_eq!(px(&fb, 70, 19), [0, 0, 0]);
+        assert_eq!(px(&fb, 70, 20), [0, 0, 0]);
+        assert_eq!(px(&fb, 70, 21), [102, 0, 51]);
+        assert_eq!(px(&fb, 70, 22), [204, 0, 102]);
     }
 }

@@ -15,7 +15,10 @@ use hs_assets::{AssetPack, FRAME_H, FRAME_W};
 use hs_core::{apply_commas, Phase, Sim, BADGES, MISSIONS, WEAPONS};
 
 mod framebuffer;
+mod swf_vectors;
+mod vector;
 pub use framebuffer::Framebuffer;
+pub use vector::{DrawCmd, GlyphCmd, PathGradient, PathOp};
 
 /// Framebuffer width in pixels (stage width).
 pub const W: u32 = FRAME_W;
@@ -263,6 +266,7 @@ impl FontSlot {
 struct PlacedGlyph {
     slot: FontSlot,
     gid: ab_glyph::GlyphId,
+    ch: char,
     caret_x: f32,
     baseline_y: f32,
 }
@@ -582,6 +586,7 @@ impl Renderer {
             glyphs.push(PlacedGlyph {
                 slot: outline_slot,
                 gid: outline_gid,
+                ch,
                 caret_x,
                 baseline_y,
             });
@@ -601,6 +606,25 @@ impl Renderer {
         alpha: f32,
         glyphs: &[PlacedGlyph],
     ) {
+        if fb.recording() {
+            let mapped: Vec<GlyphCmd> = glyphs
+                .iter()
+                .map(|p| GlyphCmd {
+                    slot: p.slot.index() as u8,
+                    gid: p.gid.0,
+                    ch: p.ch as u32,
+                    x: p.caret_x,
+                    y: p.baseline_y,
+                })
+                .collect();
+            fb.emit(DrawCmd::GlyphRun {
+                size,
+                color,
+                alpha,
+                rotation: None,
+                glyphs: mapped,
+            });
+        }
         let mut fonts = ScaledFonts {
             regular: None,
             bold: None,
@@ -716,6 +740,276 @@ impl Renderer {
         self.draw_placed_glyphs(fb, size, color, alpha, &glyphs);
         glyphs.clear();
         *self.layout_scratch.borrow_mut() = glyphs;
+    }
+
+    /// Draw text rotated 90 degrees counter-clockwise about `(px, py)` (e.g.
+    /// vertical Skill/Stats side tabs). Records a rotated `GlyphRun` for
+    /// vector backends and rasterizes rotated glyph coverage on CPU.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_rot90_ccw(
+        &self,
+        fb: &mut Framebuffer,
+        px: f32,
+        py: f32,
+        size: f32,
+        color: [u8; 3],
+        bold: bool,
+        s: &str,
+    ) {
+        let slot = if bold {
+            FontSlot::Bold
+        } else {
+            FontSlot::Regular
+        };
+        let scaled = self
+            .font_for_slot(slot)
+            .as_scaled(self.px_for_slot(slot, size));
+        let baseline_y = py + scaled.ascent();
+        let (mut glyphs, _width) = self.layout_line(slot, size, px, baseline_y, s);
+        if fb.recording() {
+            let mapped: Vec<GlyphCmd> = glyphs
+                .iter()
+                .map(|p| GlyphCmd {
+                    slot: p.slot.index() as u8,
+                    gid: p.gid.0,
+                    ch: p.ch as u32,
+                    x: p.caret_x,
+                    y: p.baseline_y,
+                })
+                .collect();
+            fb.emit(DrawCmd::GlyphRun {
+                size,
+                color,
+                alpha: 1.0,
+                rotation: Some([px, py, -90.0]),
+                glyphs: mapped,
+            });
+        }
+        let mut fonts = ScaledFonts {
+            regular: None,
+            bold: None,
+            bold_sub: None,
+            full: None,
+        };
+        for placed in &glyphs {
+            let oscaled = self.scaled_for(&mut fonts, placed.slot, size);
+            let pscale = self.px_for_slot(placed.slot, size);
+            let glyph = placed.gid.with_scale_and_position(
+                pscale,
+                ab_glyph::point(placed.caret_x, placed.baseline_y),
+            );
+            if let Some(outlined) = oscaled.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                outlined.draw(|gx, gy, cov| {
+                    let sx = bounds.min.x + gx as f32;
+                    let sy = bounds.min.y + gy as f32;
+                    let rx = (px + (sy - py)).round() as i32;
+                    let ry = (py - (sx - px)).round() as i32;
+                    fb.blend(rx, ry, color[0], color[1], color[2], cov);
+                });
+            }
+        }
+        glyphs.clear();
+        *self.layout_scratch.borrow_mut() = glyphs;
+    }
+
+    fn draw_layout_line_baseline(
+        &self,
+        fb: &mut Framebuffer,
+        slot: FontSlot,
+        x: f32,
+        baseline_y: f32,
+        size: f32,
+        color: [u8; 3],
+        s: &str,
+        alpha: f32,
+    ) {
+        let (mut glyphs, _width) = self.layout_line(slot, size, x, baseline_y, s);
+        self.draw_placed_glyphs(fb, size, color, alpha, &glyphs);
+        glyphs.clear();
+        *self.layout_scratch.borrow_mut() = glyphs;
+    }
+
+    /// Vector SWF-style rectangular button with horizontally centered bold label
+    /// positioned at its exact SWF baseline offset (`baseline_y_off` from `y`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_swf_button(
+        &self,
+        fb: &mut Framebuffer,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        sw: f32,
+        fill: [u8; 3],
+        label: &str,
+        font_size: f32,
+        baseline_y_off: f32,
+    ) {
+        fb.stroke_fill_rect(
+            x,
+            y,
+            w,
+            h,
+            sw,
+            [0, 0, 0, 255],
+            [fill[0], fill[1], fill[2], 255],
+        );
+        let tw = self.layout_width_only(FontSlot::Bold, font_size, label);
+        let tx = x + (w - tw) * 0.5;
+        self.draw_layout_line_baseline(
+            fb,
+            FontSlot::Bold,
+            tx,
+            y + baseline_y_off,
+            font_size,
+            BLACK,
+            label,
+            1.0,
+        );
+    }
+
+    /// Draw the untouched 32×32 golden shield (`DefineBitsLossless2 1592`) at SWF header size (64×64).
+    fn draw_badge_header_shield(fb: &mut Framebuffer) {
+        fb.blit_static_rgba(
+            swf_vectors::BADGE_SHIELD_1592_W,
+            swf_vectors::BADGE_SHIELD_1592_H,
+            &swf_vectors::BADGE_SHIELD_1592_RGBA,
+            13.4,
+            6.4,
+            64.0,
+            64.0,
+        );
+    }
+
+    /// Base RGB color of each in-game fired arrow (`DefineShape 1158..1170`).
+    fn arrow_base_rgb(st: i32) -> [i32; 3] {
+        match st {
+            1 => [0, 0, 0],
+            2 | 3 => [0, 102, 0],
+            4 => [102, 102, 102],
+            5 => [102, 51, 0],
+            6 => [0, 0, 255],
+            7 => [255, 102, 0],
+            8 => [0, 255, 0],
+            10 => [255, 0, 0],
+            13 => [0, 102, 255],
+            _ => [0, 0, 0],
+        }
+    }
+
+    /// Apply SWF color transform (`mult/256 + add`, alpha `am/256`) to a solid RGB base.
+    fn apply_cx_rgba(rgb: [i32; 3], mult: [i32; 3], add: [i32; 3], am: i32) -> [u8; 4] {
+        let ch = |c: i32, m: i32, a: i32| ((c * m) / 256 + a).clamp(0, 255) as u8;
+        [
+            ch(rgb[0], mult[0], add[0]),
+            ch(rgb[1], mult[1], add[1]),
+            ch(rgb[2], mult[2], add[2]),
+            am.clamp(0, 255) as u8,
+        ]
+    }
+
+    /// Vector SWF red navigation triangle (`DefineShape 1152`, 34x28, 1px black stroke).
+    /// `dir`: 0 = left (`<`), 1 = right (`>`), 2 = up (`^`), 3 = down (`v`).
+    fn draw_arrow_tri(fb: &mut Framebuffer, x: f32, y: f32, dir: u8) {
+        let pts = match dir {
+            0 => [[x, y + 12.0], [x + 34.0, y], [x + 34.0, y + 28.0]],
+            1 => [[x + 34.0, y + 12.0], [x, y], [x, y + 28.0]],
+            2 => [[x + 16.0, y], [x + 28.0, y + 34.0], [x, y + 34.0]],
+            _ => [[x + 12.0, y + 34.0], [x, y], [x + 28.0, y]],
+        };
+        fb.fill_stroke_poly(&pts, 1.0, [0, 0, 0, 255], [255, 0, 0, 255]);
+    }
+
+    /// Exact SWF hand-drawn 30x28 action disc (`DefineShape 1193`).
+    fn draw_disc(fb: &mut Framebuffer, x: f32, y: f32, fill: [u8; 3]) {
+        swf_vectors::draw_fill_transformed(
+            fb,
+            swf_vectors::BLOB_BUTTON_OPS,
+            x,
+            y,
+            1.0,
+            1.0,
+            [fill[0], fill[1], fill[2], 255],
+        );
+    }
+
+    /// Exact SWF Intro title arrow strokes (`DefineSprite 1172` / `DefineShape 1158` & `1159`).
+    fn draw_intro_arrow(fb: &mut Framebuffer, x: f32, y: f32, scale: f32, color: [u8; 4]) {
+        swf_vectors::draw_stroke_transformed(
+            fb,
+            swf_vectors::INTRO_ARROW_STROKES,
+            x,
+            y,
+            scale,
+            scale,
+            2.0 * scale,
+            color,
+            true,
+        );
+    }
+
+    /// Exact SWF hand-drawn 3D keycap + skewed letter (`DefineShape 1497` + `DefineText 1502..1507`).
+    fn draw_keycap(
+        fb: &mut Framebuffer,
+        gx: f32,
+        gy: f32,
+        digit_idx: usize,
+        hovered: bool,
+        pressed_in: bool,
+        dy: i32,
+    ) {
+        let ky = gy + if pressed_in { 16.0 } else { 0.0 };
+        let (top, right, front) = if hovered || pressed_in {
+            (
+                [255u8, 255, 255, 255],
+                [204, 204, 204, 255],
+                [153, 153, 153, 255],
+            )
+        } else {
+            (
+                [204u8, 204, 204, 255],
+                [102, 102, 102, 255],
+                [51, 51, 51, 255],
+            )
+        };
+        swf_vectors::draw_fill_transformed(
+            fb,
+            swf_vectors::KEYCAP_OUTER_OPS,
+            gx,
+            ky,
+            1.0,
+            1.0,
+            [0, 0, 0, 255],
+        );
+        swf_vectors::draw_fill_transformed(fb, swf_vectors::KEYCAP_TOP_OPS, gx, ky, 1.0, 1.0, top);
+        swf_vectors::draw_fill_transformed(
+            fb,
+            swf_vectors::KEYCAP_RIGHT_OPS,
+            gx,
+            ky,
+            1.0,
+            1.0,
+            right,
+        );
+        swf_vectors::draw_fill_transformed(
+            fb,
+            swf_vectors::KEYCAP_FRONT_OPS,
+            gx,
+            ky,
+            1.0,
+            1.0,
+            front,
+        );
+        swf_vectors::draw_fill_transformed(
+            fb,
+            swf_vectors::KEYCAP_LETTER_OPS[digit_idx],
+            gx,
+            gy + dy as f32,
+            1.0,
+            1.0,
+            [0, 0, 0, 255],
+        );
     }
 
     #[cfg(test)]
@@ -986,21 +1280,6 @@ impl Renderer {
             fb.blit_at(pack, r, ox, oy, scale, flip, alpha);
         }
     }
-    fn blit_aniso(
-        &self,
-        fb: &mut Framebuffer,
-        pack: &AssetPack,
-        name: &str,
-        frame: usize,
-        ox: f32,
-        oy: f32,
-        sx: f32,
-        sy: f32,
-    ) {
-        if let Some(r) = pack.rect(name, frame) {
-            fb.blit_at_aniso(pack, r, ox, oy, sx, sy, false, 1.0);
-        }
-    }
     /// Render one frame into a caller-owned zone buffer (cont686 H13).
     pub fn render_into(
         &self,
@@ -1065,20 +1344,30 @@ impl Renderer {
         match panel {
             Panel::Intro => {
                 // 1181 sub-pages: f1 btn1153->f2; f2 btn1175->f3, btn1176->f1; f3 btn1178->hub, btn1153->f2.
-                // places rel1181@(38.1,8): next @(586.9,237.3) 35x29 flipped => abs (590,245); prev @(496.9,237.3) => abs (535,245).
+                // Exact SWF Century Gothic glyph outlines + exact arrow strokes (no baked intro sprite).
                 let pg = sim.intro_page.clamp(1, 3) as usize;
-                fb.fill_rect(0, 0, 640, 300, WHITE); // stage bg white (SetBackgroundColor); sprite art is transparent-backed
-                self.blit(
-                    fb,
-                    pack,
-                    &format!("intro{}", pg),
-                    0,
-                    38.1,
-                    8.0,
-                    1.0,
-                    false,
-                    1.0,
-                );
+                fb.fill_rect(0, 0, 640, 300, WHITE);
+                swf_vectors::draw_intro_text(fb, swf_vectors::TEXT_1174);
+                let arrow_col = if pg == 1 {
+                    [0, 0, 0, 255]
+                } else {
+                    [0, 102, 0, 255]
+                };
+                Self::draw_intro_arrow(fb, 231.0, 24.0, 4.0, arrow_col);
+                swf_vectors::draw_intro_text(fb, swf_vectors::TEXT_1156);
+                swf_vectors::draw_intro_text(fb, swf_vectors::TEXT_1157);
+                match pg {
+                    1 => swf_vectors::draw_intro_text(fb, swf_vectors::TEXT_1155),
+                    2 => swf_vectors::draw_intro_text(fb, swf_vectors::TEXT_1177),
+                    _ => {
+                        swf_vectors::draw_intro_text(fb, swf_vectors::TEXT_1179);
+                        swf_vectors::draw_intro_text(fb, swf_vectors::TEXT_1180);
+                    }
+                }
+                Self::draw_arrow_tri(fb, 591.0, 245.3, 1);
+                if pg > 1 {
+                    Self::draw_arrow_tri(fb, 535.0, 245.3, 0);
+                }
                 if pg < 3 {
                     Self::zone(
                         zones,
@@ -1115,31 +1404,72 @@ impl Renderer {
                 } // shape1152 hit
             }
             Panel::Shop => {
-                fb.blit_frame_bg(pack, 5);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_shop(sim, pack, fb, zones);
             }
             Panel::Curiosity => {
-                fb.blit_frame_bg(pack, 8);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_curiosity(sim, pack, fb, zones);
             }
             Panel::Options => {
-                fb.blit_frame_bg(pack, 6);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_options(sim, pack, fb, zones);
             }
             Panel::Badges => {
-                fb.blit_frame_bg(pack, 10);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_badges(sim, pack, fb, zones);
             }
             Panel::TotalStats => {
-                fb.blit_frame_bg(pack, 9);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_total_stats(sim, fb, zones);
             }
             Panel::SecretBadges => {
-                fb.blit_frame_bg(pack, 11);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_secret_badges(sim, pack, fb, zones);
             }
             Panel::DeleteConfirm => {
-                fb.blit_frame_bg(pack, 7);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
+                for (line, base_y) in [
+                    ("ARE YOU SURE YOU WANT TO", 40.3f32),
+                    ("DELETE YOUR SAVED DATA", 87.3),
+                    ("AND START OVER?", 134.3),
+                ] {
+                    let tw = self.layout_width_only(FontSlot::Bold, 40.0, line);
+                    self.draw_layout_line_baseline(
+                        fb,
+                        FontSlot::Bold,
+                        (640.0 - tw) * 0.5,
+                        base_y,
+                        40.0,
+                        [255, 0, 0],
+                        line,
+                        1.0,
+                    );
+                }
+                self.draw_swf_button(
+                    fb,
+                    232.95,
+                    221.05,
+                    21.1,
+                    12.2,
+                    0.8,
+                    [255, 0, 0],
+                    "YES",
+                    10.0,
+                    9.5,
+                );
+                self.draw_swf_button(
+                    fb,
+                    313.95,
+                    184.6,
+                    148.0,
+                    97.4,
+                    6.5,
+                    [0, 255, 0],
+                    "NO",
+                    80.0,
+                    76.0,
+                );
                 Self::zone(
                     zones,
                     232.6,
@@ -1160,38 +1490,48 @@ impl Renderer {
                 );
             } // btn1537 place scale .25 hit1535; btn1539 scale 2.0 hit1521 (cont303)
             Panel::Credits => {
-                fb.blit_frame_bg(pack, 16);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
+                self.draw_layout_line(
+                    fb,
+                    FontSlot::Regular,
+                    400.0,
+                    8.2,
+                    23.0,
+                    BLACK,
+                    "Instructions and FAQs",
+                    1.0,
+                );
             }
             Panel::Transfer => {
-                fb.blit_frame_bg(pack, 6);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_transfer(sim, fb, zones);
             }
             Panel::MoreOptions => {
-                fb.blit_frame_bg(pack, 6);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_more_options(sim, fb, zones);
             }
             Panel::Compare => {
-                fb.blit_frame_bg(pack, 6);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_compare(sim, fb, zones);
             }
             Panel::SlotPicker => {
-                fb.blit_frame_bg(pack, 6);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_slot_picker(sim, fb, zones);
             }
             Panel::AscendNag => {
-                fb.blit_frame_bg(pack, 13);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_ascend_nag(sim, fb, zones);
             }
             Panel::AscendAlloc => {
-                fb.blit_frame_bg(pack, 14);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_ascend_alloc(sim, fb, zones);
             }
             Panel::Skills => {
-                fb.blit_frame_bg(pack, 2);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_hub(sim, pack, fb, zones, s.skillpage);
             }
             _ => {
-                fb.blit_frame_bg(pack, 2);
+                fb.fill_rect(0, 0, 640, 300, WHITE);
                 self.render_hub(sim, pack, fb, zones, s.skillpage);
             }
         }
@@ -1235,28 +1575,18 @@ impl Renderer {
                     .get(m.key)
                     .map(|g| (*g as usize).saturating_sub(1))
                     .unwrap_or(8);
-                self.blit_aniso(
-                    fb,
-                    pack,
-                    "grade",
-                    gframe,
-                    444.9,
-                    (row_y as f32) - 0.35,
-                    0.4627838,
-                    0.45455933,
-                ); // 1190 place scale (cont391; was uniform .463)
-                   // btn1194 battle disc (shape 1193, place rel1197 (-43,2.35) -> abs (412.6,row_y+2.35)); frame1 rows only (cont641 #6)
-                self.blit(
-                    fb,
-                    pack,
-                    "battlebtn",
-                    0,
-                    412.6,
-                    row_y as f32 + 2.35,
-                    1.0,
-                    false,
-                    1.0,
-                );
+                if gframe < 8 {
+                    swf_vectors::draw_grade_medal(
+                        fb,
+                        gframe,
+                        444.9,
+                        (row_y as f32) - 0.35,
+                        0.4627838,
+                        0.45455933,
+                    );
+                } // exact SWF vector grade medal 1190 (cont391)
+                  // btn1194 battle disc (shape 1193, place rel1197 (-43,2.35) -> abs (412.6,row_y+2.35)); frame1 rows only (cont641 #6)
+                Self::draw_disc(fb, 412.6, row_y as f32 + 2.35, [0, 0, 0]);
                 Self::zone(
                     zones,
                     412.6,
@@ -1372,6 +1702,32 @@ impl Renderer {
             110,
             None,
         ); // 1203 align2 textw110; no erase: red band (cont280)
+        Self::draw_arrow_tri(fb, 320.5, 231.35, 0);
+        Self::draw_arrow_tri(fb, 496.4, 231.4, 1);
+        self.draw_swf_button(
+            fb,
+            220.65,
+            230.4,
+            88.0,
+            31.0,
+            2.0,
+            [0, 153, 255],
+            "SHOP",
+            20.0,
+            22.0,
+        );
+        self.draw_swf_button(
+            fb,
+            220.65,
+            264.55,
+            88.0,
+            31.0,
+            2.0,
+            [0, 153, 102],
+            "OPTIONS",
+            18.0,
+            21.7,
+        );
         Self::zone(
             zones,
             320.0,
@@ -1410,6 +1766,18 @@ impl Renderer {
             "Options",
         ); // shape1208 hit
         if s.level >= 10.0 {
+            self.draw_swf_button(
+                fb,
+                544.2,
+                264.6,
+                88.0,
+                31.0,
+                2.0,
+                [255, 204, 0],
+                "BADGES",
+                20.0,
+                22.0,
+            );
             Self::zone(
                 zones,
                 543.2,
@@ -1434,34 +1802,42 @@ impl Renderer {
                 ); // shape1215 hit 44x33 @-1,-1
             }
             // up-state art (cont396/cont685): shape1215 path (0,0)42x31, 2px stroke
-            // (lineW40), fill (255,153,153); 1223 abs (357.4,267). Analytic coverage
-            // (was hard fill_rect+1px border_rect at integer coords).
-            // Not in pack bg: 1223 frame2 only shown when dynascoretype (load script).
+            // (lineW40), fill (255,153,153); hover/press = pure red (1217).
             for (k, lab) in [(0i32, "Sc"), (50, "%"), (100, "%S")] {
-                let bx = 357.4 + k as f32;
-                fb.stroke_fill_rect(
-                    bx,
-                    267.0,
-                    42.0,
-                    31.0,
-                    2.0,
-                    [0, 0, 0, 255],
-                    [255, 153, 153, 255],
-                );
-                self.draw_text_bold(fb, (bx + 3.0) as i32, 271, 20.0, BLACK, lab);
-            }
-            // button state art (cont396): hover/press = pure red (1217) over up (1215)
-            for k in [0i32, 50, 100] {
                 let bx = 357.4 + k as f32;
                 let hov = self.mouse.0 >= bx
                     && self.mouse.0 < bx + 42.0
                     && self.mouse.1 >= 267.0
                     && self.mouse.1 < 298.0;
-                if hov {
-                    fb.fill_button_face((bx - 1.0) as i32, 266, 44, 33, [255, 0, 0, 255]);
-                } // cont396: face recolor keeps outline/label
+                let fill = if hov {
+                    [255, 0, 0, 255]
+                } else {
+                    [255, 153, 153, 255]
+                };
+                fb.stroke_fill_rect(bx, 267.0, 42.0, 31.0, 2.0, [0, 0, 0, 255], fill);
+                self.draw_text_bold(fb, (bx + 3.0) as i32, 271, 20.0, BLACK, lab);
             }
         }
+        // Vertical side tabs (SWF 1369/1374). Aligned flush with the Skills panel
+        // top (y=40.0), Roman tab bottom (y=40.0), and panel left border (x=26.0)
+        // with open right borders so the shared edge isn't double-darkened.
+        fb.fill_rect_cov(7.0, 40.0, 19.0, 34.0, [204, 204, 204, 255]);
+        fb.fill_rect_cov(7.0, 74.0, 19.0, 34.0, [255, 255, 255, 255]);
+        fb.stroke_path(
+            &[
+                PathOp::MoveTo(26.0, 40.0),
+                PathOp::LineTo(7.0, 40.0),
+                PathOp::LineTo(7.0, 108.0),
+                PathOp::LineTo(26.0, 108.0),
+                PathOp::MoveTo(7.0, 74.0),
+                PathOp::LineTo(26.0, 74.0),
+            ],
+            1.0,
+            [0, 0, 0, 255],
+            false,
+        );
+        self.draw_text_rot90_ccw(fb, 11.5, 68.5, 11.0, BLACK, true, "Skill");
+        self.draw_text_rot90_ccw(fb, 11.5, 105.0, 11.0, BLACK, true, "Stats");
         if skills {
             self.render_skillstat(sim, pack, fb, zones);
         } else {
@@ -1495,19 +1871,9 @@ impl Renderer {
         // Value fields rel1363 x70 w111 fh11 align1 center; labels rel x9..11 static.
         let s = &sim.save;
         let asc = s.ascents > 0.0;
-        // SWF 1363 frame2 REMOVES skillmain entirely; our pack bg bakes frame1
-        // (skills) art statically. Erase its full extent first (cont641 #3):
-        // panel slab abs (25.5,39.5)-(213.5,270.5) + tabs (26,13)-(215,41).
-        // cont682: erase starts x25 - the baked slab's AA left-border column
-        // (x25, y13..270 in pack frame_2) survived x26 and hung below the
-        // stats panel bottom stroke as a gray bleed line (FFDec frame2: white).
-        fb.fill_rect(25, 13, 190, 258, WHITE);
         // Panel 1334/1352 (cont680 paths, cont683 raster): path rel1363
         // (0,0.1) 185x170 (1352: 185x278) -> abs (26,13.1); 1px stroke.
-        // Drawn with analytic area coverage (stroke_fill_rect) - same raster
-        // model as the baked skills slab (1238), so both borders look alike.
-        // (Was: integer fill_rrect outer (25,12,188xh+2) + hard fill_rect -
-        // ~1px off on every edge and a hard 2px black edge at fractional path.)
+        // Rendered over a clean white background (no baked skills panel to erase).
         fb.stroke_fill_rect(
             26.0,
             13.1,
@@ -1668,34 +2034,46 @@ impl Renderer {
         zones: &mut Vec<Zone>,
     ) {
         // 1331 abs origin (32,52) (1375@(18,-46)+1363@(8,59)+1333@(59,117)+1331@(-53,-78)).
+        const TAB_COLORS: [[u8; 4]; 6] = [
+            [153, 153, 153, 255],
+            [255, 204, 204, 255],
+            [153, 204, 204, 255],
+            [255, 255, 102, 255],
+            [255, 255, 255, 255],
+            [255, 0, 0, 255],
+        ];
         // Grid frame = save.skilltab (1..6), NOT unlocked count. Cells 32x32 per SWF buttons.
         let tab = sim.save.skilltab.clamp(1, 6);
-        self.blit(fb, pack, "skillgrid", tab - 1, 32.5, 52.5, 1.0, false, 1.0); // integer dest (26,40): 1:1 texel path, no area blur (cont641 #4)
-                                                                                // cont684: skillgrid sprite (FFDec export) carries a hard 1px pure-black
-                                                                                // frame that overwrites the soft analytic slab border (1238, path abs
-                                                                                // (26,40) 187x230) baked in pack frame_2 - visible as a hard black core
-                                                                                // inside the AA edge. Restore the border ring from pack frame_2 pixels
-                                                                                // (ground truth) over the sprite's frame columns/rows.
-        if let Some(bg) = pack.frame(2) {
-            let bw = W as usize;
-            fb.mark_dirty(39, 271); // cont686: direct writes bypass idx()
-                                    // cont789 NEW-58a: row-slice ring copies (vertical 2px columns are
-                                    // contiguous per-row 2px runs; horizontal rows are full runs).
-                                    // Bounds guards preserved per run (same copy set as copy_px).
-            let spans: [(u32, u32, u32, u32); 4] = [
-                (25, 39, 2, 232),
-                (212, 39, 2, 232), // left/right cols (x, y, w, h)
-                (25, 39, 189, 2),
-                (25, 269, 189, 2), // top/bottom rows
-            ];
-            for &(x0, y0, w, h) in spans.iter() {
-                for yy in y0..y0 + h {
-                    let s = (yy as usize * bw + x0 as usize) * 4;
-                    let e = s + (w as usize) * 4;
-                    if e <= bg.len() && e <= fb.pixels.len() {
-                        fb.pixels[s..e].copy_from_slice(&bg[s..e]);
-                    }
-                }
+        fb.stroke_fill_rect(
+            26.0,
+            40.0,
+            187.0,
+            230.0,
+            1.0,
+            [0, 0, 0, 255],
+            TAB_COLORS[tab - 1],
+        );
+        // Blit only the 32x32 skill icons (cropped cleanly from skillgrid).
+        if let Some(gr) = pack.rect("skillgrid", tab - 1) {
+            for &(_, cx, cy) in skill_cells_for_tab(tab).iter() {
+                let ir = hs_assets::Rect {
+                    x: gr.x + (6 + cx) as u32,
+                    y: gr.y + (12 + cy) as u32,
+                    w: 32,
+                    h: 32,
+                    ox: 0.0,
+                    oy: 0.0,
+                    frame: 0,
+                };
+                fb.blit_at(
+                    pack,
+                    ir,
+                    (32 + cx) as f32,
+                    (52 + cy) as f32,
+                    1.0,
+                    false,
+                    1.0,
+                );
             }
         }
         // spleft 1240 rel1331 (34,185) => abs (66,237)
@@ -1708,8 +2086,8 @@ impl Renderer {
             &format!("Skill points: {}", as_i(sim.save.skillpoints)),
             0,
             97,
-            Some([153, 153, 153, 255]),
-        ); // textw97 (cont641) // erase baked initialText "Skill Points: 90" in skillgrid export (cont480)
+            None,
+        ); // textw97 (cont641) over clean vector slab
         for (n, cx, cy) in skill_cells_for_tab(tab).iter() {
             Self::zone(
                 zones,
@@ -1724,17 +2102,6 @@ impl Renderer {
         // tabs 1237 abs origin (26,13): btns 1226@(0,0) 1228@(47,0) 1230@(94,0) 1232@(139.95,0) 1234@(150,0) 1236@(155.8,0), each ~48x28.
         // Visible only up to tabs_unlocked (tabschecker frame). Click sets skillpage=tab n (truthy => skills panel).
         let tabs = sim.save.tabs_unlocked();
-        self.blit(
-            fb,
-            pack,
-            "tabs",
-            tabs.saturating_sub(1),
-            26.0,
-            13.0,
-            1.0,
-            false,
-            1.0,
-        );
         // Tabs sprite 1237 frames 5/6 MOVE-scale earlier tab buttons (scaleX .798/.664):
         // hit boxes squeeze with the graphics. (x,w) per unlocked-count from place matrices.
         let tab_boxes: &[(f32, f32)] = match tabs {
@@ -1762,11 +2129,38 @@ impl Renderer {
                 (155.8, 47.5),
             ],
         };
+        const TAB_BTN_COLORS: [[u8; 4]; 6] = [
+            [153, 153, 153, 255],
+            [255, 204, 204, 255],
+            [153, 204, 204, 255],
+            [255, 255, 153, 255],
+            [255, 255, 255, 255],
+            [255, 0, 0, 255],
+        ];
         for tt in 1..=tabs {
             let (tx, tw) = tab_boxes[tt - 1];
+            let x = 26.0 + tx;
+            fb.stroke_fill_rect(
+                x,
+                13.0,
+                tw,
+                27.0,
+                1.0,
+                [0, 0, 0, 255],
+                TAB_BTN_COLORS[tt - 1],
+            );
+            swf_vectors::draw_fill_transformed(
+                fb,
+                swf_vectors::ROMAN_TAB_INK_OPS[tt - 1],
+                x,
+                13.0,
+                tw / 47.0,
+                1.0,
+                [0, 0, 0, 255],
+            );
             Self::zone(
                 zones,
-                26.0 + tx - 0.5,
+                x - 0.5,
                 12.5,
                 tw,
                 28.0,
@@ -1840,6 +2234,19 @@ impl Renderer {
                 }
             }
         }
+        // Record the popup background as a vector alpha fill for the web
+        // Canvas2D replay. The direct integer blend above stays the bit-exact
+        // CPU path; this is a parallel resolution-independent representation.
+        // Canvas2D source-over rgba(0,0,102,192) reproduces the 75% navy blend
+        // (SWF alphaMultTerm 192); integer rounding differs by at most 1/channel.
+        // Emitted before the icon blit + text runs so replay paint order matches.
+        fb.emit(DrawCmd::FillRect {
+            x: ox - 4,
+            y: oy - 4,
+            w: pw,
+            h: ph,
+            color: [0, 0, 102, 192],
+        });
         let red: [u8; 3] = [255, 102, 100];
         let wh: [u8; 3] = [255, 255, 255];
         let pk: [u8; 3] = [255, 204, 204];
@@ -1960,6 +2367,38 @@ impl Renderer {
         zones: &mut Vec<Zone>,
     ) {
         let s = &sim.save;
+        // Static labels (SWF 1496 abs = rel + (196.5, -39.35)).
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            81.5,
+            25.65,
+            12.0,
+            BLACK,
+            "GRADE POINTS",
+            1.0,
+        );
+        self.draw_layout_line(fb, FontSlot::Bold, 130.45, 85.85, 12.0, BLACK, "SCORE", 1.0);
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            120.45,
+            154.0,
+            12.0,
+            BLACK,
+            "DAMAGE",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            130.45,
+            232.35,
+            12.0,
+            BLACK,
+            "MESOS",
+            1.0,
+        );
         // 1479 static instance (1496 d15 @ abs (491,1.7)): frame1 blue placeholder texts
         // remain visible above rows in SWF (never scripted/cleared; stripped in pack cleans).
         // Fonts: 1472/1473/1474 all 1205 bold (fh 16/19/16).
@@ -2136,7 +2575,7 @@ impl Renderer {
                     128,
                     Some(WHITE),
                 ); // 1459 rel-place +2, shares ATK baseline (cont651)
-                self.blit(fb, pack, "battlebtn", 0, 592.0, row_y, 1.0, false, 1.0); // btn1460 disc (shape1193), frame1 only (cont680; was zone-only, tick missing)
+                Self::draw_disc(fb, 592.0, row_y, [0, 0, 0]); // btn1460 disc (shape1193), frame1 only (cont680)
                 Self::zone(
                     zones,
                     592.0,
@@ -2162,6 +2601,20 @@ impl Renderer {
             110,
             Some(WHITE),
         ); // 1470 text-left=345.45 (cont370; was 343)
+        Self::draw_arrow_tri(fb, 294.9, 248.0, 0);
+        Self::draw_arrow_tri(fb, 470.3, 248.05, 1);
+        self.draw_swf_button(
+            fb,
+            190.1,
+            248.05,
+            88.0,
+            31.0,
+            2.0,
+            [204, 102, 51],
+            "MISSION",
+            20.0,
+            22.0,
+        );
         Self::zone(
             zones,
             294.4,
@@ -2190,6 +2643,18 @@ impl Renderer {
             "back",
         ); // shape1482 hit 90x33 @-1,-1
         if s.level >= 30.0 {
+            self.draw_swf_button(
+                fb,
+                525.3,
+                248.05,
+                88.0,
+                31.0,
+                2.0,
+                [0, 255, 0],
+                "???",
+                20.0,
+                22.0,
+            );
             Self::zone(
                 zones,
                 524.3,
@@ -2212,6 +2677,57 @@ impl Renderer {
     ) {
         // Frame 8: 1544 spreset (490.6,58.15), 1553 fortune (491,109.55), 1568 ascend (491.1,199.6)
         let s = &sim.save;
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            431.8,
+            20.0,
+            22.0,
+            BLACK,
+            "CURIOSITY SHOP",
+            1.0,
+        );
+        self.draw_layout_line(fb, FontSlot::Bold, 130.45, 86.0, 12.0, BLACK, "SCORE", 1.0);
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            120.45,
+            154.2,
+            12.0,
+            BLACK,
+            "DAMAGE",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            130.45,
+            232.55,
+            12.0,
+            BLACK,
+            "MESOS",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            364.0,
+            165.0,
+            16.0,
+            BLACK,
+            "Stat Sheet",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            526.0,
+            157.0,
+            25.0,
+            BLACK,
+            "1234",
+            1.0,
+        );
         self.draw_field(
             fb,
             5.0,
@@ -2284,7 +2800,7 @@ impl Renderer {
                 128,
                 Some(WHITE),
             ); // 1540 textw128
-            self.blit(fb, pack, "battlebtn", 0, 591.6, 58.15, 1.0, false, 1.0); // btn1541 disc (cont680)
+            Self::draw_disc(fb, 591.6, 58.15, [0, 0, 0]); // btn1541 disc (cont680)
             Self::zone(
                 zones,
                 591.6,
@@ -2324,7 +2840,7 @@ impl Renderer {
                 128,
                 Some(WHITE),
             ); // 1549 textw128; raw 9999999
-            self.blit(fb, pack, "battlebtn", 0, 592.0, 109.55, 1.0, false, 1.0); // btn1550 disc (cont680)
+            Self::draw_disc(fb, 592.0, 109.55, [0, 0, 0]); // btn1550 disc (cont680)
             Self::zone(
                 zones,
                 592.0,
@@ -2347,7 +2863,7 @@ impl Renderer {
                 Some(WHITE),
             );
             self.draw_field(fb, 454.0, 112.0, 25.0, BLACK, "1", 2, 128, Some(WHITE)); // 1545 textw128
-            self.blit(fb, pack, "battlebtn", 0, 592.0, 109.55, 1.0, false, 1.0); // btn1546 disc (cont680)
+            Self::draw_disc(fb, 592.0, 109.55, [0, 0, 0]); // btn1546 disc (cont680)
             Self::zone(
                 zones,
                 592.0,
@@ -2397,7 +2913,7 @@ impl Renderer {
                 "99,999,999"
             };
             self.draw_field(fb, 454.0, 202.0, 25.0, BLACK, asc_cost, 2, 128, Some(WHITE)); // 1564 textw128
-            self.blit(fb, pack, "battlebtn", 0, 592.1, 199.6, 1.0, false, 1.0); // btn1565 disc (cont680)
+            Self::draw_disc(fb, 592.1, 199.6, [0, 0, 0]); // btn1565 disc (cont680)
             Self::zone(
                 zones,
                 592.1,
@@ -2408,8 +2924,8 @@ impl Renderer {
                 "ascend",
             );
         }
-        // totals row: btn 1561 @(592,155.2) chars 1496-family (check glyph: button at right edge 30x28) costs 1234 mesos -> frame9; label texts 1560/1561 static in bg
-        self.blit(fb, pack, "battlebtn", 0, 592.0, 155.2, 1.0, false, 1.0); // btn1561 disc (cont680)
+        // totals row: btn 1561 @(592,155.2) costs 1234 mesos -> frame9.
+        Self::draw_disc(fb, 592.0, 155.2, [0, 0, 0]); // btn1561 disc (cont680)
         Self::zone(
             zones,
             592.0,
@@ -2418,6 +2934,30 @@ impl Renderer {
             28.0,
             UiAction::BuyTotalStats,
             "totalstats",
+        );
+        self.draw_swf_button(
+            fb,
+            425.4,
+            248.0,
+            88.0,
+            31.0,
+            2.0,
+            [204, 102, 51],
+            "MISSION",
+            20.0,
+            22.0,
+        );
+        self.draw_swf_button(
+            fb,
+            533.0,
+            248.0,
+            88.0,
+            31.0,
+            2.0,
+            [0, 153, 255],
+            "SHOP",
+            20.0,
+            22.0,
         );
         // bottom: shop 1558 (425.4,248) 90x33 -> frame5; mission 1557 (533,248) 90x33 -> frame2.
         // badluck==true (bad fortune): BOTH buttons start mission 80 instead (btns 1557/1558).
@@ -2584,56 +3124,27 @@ impl Renderer {
                         24 + dy.abs(),
                         WHITE,
                     );
-                    let face = if pressed_in {
-                        "digitdown"
-                    } else if hover_d == d {
-                        "digitover"
-                    } else {
-                        "digitup"
-                    };
-                    self.blit(fb, pack, face, 0, gx, gy, 1.0, false, 1.0);
-                    if let Some(r) = pack.rect("digitkey", (d - 1) as usize) {
-                        fb.blit_affine(
-                            pack,
-                            r,
-                            gx + 34.2,
-                            gy + 5.1 + dy as f32,
-                            1.0031128,
-                            -0.6865692,
-                            0.0,
-                            0.99853516,
-                        );
-                    } // key_mc 1509 place matrix (cont392; was unrotated)
+                    let hovered_cap = hover_d == d && (!down || pressed_in);
+                    Self::draw_keycap(fb, gx, gy, (d - 1) as usize, hovered_cap, pressed_in, dy);
                 } else {
-                    // Idle/hover: SWF clones keyboard_mc for digits 2-6 at runtime (event_mc load);
-                    // the static bg bakes only digit 1's cap. Draw face+glyph every frame for all
-                    // six (cont641 #1) - transparent face exports leave the white panel intact.
-                    let face = if hover_d == d && !down {
-                        "digitover"
-                    } else {
-                        "digitup"
-                    };
-                    self.blit(fb, pack, face, 0, gx, gy, 1.0, false, 1.0);
-                    if let Some(r) = pack.rect("digitkey", (d - 1) as usize) {
-                        fb.blit_affine(
-                            pack,
-                            r,
-                            gx + 34.2,
-                            gy + 5.1,
-                            1.0031128,
-                            -0.6865692,
-                            0.0,
-                            0.99853516,
-                        );
-                    }
+                    // Idle/hover: exact SWF vector keycap + skewed letter for all six cells.
+                    Self::draw_keycap(
+                        fb,
+                        gx,
+                        gy,
+                        (d - 1) as usize,
+                        hover_d == d && !down,
+                        false,
+                        0,
+                    );
                 }
             }
         }
         // Picking: hotkey choice icons (1514 sprites in hotkey_mc d7 @rel1533 origin):
         // animated spawn from click point (sim pick_icons, rel1533 coords -> abs via (-86.15,29.35)).
-        // Normal state = pickicon (1514 composite: icon + button1513 up tile 1510 black@127).
+        // Normal state = icon + button1513 up tile (1510 black@128 exact rounded rect).
         // Hover/press (1513 over==down char 1511): icon full-strength (shottype 1415 art;
-        // st1 arrow has no 1415 frame - keeps tiled composite) + pickframe overlay.
+        // st1 arrow uses exact vector strokes) + red 1511 rounded-rect frame.
         if sim.now_picking {
             let (mx, my) = self.mouse;
             for ic in &sim.pick_icons {
@@ -2653,22 +3164,55 @@ impl Renderer {
                         false,
                         1.0,
                     );
-                    self.blit(fb, pack, "pickframe", 0, ax, ay, 1.0, false, 1.0);
-                } else if hovered {
-                    // st1: plain-arrow icon (1172 placed at sprite (8.5,13.35) in 1514 f1) full-strength + frame
-                    self.blit(fb, pack, "arrow", 0, ax + 8.5, ay + 13.35, 1.0, false, 1.0);
-                    self.blit(fb, pack, "pickframe", 0, ax, ay, 1.0, false, 1.0);
-                } else {
-                    self.blit(
+                    swf_vectors::draw_stroke_transformed(
                         fb,
-                        pack,
-                        "pickicon",
-                        (st - 1) as usize,
+                        swf_vectors::HOTKEY_FRAME_OPS,
                         ax,
                         ay,
                         1.0,
-                        false,
                         1.0,
+                        2.0,
+                        [255, 0, 0, 255],
+                        true,
+                    );
+                } else if hovered {
+                    // st1: plain-arrow icon (1172 placed at sprite (8.5,13.35) in 1514 f1) full-strength + frame
+                    Self::draw_intro_arrow(fb, ax + 8.5, ay + 13.35, 1.0, [0, 0, 0, 255]);
+                    swf_vectors::draw_stroke_transformed(
+                        fb,
+                        swf_vectors::HOTKEY_FRAME_OPS,
+                        ax,
+                        ay,
+                        1.0,
+                        1.0,
+                        2.0,
+                        [255, 0, 0, 255],
+                        true,
+                    );
+                } else {
+                    if st >= 2 {
+                        self.blit(
+                            fb,
+                            pack,
+                            "shottype",
+                            (st - 1) as usize,
+                            ax,
+                            ay,
+                            1.0,
+                            false,
+                            1.0,
+                        );
+                    } else {
+                        Self::draw_intro_arrow(fb, ax + 8.5, ay + 13.35, 1.0, [0, 0, 0, 255]);
+                    }
+                    swf_vectors::draw_fill_transformed(
+                        fb,
+                        swf_vectors::HOTKEY_FRAME_OPS,
+                        ax,
+                        ay,
+                        1.0,
+                        1.0,
+                        [0, 0, 0, 128],
                     );
                 }
             }
@@ -2701,7 +3245,7 @@ impl Renderer {
                     break;
                 }
             }
-            if (1..=14).contains(&st) {
+            if (2..=14).contains(&st) {
                 self.blit(
                     fb,
                     pack,
@@ -2718,7 +3262,8 @@ impl Renderer {
             let (mx, my) = self.mouse;
             if mx >= 0.0 {
                 // SWF: curhotkey follows mouse always (!nowpicking); frame = hovered digit's
-                // keyconfig st (rollOver), else frame1 plain arrow (rollOut) (cont456)
+                // keyconfig st (rollOver), else frame1 blank (rollOut) (cont456).
+                // Skip blitting shottype[0] since it is 100% transparent.
                 let mut st = 1i32;
                 for (d, gx, gy) in [
                     (1, 33.85, 129.35),
@@ -2733,7 +3278,7 @@ impl Renderer {
                         break;
                     }
                 }
-                if st >= 1 {
+                if st > 1 {
                     self.blit(
                         fb,
                         pack,
@@ -2748,6 +3293,97 @@ impl Renderer {
                 }
             }
         }
+        // Static labels (SWF 1533 abs = rel + (-86.15, 29.35)).
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            46.85,
+            10.9,
+            27.0,
+            BLACK,
+            "Key Config",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            412.9,
+            10.9,
+            20.0,
+            BLACK,
+            "Quality",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            372.1,
+            62.55,
+            18.0,
+            BLACK,
+            "Maple Damage Numbers",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            404.9,
+            94.15,
+            14.0,
+            BLACK,
+            "(Turning this off will make the game",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            469.9,
+            111.15,
+            14.0,
+            BLACK,
+            "run smoother.)",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            397.95,
+            143.35,
+            20.0,
+            BLACK,
+            "Accident Prevention",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            399.9,
+            173.55,
+            14.0,
+            BLACK,
+            "(Sometimes it'll fire if you hit a hotkey",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            399.9,
+            190.55,
+            14.0,
+            BLACK,
+            "while charging a shot. This option will",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            418.9,
+            208.55,
+            14.0,
+            BLACK,
+            "make you click again to shoot.)",
+            1.0,
+        );
         self.draw_field(
             fb,
             490.0,
@@ -2759,6 +3395,7 @@ impl Renderer {
             105,
             Some(WHITE),
         ); // qual_txt 1516 abs (490.1,10.9) w105 fh20 align0
+        Self::draw_disc(fb, 600.8, 7.25, [0, 0, 0]);
         Self::zone(
             zones,
             600.8,
@@ -2768,7 +3405,7 @@ impl Renderer {
             UiAction::CycleQuality,
             "quality",
         ); // btn 1517 cycles _quality only (not dmggfx)
-           // Toggles are SWF sprites 1532 (dmggfx) abs (582.8,60.55) and 1527 (oops) abs (582.8,139.95), scale .65 => 49x33
+           // Toggles are SWF sprites 1532 (dmggfx) abs (582.8,60.55) and 1527 (oops) abs (582.8,139.95), scale .65 => 48x31.6
         Self::zone(
             zones,
             582.8,
@@ -2787,40 +3424,72 @@ impl Renderer {
             UiAction::ToggleOops,
             "oops-toggle",
         );
-        // toggle sprite frames: 1532 dmggfx f1=on(true)/f2=off; 1527 oops f1=on(true)/f2=off; place scale .6487.
-        // Pack bg bakes frame1-state toggles: white-out rects first (bg there is plain white).
-        // cont685: erase full baked ink bbox (was (582,60,50,34): AA ring at row59/col581 survived)
-        fb.fill_rect(581, 59, 52, 36, WHITE);
-        fb.fill_rect(581, 138, 52, 36, WHITE);
-        self.blit(
+        // Vector toggle buttons (replacing baked toggle_dmg_f*/toggle_oops_f* bitmaps).
+        if s.dmggfx {
+            self.draw_swf_button(
+                fb,
+                582.8,
+                60.55,
+                48.0,
+                31.6,
+                2.1,
+                [0, 255, 0],
+                "ON",
+                26.0,
+                24.7,
+            );
+        } else {
+            self.draw_swf_button(
+                fb,
+                582.8,
+                60.55,
+                48.0,
+                31.6,
+                2.1,
+                [255, 0, 0],
+                "OFF",
+                22.1,
+                23.4,
+            );
+        }
+        if s.oops {
+            self.draw_swf_button(
+                fb,
+                582.8,
+                139.95,
+                48.0,
+                31.6,
+                2.1,
+                [0, 255, 0],
+                "ON",
+                26.0,
+                24.7,
+            );
+        } else {
+            self.draw_swf_button(
+                fb,
+                582.8,
+                139.95,
+                48.0,
+                31.6,
+                2.1,
+                [255, 0, 0],
+                "OFF",
+                22.1,
+                23.4,
+            );
+        }
+        self.draw_swf_button(
             fb,
-            pack,
-            if s.dmggfx {
-                "toggle_dmg_f1"
-            } else {
-                "toggle_dmg_f2"
-            },
-            0,
-            582.8,
-            60.55,
-            0.6487,
-            false,
-            1.0,
-        );
-        self.blit(
-            fb,
-            pack,
-            if s.oops {
-                "toggle_oops_f1"
-            } else {
-                "toggle_oops_f2"
-            },
-            0,
-            582.8,
-            139.95,
-            0.6487,
-            false,
-            1.0,
+            458.95,
+            238.25,
+            88.0,
+            31.0,
+            2.0,
+            [204, 102, 51],
+            "MISSION",
+            20.0,
+            22.0,
         );
         Self::zone(
             zones,
@@ -3420,8 +4089,24 @@ impl Renderer {
                 "nag-yes",
             ); // shape1627 bounds (-2,-2,307,40); place abs (323.8,158.45)
         } else {
+            if sim.nag_page == 1 {
+                const P1_FLAT: &str = "Hey there. I've made some changes to the game. Namely, the mechanics.You see, in the past you could just ascend as much as you wanted and become godly powerful and wreck every monster in the game. And that's hardly any fun at all. So, in an attempt to make things a little more balanced, I've capped the maximum skill points per ascent at 20, lowered the effect of certain bonuses, and slightly weakened the 'special' bows. But what to do for the players who have already ascended a million times? It wouldn't be fair to forcefully yank them back to a reasonable level.So I didn't.This is all up to you.";
+                self.draw_nag_records(
+                    fb,
+                    P1_FLAT,
+                    &[
+                        (89.0, 28.0, 69),
+                        (16.0, 61.0, 95),
+                        (13.0, 78.0, 102),
+                        (4.0, 94.0, 107),
+                        (16.0, 111.0, 99),
+                        (30.0, 127.0, 97),
+                        (271.0, 177.0, 12),
+                        (244.0, 226.0, 22),
+                    ],
+                );
+            }
             if sim.nag_page == 2 {
-                fb.fill_rect(0, 16, 640, 232, WHITE);
                 self.draw_nag_records(
                     fb,
                     P2,
@@ -3440,7 +4125,6 @@ impl Renderer {
                 );
             }
             if sim.nag_page == 3 {
-                fb.fill_rect(0, 16, 640, 232, WHITE);
                 self.draw_nag_records(fb, P3, &[(8.0, 28.0, 104), (53.0, 45.0, 90)]);
                 let noas = as_i(sim.save.ascents);
                 let atxt = if noas > 500 {
@@ -3462,6 +4146,7 @@ impl Renderer {
                 };
                 self.draw_field(fb, 18.0, 77.2, 13.0, BLACK, &atxt, 1, 604, None);
             } // 1619 acount 1632f3 script thresholds; abs (18,77.2) align2 textw603.95 (cont387; was missing)
+            Self::draw_arrow_tri(fb, 20.0, 250.0, 0);
             if sim.nag_page > 1 {
                 Self::zone(
                     zones,
@@ -3474,6 +4159,7 @@ impl Renderer {
                 );
             } // shape1152 @-0.5,-0.5
             if sim.nag_page < 4 {
+                Self::draw_arrow_tri(fb, 580.0, 250.0, 1);
                 Self::zone(
                     zones,
                     579.5,
@@ -3489,8 +4175,159 @@ impl Renderer {
     }
 
     fn render_ascend_alloc(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
-        // Frame 14: dynamic fields only (static labels in pack frame_14 bg). Field bounds 130.55x21.85 fh15 left.
+        // Frame 14: all static labels, discs, and buttons rendered procedurally.
         let s = &sim.save;
+        self.draw_field(
+            fb,
+            7.0,
+            2.35,
+            25.0,
+            BLACK,
+            "Congratulations on beating HunterStory!",
+            1,
+            626,
+            None,
+        );
+        // Exact SWF Text 1636 placed at (8.0, 28.35): size 13.0, baselines
+        // 28.35 + [12.0, 28.0, 45.0, 61.0, 78.0] = [40.35, 56.35, 73.35, 89.35, 106.35],
+        // with bold inline run on line 3.
+        for (line, base_y) in [
+            ("Or, to be precise, congratulations on beating one particular mission of this game. There's more to it than a", 40.35f32),
+            ("floaty demon thing. But that floaty demon thing is special. By beating it, you've earned the option of starting", 56.35),
+            ("and statistics will be saved. If you reach this point again after starting over, your bonuses will accumulate.", 89.35),
+            ("Each bonus automatically gains 1 point, and you have 5 more to distribute as you wish.", 106.35),
+        ] {
+            let tw = self.layout_width_only(FontSlot::Regular, 13.0, line);
+            self.draw_layout_line_baseline(
+                fb,
+                FontSlot::Regular,
+                8.0 + (624.0 - tw) * 0.5,
+                base_y,
+                13.0,
+                BLACK,
+                line,
+                1.0,
+            );
+        }
+        {
+            let p1 = "from level 1 with a few perks. ";
+            let p2 = "Levels, mesos, experience, and skills will be lost.";
+            let p3 = " Mission scores/grades";
+            let w1 = self.layout_width_only(FontSlot::Regular, 13.0, p1);
+            let w2 = self.layout_width_only(FontSlot::Bold, 13.0, p2);
+            let w3 = self.layout_width_only(FontSlot::Regular, 13.0, p3);
+            let mut lx = 8.0 + (624.0 - (w1 + w2 + w3)) * 0.5;
+            self.draw_layout_line_baseline(fb, FontSlot::Regular, lx, 73.35, 13.0, BLACK, p1, 1.0);
+            lx += w1;
+            self.draw_layout_line_baseline(fb, FontSlot::Bold, lx, 73.35, 13.0, BLACK, p2, 1.0);
+            lx += w2;
+            self.draw_layout_line_baseline(fb, FontSlot::Regular, lx, 73.35, 13.0, BLACK, p3, 1.0);
+        }
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            18.5,
+            133.0,
+            15.0,
+            [0, 153, 0],
+            "Bonus EXP Gain",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            56.45,
+            148.75,
+            15.0,
+            [0, 153, 51],
+            "+7% per BP",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            10.45,
+            192.05,
+            15.0,
+            [255, 153, 0],
+            "Bonus Meso Gain",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            48.4,
+            207.8,
+            15.0,
+            [255, 153, 0],
+            "+15% per BP",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            221.7,
+            133.0,
+            15.0,
+            [255, 0, 0],
+            "Bonus Starting DEX",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            295.65,
+            148.7,
+            15.0,
+            [255, 0, 0],
+            "+5 per BP",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            225.85,
+            193.0,
+            15.0,
+            [0, 0, 255],
+            "Raise Max Skill Lvl.",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            295.8,
+            208.7,
+            15.0,
+            [0, 0, 255],
+            "+1 per BP",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            443.0,
+            133.0,
+            15.0,
+            [153, 0, 255],
+            "Bonus Starting SP",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Regular,
+            505.55,
+            148.75,
+            15.0,
+            [153, 0, 255],
+            "+3 per BP",
+            1.0,
+        );
+        Self::draw_disc(fb, 151.0, 135.35, [0, 153, 51]);
+        Self::draw_disc(fb, 151.0, 194.0, [255, 153, 0]);
+        Self::draw_disc(fb, 377.9, 134.5, [255, 0, 0]);
+        Self::draw_disc(fb, 377.9, 193.5, [0, 0, 255]);
+        Self::draw_disc(fb, 589.9, 135.5, [153, 0, 255]);
         let g = sim.ascend_guilt;
         let expv = if g {
             100.0 + sim.pend[0] * 7.0
@@ -3655,55 +4492,212 @@ impl Renderer {
             UiAction::AscendConfirm,
             "ascend-confirm",
         ); // shape1642 bounds (-2,-2,307,40)
-           // button state art (cont396): hover/down fills over baked up-state (inset 1px keeps outline/labels)
-        for (bx, by, bw, bh, over, down) in [
-            (
-                10.0f32,
-                253.0f32,
-                309.0f32,
-                42.0f32,
-                [255u8, 153, 153],
-                [255u8, 153, 102],
-            ), // 1641 cancel 1637/1639/1640
-            (
-                321.8f32,
-                253.0f32,
-                309.0f32,
-                42.0f32,
-                [153u8, 255, 153],
-                [153u8, 255, 51],
-            ), // 1646 confirm 1642/1644/1645
-            (
-                494.8f32,
-                214.85f32,
-                135.0f32,
-                33.0f32,
-                [51u8, 153, 255],
-                [51u8, 153, 255],
-            ), // 1672 reset 1668/1670 (over=down)
-        ] {
+           // Vector buttons with hover/press states (no baked bg / ButtonFace raster effect).
+        let btn_fill = |bx: f32,
+                        by: f32,
+                        bw: f32,
+                        bh: f32,
+                        up: [u8; 3],
+                        over: [u8; 3],
+                        down: [u8; 3]|
+         -> [u8; 4] {
             let hov = self.mouse.0 >= bx
                 && self.mouse.0 < bx + bw
                 && self.mouse.1 >= by
                 && self.mouse.1 < by + bh;
-            if hov {
-                let c = if self.mouse_down { down } else { over };
-                fb.fill_button_face(
-                    bx as i32,
-                    by as i32,
-                    bw as i32,
-                    bh as i32,
-                    [c[0], c[1], c[2], 255],
-                ); // cont396: keeps baked label/outline
-            }
+            let c = if hov {
+                if self.mouse_down {
+                    down
+                } else {
+                    over
+                }
+            } else {
+                up
+            };
+            [c[0], c[1], c[2], 255]
+        };
+        let cancel_fill = btn_fill(
+            10.0,
+            253.0,
+            309.0,
+            42.0,
+            [255, 204, 204],
+            [255, 153, 153],
+            [255, 153, 102],
+        );
+        fb.stroke_fill_rect(12.0, 255.0, 305.0, 38.0, 4.0, [0, 0, 0, 255], cancel_fill);
+        for (line, base_y) in [
+            ("On second thought, I like my character just", 270.0f32),
+            ("the way it is now (Cancel ascent)", 288.0),
+        ] {
+            let tw = self.layout_width_only(FontSlot::Regular, 15.0, line);
+            self.draw_layout_line_baseline(
+                fb,
+                FontSlot::Regular,
+                12.0 + (305.0 - tw) * 0.5,
+                base_y,
+                15.0,
+                BLACK,
+                line,
+                1.0,
+            );
         }
+
+        let confirm_fill = btn_fill(
+            321.8,
+            253.0,
+            309.0,
+            42.0,
+            [153, 255, 255],
+            [153, 255, 153],
+            [153, 255, 51],
+        );
+        fb.stroke_fill_rect(323.8, 255.0, 305.0, 38.0, 4.0, [0, 0, 0, 255], confirm_fill);
+        for (line, base_y) in [
+            ("I've spent my 5 BP, so let's do this! (Return", 270.0f32),
+            ("character to level 1 with bonuses)", 288.0),
+        ] {
+            let tw = self.layout_width_only(FontSlot::Regular, 15.0, line);
+            self.draw_layout_line_baseline(
+                fb,
+                FontSlot::Regular,
+                323.8 + (305.0 - tw) * 0.5,
+                base_y,
+                15.0,
+                BLACK,
+                line,
+                1.0,
+            );
+        }
+
+        let reset_fill = btn_fill(
+            494.8,
+            214.85,
+            135.0,
+            33.0,
+            [51, 255, 255],
+            [51, 153, 255],
+            [51, 153, 255],
+        );
+        fb.stroke_fill_rect(495.8, 215.85, 133.0, 31.0, 2.0, [0, 0, 0, 255], reset_fill);
+        let rtw = self.layout_width_only(FontSlot::Bold, 20.0, "Reset BP");
+        self.draw_layout_line_baseline(
+            fb,
+            FontSlot::Bold,
+            495.8 + (133.0 - rtw) * 0.5,
+            237.85,
+            20.0,
+            BLACK,
+            "Reset BP",
+            1.0,
+        );
     }
 
     fn render_total_stats(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
-        // Frame 9: fields (align1 center). points 1569 @(11,33.35) w624 fh54; damage 1571 @(11,122.5) fh25;
-        // kills 1573 @(36,180.5) fh40; crits 1577 @(61.5,255.3) fh30; attempts 1579 @(252,122.5) fh40;
-        // wins 1581 @(280.05,192.9) fh32; arrows 1575 @(252,255.3) fh30; losses 1583 @(454,135.9) fh28; quits 1585 @(520,198.2) fh28.
+        // Frame 9: fields (align1 center) + vector headers & OK button.
         let s = &sim.save;
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            394.0,
+            7.0,
+            20.0,
+            BLACK,
+            "TOTAL POINTS EARNED",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            81.0,
+            104.8,
+            12.0,
+            [255, 102, 0],
+            "TOTAL DAMAGE DEALT",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            143.0,
+            162.8,
+            12.0,
+            [255, 0, 0],
+            "TOTAL KILLS",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            142.0,
+            237.6,
+            12.0,
+            [0, 0, 255],
+            "TOTAL CRITS",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            302.0,
+            104.8,
+            12.0,
+            [102, 0, 102],
+            "MISSIONS ATTEMPTED",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            300.0,
+            175.2,
+            12.0,
+            [0, 102, 0],
+            "MISSIONS COMPLETED",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            311.5,
+            237.6,
+            12.0,
+            [102, 0, 0],
+            "TOTAL ARROWS",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            470.95,
+            118.2,
+            12.0,
+            [255, 0, 51],
+            "MISSIONS LOST",
+            1.0,
+        );
+        self.draw_layout_line(
+            fb,
+            FontSlot::Bold,
+            509.95,
+            180.5,
+            12.0,
+            [204, 153, 51],
+            "MISSIONS ABORTED",
+            1.0,
+        );
+        self.draw_swf_button(
+            fb,
+            500.25,
+            242.1,
+            74.0,
+            48.7,
+            3.25,
+            [0, 255, 0],
+            "OK",
+            40.0,
+            38.0,
+        );
         self.draw_field(
             fb,
             11.0,
@@ -3825,6 +4819,11 @@ impl Renderer {
         let s = &sim.save;
         let off = s.sbadgepageoffset.clamp(0.0, 20.0) as i32;
         let earned = (0..4).filter(|&i| s.badgx[i]).count();
+        Self::draw_badge_header_shield(fb);
+        fb.fill_path(swf_vectors::SECRET_BADGES_TITLE_OPS, [255, 0, 0, 255]);
+        Self::draw_arrow_tri(fb, 592.3, 12.35, 2);
+        Self::draw_arrow_tri(fb, 593.9, 212.0, 3);
+        Self::draw_arrow_tri(fb, 587.9, 259.0, 0);
         self.draw_field_b(
             fb,
             19.4,
@@ -3834,13 +4833,20 @@ impl Renderer {
             &format!("You've earned {} secret badges so far.", earned),
             1,
             451,
-            Some(WHITE),
+            None,
         ); // 1615 textw450.55
-           // scrollsphere: script positions _y = 54 + offset*118/badgepages (1603). Patch baked ball (white bg there).
-        fb.fill_rect(589, 39, 36, 49, WHITE); // cont685: baked ball ink starts y39 (was y40: top arc survived) // full baked ball ink bbox (589..624, 40..87) incl. top outline
+           // scrollsphere: script positions _y = 54 + offset*118/badgepages (1603).
         let pages = sim.sbadge_pages().max(1) as f32; // frame11: floor((highbadge-1)/7), ++ if 0; offset 0 whenever pages<=0 so divisor guard is inert
         let sy = 54.0 + off as f32 * 118.0 / pages;
-        self.blit(fb, pack, "sphere", 0, 588.6, sy - 1.25, 1.15, false, 1.0); // pack crop is tight 30px ink of 34.5px shape 1601 @(-1.25,-1.25) rel1603@(591,sy): scale 34.5/30 to restore bounds
+        fb.fill_stroke_ellipse(
+            607.0,
+            sy + 16.0,
+            16.0,
+            16.0,
+            2.5,
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+        );
         self.draw_field_b(
             fb,
             594.5,
@@ -3992,6 +4998,11 @@ impl Renderer {
                 earned += 1;
             }
         } // howmanybadges=86 loop; text still says 83 (SWF verbatim)
+        Self::draw_badge_header_shield(fb);
+        fb.fill_path(swf_vectors::BADGES_TITLE_OPS, [255, 204, 0, 255]);
+        Self::draw_arrow_tri(fb, 592.3, 12.35, 2);
+        Self::draw_arrow_tri(fb, 593.9, 212.0, 3);
+        Self::draw_arrow_tri(fb, 587.9, 259.0, 0);
         self.draw_field_b(
             fb,
             19.4,
@@ -4001,13 +5012,20 @@ impl Renderer {
             &format!("You've earned {} of 83 badges so far.", earned),
             1,
             451,
-            Some(WHITE),
+            None,
         ); // 1606 (cont470; was "out of")
            // scrollsphere: script positions _y = 54 + offset*118/badgepages (1603 sprite, page_txt inside).
-        fb.fill_rect(589, 39, 36, 49, WHITE); // cont685: baked ball ink starts y39 (was y40: top arc survived) // erase baked ball: full ink bbox (589..624, 40..87) on white bg
         let pages = sim.badge_pages().max(1) as f32;
         let sy = 54.0 + off as f32 * 118.0 / pages;
-        self.blit(fb, pack, "sphere", 0, 588.6, sy - 1.25, 1.15, false, 1.0); // pack crop is tight 30px ink of 34.5px shape 1601 @(-1.25,-1.25) rel1603@(591,sy): scale 34.5/30 to restore bounds
+        fb.fill_stroke_ellipse(
+            607.0,
+            sy + 16.0,
+            16.0,
+            16.0,
+            2.5,
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+        );
         self.draw_field_b(
             fb,
             594.5,
@@ -4146,6 +5164,18 @@ impl Renderer {
             }
         }
         if s.hasxbadge {
+            self.draw_swf_button(
+                fb,
+                477.0,
+                269.9,
+                88.0,
+                31.0,
+                2.0,
+                [255, 0, 0],
+                "SECRET",
+                20.0,
+                20.0,
+            );
             Self::zone(
                 zones,
                 476.5,
@@ -4412,11 +5442,44 @@ impl Renderer {
     fn render_results(
         &self,
         sim: &Sim,
-        pack: &AssetPack,
+        _pack: &AssetPack,
         fb: &mut Framebuffer,
         zones: &mut Vec<Zone>,
     ) {
-        fb.blit_frame_bg(pack, 4);
+        fb.fill_rect(0, 0, 640, 300, WHITE);
+        self.draw_layout_line_baseline(
+            fb,
+            FontSlot::Regular,
+            176.0,
+            35.2,
+            28.0,
+            BLACK,
+            "Points",
+            1.0,
+        );
+        self.draw_layout_line_baseline(
+            fb,
+            FontSlot::Regular,
+            139.0,
+            70.5,
+            28.0,
+            BLACK,
+            "Accuracy",
+            1.0,
+        );
+        self.draw_layout_line_baseline(
+            fb,
+            FontSlot::Regular,
+            114.0,
+            105.8,
+            28.0,
+            BLACK,
+            "Repel Rate",
+            1.0,
+        );
+        self.draw_layout_line_baseline(fb, FontSlot::Bold, 187.0, 156.8, 28.0, BLACK, "Total", 1.0);
+        self.draw_layout_line_baseline(fb, FontSlot::Bold, 305.1, 284.4, 28.0, BLACK, "OK", 1.0);
+        Self::draw_disc(fb, 356.1, 260.4, [0, 0, 0]);
         if let Some(r) = &sim.results {
             let acc = fmt_pct(r.accuracy);
             let rep = if r.failed {
@@ -4440,17 +5503,18 @@ impl Renderer {
                 0,
                 218,
                 None,
-            ); // bg is grey panel; per-frame bg blit prevents ghosts
+            );
             self.draw_field(fb, 290.0, 45.45, 28.0, [0, 0, 255], &acc, 0, 147, None);
             self.draw_field(fb, 290.0, 80.75, 28.0, [0, 0, 255], &rep, 0, 147, None);
-            self.draw_field_b(fb, 290.0, 131.8, 28.0, [0, 0, 255], &tot, 0, 224, None); // 1452 font1205; grey panel bg, no erase
+            self.draw_field_b(fb, 290.0, 131.8, 28.0, [0, 0, 255], &tot, 0, 224, None);
             let gf = if r.failed {
                 7usize
             } else {
                 (r.grade.max(1) as usize - 1).min(8)
             };
-            fb.fill_rect(450, 170, 85, 85, WHITE); // erase baked frame1 medal in pack bg before grade draw
-            self.blit(fb, pack, "grade", gf, 455.0, 175.0, 1.0, false, 1.0);
+            if gf < 8 {
+                swf_vectors::draw_grade_medal(fb, gf, 455.1, 174.8, 1.0, 1.0);
+            }
             self.draw_field_b(
                 fb,
                 185.0,
@@ -4549,38 +5613,17 @@ impl Renderer {
         }
     }
     fn render_combat(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer) {
-        fb.blit_frame_bg(pack, 3);
+        fb.fill_rect(0, 0, 640, 300, WHITE);
+        fb.stroke_fill_rect(
+            0.0,
+            260.0,
+            640.0,
+            40.0,
+            1.0,
+            [0, 0, 0, 255],
+            [0, 153, 0, 255],
+        );
         let s = &sim.save;
-        // Baked-hunter/marker patches MUST run before entity draws (cont641 #8):
-        // strip-copying after monsters/arrows smeared live entity pixels into
-        // the hunter/marker zones (ghost duplication). Source strips are clean
-        // bg only while the framebuffer holds just the background.
-        // pack frame_3 bg has hunter frame1 baked in: flipped ink spans x6..52,y194..260
-        // (dest left -7 + sprite ink 57..103). Patch the full live dest rect (x0..109,
-        // y168..270) from clean strip +140 before entities (cont651 #8 residual A).
-        fb.mark_dirty(168, 270); // cont686: strip copies bypass idx()
-        for yy in 168..270i32 {
-            let row = (yy as u32 * fb.w) as usize * 4;
-            let (s0, d0) = (row + 140 * 4, row);
-            let len = 109 * 4;
-            if s0 + len <= fb.pixels.len() {
-                fb.pixels.copy_within(s0..s0 + len, d0);
-            }
-        }
-        // patch baked markers in frame_3 bg (mend@12, mnow@354, mstart@464) with grass strip copy.
-        // bx=462 copies from -180: +180 would exceed fb.w and wrap rows (cont651 #8 residual B).
-        fb.mark_dirty(259, 282); // cont686: strip copies bypass idx()
-        for (bx, bw, soff) in [(10i32, 22i32, 180i32), (352, 22, 180), (462, 22, -180)] {
-            for yy in 259..282i32 {
-                let row = (yy as u32 * fb.w) as usize * 4;
-                let s0 = row + ((bx + soff) as usize) * 4;
-                let d0 = row + (bx as usize) * 4;
-                let len = (bw as usize) * 4;
-                if s0 + len <= fb.pixels.len() {
-                    fb.pixels.copy_within(s0..s0 + len, d0);
-                }
-            }
-        }
 
         for m in &sim.monsters {
             let alpha = (m.alpha / 100.0).clamp(0.0, 1.0) as f32;
@@ -4638,56 +5681,38 @@ impl Renderer {
             }
         }
         for a in &sim.arrows {
-            let fidx = (a.st.clamp(1, 14) - 1) as usize;
-            if let Some(r) = pack.rect("arrow", fidx) {
-                let (mult, add, am) = Self::arrow_cxform(a.st, a.hangtime); // 1172 sub-sprite sweeps (cont393)
-                fb.blit_rotated_cx(
-                    pack,
-                    r,
-                    a.x as f32 + 1.0,
-                    a.y as f32 - 1.0,
+            let (mult, add, am) = Self::arrow_cxform(a.st, a.hangtime); // 1172 sub-sprite sweeps (cont393)
+            let base = Self::arrow_base_rgb(a.st);
+            let col = Self::apply_cx_rgba(base, mult, add, am);
+            swf_vectors::draw_arrow_rotated(
+                fb,
+                a.x as f32 + 1.0,
+                a.y as f32 - 1.0,
+                a.rot as f32,
+                col,
+            ); // exact SWF vector arrow (DefineShape 1158)
+            if a.st == 14 {
+                // 1171: three depths of shape 1165 trailing ghosts (cont394)
+                let k = (a.hangtime.max(0.0) as i64) % 100;
+                let ra = (255.0 * k as f32 / 99.0).round() as i32;
+                let am2 = (256.0 - 166.0 * k as f32 / 99.0).round() as i32;
+                let rad = (a.rot as f32).to_radians();
+                let (sn, cs) = rad.sin_cos();
+                let off2 = -7.0 * k as f32 / 99.0;
+                let off3 = -14.0 * k as f32 / 99.0;
+                swf_vectors::draw_arrow_rotated(
+                    fb,
+                    a.x as f32 + 1.0 + off2 * cs,
+                    a.y as f32 - 1.0 + off2 * sn,
                     a.rot as f32,
-                    mult,
-                    add,
-                    am,
-                ); // abs offset (cont660)
-                if a.st == 14 {
-                    // 1171: three depths of shape 1165 trailing ghosts (cont394)
-                    let k = (a.hangtime.max(0.0) as i64) % 100;
-                    let ra = (255.0 * k as f32 / 99.0).round() as i32;
-                    let am2 = (256.0 - 166.0 * k as f32 / 99.0).round() as i32;
-                    let rad = (a.rot as f32).to_radians();
-                    let (sn, cs) = rad.sin_cos();
-                    let off2 = -7.0 * k as f32 / 99.0;
-                    let off3 = -14.0 * k as f32 / 99.0;
-                    fb.blit_rotated_cx(
-                        pack,
-                        r,
-                        a.x as f32 + 1.0 + off2 * cs,
-                        a.y as f32 - 1.0 + off2 * sn,
-                        a.rot as f32,
-                        [256, 256, 256],
-                        [ra, 0, 0],
-                        am2,
-                    );
-                    fb.blit_rotated_cx(
-                        pack,
-                        r,
-                        a.x as f32 + 1.0 + off3 * cs,
-                        a.y as f32 - 1.0 + off3 * sn,
-                        a.rot as f32,
-                        [256, 256, 256],
-                        [0, 0, 0],
-                        256,
-                    );
-                }
-            } else {
-                fb.fill_rect(
-                    (a.x - 8.0) as i32,
-                    (a.y - 2.0) as i32,
-                    16,
-                    4,
-                    [240, 220, 120, 255],
+                    Self::apply_cx_rgba([0, 0, 0], [256, 256, 256], [ra, 0, 0], am2),
+                );
+                swf_vectors::draw_arrow_rotated(
+                    fb,
+                    a.x as f32 + 1.0 + off3 * cs,
+                    a.y as f32 - 1.0 + off3 * sn,
+                    a.rot as f32,
+                    [0, 0, 0, 255],
                 );
             }
         }
@@ -4792,17 +5817,19 @@ impl Renderer {
         } else {
             sim.shottype
         }; // 1443 keyPress: icon shows pending skill dimmed
-        self.blit(
-            fb,
-            pack,
-            "shottype",
-            (show_st.clamp(1, 14) - 1) as usize,
-            205.35,
-            28.05,
-            1.0,
-            false,
-            sta,
-        ); // 1415 abs (205.35,28.05) (cont685: was integer-snapped)
+        if show_st > 1 {
+            self.blit(
+                fb,
+                pack,
+                "shottype",
+                (show_st.clamp(1, 14) - 1) as usize,
+                205.35,
+                28.05,
+                1.0,
+                false,
+                sta,
+            ); // 1415 abs (205.35,28.05) (cont685: was integer-snapped)
+        }
         self.draw_field(
             fb,
             249.85,
@@ -4814,33 +5841,33 @@ impl Renderer {
             100,
             None,
         ); // 1416 edit field abs (249.85,35.1) fh16 (cont681; was draw_text ascent-baseline)
-        self.blit(
+        swf_vectors::draw_fill_transformed(
             fb,
-            pack,
-            "marker_now",
-            0,
+            swf_vectors::COMBAT_MARKER_OPS,
             sim.mnow as f32 + 1.0,
             260.0,
             1.0,
-            false,
             1.0,
-        ); // abs (cont660)
-        fb.blit_cxform(
-            pack,
-            pack.rect("marker_now", 0),
+            [255, 255, 0, 255],
+        ); // mnow abs (exact SWF DefineShape 1417)
+        swf_vectors::draw_fill_transformed(
+            fb,
+            swf_vectors::COMBAT_MARKER_OPS,
             sim.mend as f32 + 1.0,
             260.0,
-            [0, 0, 0],
-            [255, 0, 0],
-        ); // mend abs (cont660)
-        fb.blit_cxform(
-            pack,
-            pack.rect("marker_now", 0),
+            1.0,
+            1.0,
+            [255, 0, 0, 255],
+        ); // mend abs
+        swf_vectors::draw_fill_transformed(
+            fb,
+            swf_vectors::COMBAT_MARKER_OPS,
             sim.mstart as f32 + 1.0,
             260.0,
-            [0, 0, 0],
-            [0, 0, 255],
-        ); // mstart abs (cont660)
+            1.0,
+            1.0,
+            [0, 0, 255, 255],
+        ); // mstart abs
            // cont685: mpbar analytic (sprite1424 scale .7466/.7469 at abs (153.3,64.15);
            // bg 1419 fill-only, fill 1421 blue, border 1423 stroke 2px*.747=1.49).
            // (Was hard fill_rects; baked frame3 fringe showed around them.)
@@ -5578,6 +6605,215 @@ mod tests {
         let c = ink(100.0, 100.0);
         assert_eq!(a, c, "deterministic");
     }
+    #[test]
+    fn recorder_captures_image_blits_without_changing_pixels() {
+        use crate::vector::DrawCmd;
+        let pack = solid_pack();
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4,
+            frame: 0,
+            ox: 2.0,
+            oy: 2.0,
+        };
+
+        // Wrapper blit_at -> blit_at_aniso: exactly one Image command (no
+        // wrapper/leaf double), and recording leaves the raster identical.
+        let mut reference = Framebuffer::new();
+        reference.blit_at(&pack, r, 100.0, 100.0, 1.0, false, 1.0);
+
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        fb.blit_at(&pack, r, 100.0, 100.0, 1.0, false, 1.0);
+        let cmds = fb.take_commands().expect("recording active");
+        assert_eq!(
+            fb.pixels, reference.pixels,
+            "image recording must not alter raster"
+        );
+        assert_eq!(cmds.len(), 1, "wrapper+leaf must emit one Image: {cmds:?}");
+        match &cmds[0] {
+            DrawCmd::Image {
+                sx,
+                sy,
+                sw,
+                sh,
+                rx,
+                ry,
+                ox,
+                oy,
+                scale_x,
+                scale_y,
+                flip,
+                alpha,
+                rotation_deg,
+                affine,
+                cxform,
+            } => {
+                assert_eq!((*sx, *sy, *sw, *sh), (0.0, 0.0, 4.0, 4.0));
+                assert_eq!((*rx, *ry), (2.0, 2.0));
+                assert_eq!((*ox, *oy), (100.0, 100.0));
+                assert_eq!((*scale_x, *scale_y), (1.0, 1.0));
+                assert!(!*flip);
+                assert_eq!(*alpha, 1.0);
+                assert!(rotation_deg.is_none());
+                assert!(affine.is_none());
+                assert!(cxform.is_none(), "plain blit has identity cxform");
+            }
+            other => panic!("expected Image command, got {other:?}"),
+        }
+
+        // Rotated blit with identity CXFORM: rotation captured, cxform None.
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        fb.blit_rotated_cx(&pack, r, 50.0, 60.0, 30.0, [256, 256, 256], [0, 0, 0], 256);
+        let cmds = fb.take_commands().unwrap();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            DrawCmd::Image {
+                ox,
+                oy,
+                rotation_deg,
+                cxform,
+                affine,
+                ..
+            } => {
+                assert_eq!((*ox, *oy), (50.0, 60.0));
+                assert_eq!(rotation_deg, &Some(30.0_f32));
+                assert!(cxform.is_none(), "identity cxform normalizes to None");
+                assert!(affine.is_none());
+            }
+            other => panic!("expected rotated Image, got {other:?}"),
+        }
+
+        // Non-identity CXFORM on the scaled path: full mult/add/amult captured.
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        fb.blit_cxform_scaled(
+            &pack,
+            Some(r),
+            10.0,
+            20.0,
+            2.0,
+            true,
+            0.75,
+            [128, 200, 256],
+            [10, -20, 0],
+            200,
+        );
+        let cmds = fb.take_commands().unwrap();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            DrawCmd::Image {
+                scale_x,
+                scale_y,
+                flip,
+                alpha,
+                rotation_deg,
+                cxform,
+                ..
+            } => {
+                assert_eq!((*scale_x, *scale_y), (2.0, 2.0));
+                assert!(*flip);
+                assert_eq!(*alpha, 0.75);
+                assert!(rotation_deg.is_none());
+                assert_eq!(
+                    cxform,
+                    &Some([128, 200, 256, 10, -20, 0, 200]),
+                    "non-identity color transform captured"
+                );
+            }
+            other => panic!("expected cxform Image, got {other:?}"),
+        }
+
+        // General affine placement captured as a matrix (supersedes scale/rot).
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        fb.blit_affine(&pack, r, 7.0, 9.0, 1.0, 0.0, 0.0, 1.0);
+        let cmds = fb.take_commands().unwrap();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            DrawCmd::Image {
+                ox,
+                oy,
+                affine,
+                rotation_deg,
+                ..
+            } => {
+                assert_eq!((*ox, *oy), (7.0, 9.0));
+                assert_eq!(affine, &Some([1.0, 0.0, 0.0, 1.0]));
+                assert!(rotation_deg.is_none());
+            }
+            other => panic!("expected affine Image, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn glyph_run_regular_fallback_slot_is_not_bold() {
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        r.draw_layout_line(
+            &mut fb,
+            FontSlot::Regular,
+            0.0,
+            0.0,
+            12.0,
+            [0, 0, 0],
+            "Green GJVWz9",
+            1.0,
+        );
+        let cmds = fb.take_commands().unwrap();
+        let glyphs = cmds
+            .iter()
+            .find_map(|c| match c {
+                DrawCmd::GlyphRun { glyphs, .. } => Some(glyphs),
+                _ => None,
+            })
+            .expect("expected GlyphRun for regular text");
+        let g = glyphs
+            .iter()
+            .find(|g| g.ch == 'G' as u32)
+            .expect("expected 'G' glyph");
+        assert_eq!(
+            g.slot,
+            FontSlot::Full as u8,
+            "regular 'G' must fall back to FontSlot::Full (slot 3)"
+        );
+        assert!(
+            glyphs.iter().all(|g| !g.is_bold()),
+            "all glyphs in a regular run (including Full fallback) must be normal weight"
+        );
+
+        let mut fb_bold = Framebuffer::new();
+        fb_bold.start_recording();
+        r.draw_layout_line(
+            &mut fb_bold,
+            FontSlot::Bold,
+            0.0,
+            0.0,
+            12.0,
+            [0, 0, 0],
+            "Green 9",
+            1.0,
+        );
+        let cmds_bold = fb_bold.take_commands().unwrap();
+        let glyphs_bold = cmds_bold
+            .iter()
+            .find_map(|c| match c {
+                DrawCmd::GlyphRun { glyphs, .. } => Some(glyphs),
+                _ => None,
+            })
+            .expect("expected GlyphRun for bold text");
+        assert!(
+            glyphs_bold.iter().all(|g| g.is_bold()),
+            "all glyphs in a bold run must be bold weight"
+        );
+    }
+
     #[test]
     fn rotated_blit_reaches_registration_corner_extremes() {
         // Arrow-like rect 33x8, registration (15,1): farthest corner radius 19.3.
@@ -6399,6 +7635,13 @@ mod tests {
         for y in 184..271u32 {
             assert_eq!(px(25, y), [255, 255, 255], "x25 bleed survivor at y{y}");
         } // cont683: stroke outer ends y183.6
+        for x in 25..215u32 {
+            assert_eq!(
+                px(x, 270),
+                [255, 255, 255],
+                "stats mode bottom row y270 must be pure white (no baked skills border)"
+            );
+        }
         assert_ne!(
             px(40, 13 + 26),
             [204, 0, 102],
@@ -6413,8 +7656,8 @@ mod tests {
                 "pill top edge must be stroke-darkened AA boundary, got {c:?}"
             );
         }
-        // cont684 gate (skills side): slab border ring restored from pack
-        // after skillgrid blit - no hard black core from the sprite frame.
+        // Skills side: slab is now drawn procedurally via StrokeFillRect(26,40,187,230,1.0).
+        // Verify clean analytic border columns/rows with no baked frame dependency.
         {
             let mut save2 = hs_core::Save::default();
             save2.lastver = 122.0;
@@ -6428,20 +7671,25 @@ mod tests {
             };
             assert_eq!(
                 px2(25, 100),
-                [127, 127, 127],
-                "skills slab left AA column (pack value)"
+                [128, 128, 128],
+                "skills slab left AA column (analytic stroke_fill_rect)"
             );
             assert_eq!(
                 px2(26, 100),
-                [38, 38, 38],
-                "skills slab left stroke core (pack value, not sprite 0)"
+                [77, 77, 77],
+                "skills slab left stroke/fill transition"
             );
-            assert_eq!(px2(212, 100), [76, 76, 76], "skills slab right stroke core");
+            assert_eq!(
+                px2(212, 100),
+                [77, 77, 77],
+                "skills slab right stroke/fill transition"
+            );
             assert_eq!(
                 px2(100, 269),
-                [72, 72, 72],
-                "skills slab bottom stroke core"
+                [77, 77, 77],
+                "skills slab bottom stroke/fill transition"
             );
+            assert_eq!(px2(100, 150), [153, 153, 153], "skills slab interior gray");
         }
     }
     #[test]
@@ -6480,20 +7728,19 @@ mod tests {
                 "scoredisp left stroke must be darkened, got {edge:?}"
             );
         }
-        // toggle erase: col581 left of toggle art must be white (baked fringe erased)
+        // Vector toggle buttons (path x=582.8, sw=2.1 -> outer stroke starts x=581.75):
+        // col 580 is pure white; col 581 is the clean analytic AA edge (no baked fringe).
         {
             let sim = hs_core::Sim::new(hs_core::Save::default());
             let mut fb = Framebuffer::new();
             r.render(&sim, &pack, Panel::Options, 0, &mut fb);
-            assert_eq!(
-                px3(&fb, 581, 70),
-                [255, 255, 255],
-                "toggle left fringe erased"
-            );
+            assert_eq!(px3(&fb, 580, 70), [255, 255, 255], "toggle left clear");
+            assert_eq!(px3(&fb, 580, 150), [255, 255, 255], "toggle2 left clear");
+            assert_eq!(px3(&fb, 581, 70), [191, 191, 191], "toggle left AA stroke");
             assert_eq!(
                 px3(&fb, 581, 150),
-                [255, 255, 255],
-                "toggle2 left fringe erased"
+                [191, 191, 191],
+                "toggle2 left AA stroke"
             );
         }
         // nag page4 buttons: 4px stroke analytic - corner soft, interior red/green
@@ -6677,6 +7924,272 @@ mod tests {
             "tile border extent ~28px expected, got {}x{}",
             x1 - x0,
             y1 - y0
+        );
+    }
+    #[test]
+    fn skill_popup_background_records_vector_fill() {
+        // Skill hover popup background is a direct integer alpha blend over
+        // the framebuffer (bit-exact CPU path). It must ALSO record a vector
+        // FillRect so the web/Canvas2D replay draws the navy backdrop instead
+        // of leaving popup text/icon floating with no background.
+        use crate::vector::DrawCmd;
+        let pack = AssetPack::load();
+        let mut r = Renderer::new(&pack);
+        r.mouse = (48.0, 68.0); // skill cell 1 abs (32,52)-(64,84)
+        let sim = hs_core::Sim::new(hs_core::Save::default());
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        r.render(&sim, &pack, Panel::Skills, 0, &mut fb);
+        let cmds = fb.take_commands().expect("recording active");
+        let bg = cmds.iter().find(|c| {
+            matches!(
+                c,
+                DrawCmd::FillRect {
+                    color: [0, 0, 102, 192],
+                    ..
+                }
+            )
+        });
+        let bg = bg.expect("popup navy alpha FillRect must be recorded");
+        match bg {
+            DrawCmd::FillRect { x, y, w, h, color } => {
+                // mouse (48,68), popup bg at (ox-4, oy-4) = (44,64), 182x120.
+                assert_eq!((*x, *y, *w, *h), (44, 64, 182, 120));
+                assert_eq!(*color, [0, 0, 102, 192]);
+            }
+            _ => unreachable!(),
+        }
+        // The backdrop must precede the popup icon + text in paint order.
+        let bg_idx = cmds
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    DrawCmd::FillRect {
+                        color: [0, 0, 102, 192],
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let after = &cmds[bg_idx + 1..];
+        assert!(
+            after
+                .iter()
+                .any(|c| matches!(c, DrawCmd::Image { .. } | DrawCmd::GlyphRun { .. })),
+            "popup icon/text commands must follow the background fill"
+        );
+    }
+
+    #[test]
+    fn skills_panel_records_border_ring_raster_regions() {
+        // Skills and Stats panels are now fully procedural vector draws:
+        // NO baked Background, NO DirectWriteRect border-ring hack, and NO
+        // white-out FillRect over the skills slab in Stats mode.
+        use crate::vector::DrawCmd;
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let sim = hs_core::Sim::new(hs_core::Save::default());
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        r.render(&sim, &pack, Panel::Skills, 0, &mut fb);
+        let cmds = fb.take_commands().expect("recording active");
+        assert!(
+            !cmds.iter().any(|c| matches!(c, DrawCmd::Background { .. })),
+            "Panel::Skills must not blit a baked Background"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, DrawCmd::DirectWriteRect { .. })),
+            "Panel::Skills must not emit DirectWriteRect border-ring patches"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                DrawCmd::StrokeFillRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    ..
+                } if (*x - 26.0).abs() < 0.01
+                    && (*y - 40.0).abs() < 0.01
+                    && (*w - 187.0).abs() < 0.01
+                    && (*h - 230.0).abs() < 0.01
+            )),
+            "Panel::Skills must emit vector StrokeFillRect for the skills slab"
+        );
+        let icon_count = cmds
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    DrawCmd::Image { sw, sh, .. } if (*sw - 32.0).abs() < 0.01 && (*sh - 32.0).abs() < 0.01
+                )
+            })
+            .count();
+        assert!(
+            icon_count >= 5,
+            "expected 5 tab-1 skill icons, got {icon_count}"
+        );
+
+        // Stats mode: no baked Background and no white-out FillRect(25, 13, 190, 258).
+        let mut save_stats = hs_core::Save::default();
+        save_stats.lastver = 122.0;
+        save_stats.skillpage = false;
+        let sim_stats = hs_core::Sim::new(save_stats);
+        let mut fb_stats = Framebuffer::new();
+        fb_stats.start_recording();
+        r.render(&sim_stats, &pack, Panel::Menu, 0, &mut fb_stats);
+        let cmds_stats = fb_stats.take_commands().expect("recording active");
+        assert!(
+            !cmds_stats
+                .iter()
+                .any(|c| matches!(c, DrawCmd::Background { .. })),
+            "Stats mode must not blit a baked Background"
+        );
+        assert!(
+            !cmds_stats.iter().any(|c| matches!(
+                c,
+                DrawCmd::FillRect {
+                    x: 25,
+                    y: 13,
+                    w: 190,
+                    h: 258,
+                    ..
+                }
+            )),
+            "Stats mode must not emit the old white-out FillRect over skills"
+        );
+    }
+
+    #[test]
+    fn intro_options_and_combat_are_vectorized_without_baked_bg() {
+        use crate::vector::DrawCmd;
+        let pack = AssetPack::load();
+        let mut r = Renderer::new(&pack);
+        let mut sim = hs_core::Sim::new(hs_core::Save::default());
+
+        // Intro: no baked Background, no intro1 sprite, emits FillPath (Century Gothic),
+        // StrokePath (exact SWF splash arrow: black on p1, dark green on p2/p3), and FillStrokePoly.
+        let mut fb_intro = Framebuffer::new();
+        fb_intro.start_recording();
+        r.render(&sim, &pack, Panel::Intro, 0, &mut fb_intro);
+        let cmds_intro = fb_intro.take_commands().expect("recording active");
+        assert!(
+            !cmds_intro
+                .iter()
+                .any(|c| matches!(c, DrawCmd::Background { .. })),
+            "Panel::Intro must not blit a baked Background"
+        );
+        assert!(
+            !cmds_intro
+                .iter()
+                .any(|c| matches!(c, DrawCmd::Image { .. })),
+            "Panel::Intro must be fully vectorized with no raster intro sprite"
+        );
+        assert!(cmds_intro
+            .iter()
+            .any(|c| matches!(c, DrawCmd::FillPath { .. })));
+        assert!(cmds_intro.iter().any(|c| matches!(
+            c,
+            DrawCmd::StrokePath {
+                color: [0, 0, 0, 255],
+                ..
+            }
+        )));
+        assert!(cmds_intro
+            .iter()
+            .any(|c| matches!(c, DrawCmd::FillStrokePoly { .. })));
+        for pg in [2, 3] {
+            sim.intro_page = pg;
+            let mut fb_pg = Framebuffer::new();
+            fb_pg.start_recording();
+            r.render(&sim, &pack, Panel::Intro, 0, &mut fb_pg);
+            let cmds_pg = fb_pg.take_commands().expect("recording active");
+            assert!(
+                cmds_pg.iter().any(|c| matches!(
+                    c,
+                    DrawCmd::StrokePath {
+                        color: [0, 102, 0, 255],
+                        ..
+                    }
+                )),
+                "Panel::Intro page {pg} arrow must be dark green [0, 102, 0, 255]"
+            );
+        }
+        sim.intro_page = 1;
+
+        // Options (idle mouse away from keycaps): no baked Background, no raster keycap/shottype[0] blits.
+        r.mouse = (300.0, 150.0);
+        let mut fb_opt = Framebuffer::new();
+        fb_opt.start_recording();
+        r.render(&sim, &pack, Panel::Options, 0, &mut fb_opt);
+        let cmds_opt = fb_opt.take_commands().expect("recording active");
+        assert!(
+            !cmds_opt
+                .iter()
+                .any(|c| matches!(c, DrawCmd::Background { .. })),
+            "Panel::Options must not blit a baked Background"
+        );
+        assert!(
+            !cmds_opt
+                .iter()
+                .any(|c| matches!(c, DrawCmd::Image { .. })),
+            "Panel::Options (idle) must be fully vectorized with no keycap or empty shottype[0] blits"
+        );
+        assert!(cmds_opt
+            .iter()
+            .any(|c| matches!(c, DrawCmd::FillPath { .. })));
+        assert!(cmds_opt
+            .iter()
+            .any(|c| matches!(c, DrawCmd::StrokeFillRect { .. })));
+        assert!(cmds_opt
+            .iter()
+            .any(|c| matches!(c, DrawCmd::GlyphRun { .. })));
+
+        // Combat: no baked Background, emits StrokeFillRect for the green ground bar
+        // and FillPath for the 3 hand-drawn combat markers (no cxform raster paste).
+        let mut sim_c = hs_core::Sim::new(hs_core::Save::default());
+        sim_c.start_mission("1");
+        let mut fb_c = Framebuffer::new();
+        fb_c.start_recording();
+        r.render(&sim_c, &pack, Panel::Menu, 0, &mut fb_c);
+        let cmds_c = fb_c.take_commands().expect("recording active");
+        assert!(
+            !cmds_c
+                .iter()
+                .any(|c| matches!(c, DrawCmd::Background { .. })),
+            "Phase::Combat must not blit a baked Background"
+        );
+        assert!(cmds_c.iter().any(|c| matches!(
+            c,
+            DrawCmd::StrokeFillRect {
+                y,
+                w,
+                h,
+                fill: [0, 153, 0, 255],
+                ..
+            } if (*y - 260.0).abs() < 0.01 && (*w - 640.0).abs() < 0.01 && (*h - 40.0).abs() < 0.01
+        )));
+        let fill_paths = cmds_c
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::FillPath { .. }))
+            .count();
+        assert!(
+            fill_paths >= 3,
+            "Phase::Combat must emit at least 3 FillPath markers, got {fill_paths}"
+        );
+        assert!(
+            !cmds_c.iter().any(|c| matches!(
+                c,
+                DrawCmd::Image {
+                    cxform: Some(_),
+                    ..
+                }
+            )),
+            "Phase::Combat markers must not emit cxform raster images"
         );
     }
     #[test]

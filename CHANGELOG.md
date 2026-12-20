@@ -9,6 +9,23 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
+## [2.0.0] — 2026-12-20
+
+### Added
+
+- **High-DPR vector UI rendering on Web (Canvas2D replay)** driven by a platform-neutral `DrawCmd` command stream (`hs-render`). All UI chrome, rounded rectangles, pills, borders, buttons, text runs, and drawn SWF graphics stay crisp at any DPR or browser zoom while MapleStory bitmap sprites (hunter, monsters, skill icons, badge shield) remain faithful raster art.
+- **Exact SWF vector geometry extracted from `analysis/hunter.xml`** (`tools/gen_swf_vectors.py` → `swf_vectors.rs`): Century Gothic Intro typography and splash arrow (including dark-green color change on pages 2–3), Map Grade medals (`S–X` with linear rainbow and radial gradients), 3D keycaps with skewed `Q W E A S D` glyphs, battle discs, Roman skill tabs, combat markers, badge headings (including stretched `Secret Badges`), and rotated in-game fired arrows.
+- **Options Quality toggle (`New` / `Original`)**: replaces the legacy `LOW`/`MEDIUM`/`HIGH`/`BEST` placeholder with a persisted toggle between **`New`** (high-DPR vectorized rendering) and **`Original`** (640×300 CPU raster pixelation). Legacy `HIGH`/`BEST` saves automatically upgrade to `New`.
+- **Git short hash build stamp** in the web Pages build (`tools/build_web.sh` / `web/index.html`).
+
+### Fixed
+
+- Isolated per-sprite offscreen canvases in the web replayer to eliminate 0px-gap atlas bleed across neighboring sprites under bilinear scaling.
+- Removed baked timeline frame background blits from production panels in favor of clean vector rendering (eliminating ghost borders when switching between `Skill` and `Stats`).
+- Fixed `FontSlot::Full` (slot 3 fallback glyphs such as `G`) rendering bold instead of regular weight in web Canvas2D replay.
+- Restored the untouched `32×32` `DefineBitsLossless2 1592` badge header shield bitmap via `DrawCmd::StaticImage` with smooth bilinear scaling on both `Badges` and `Secret Badges`, and aligned the red circled page indicator (`scrollsphere_mc`) to exact SWF center `x = 607.0`.
+- Aligned `Skill`/`Stats` side tabs flush with the panel top/border (`y = 40.0`), scaled `Stats` pink pill borders cleanly at high resolution (`pill_sw`), matched SWF vertical button text baselines across all buttons, restored exact `Text 1636` 13px body wrapping with bold inline warning sentence and bottom button baselines (`270.0`/`288.0`) on `Ascend Alloc`, and fixed `Ascend Nag` page 1 wrapping and left arrow.
+
 ## [1.4.1] — 2026-12-19
 
 ### Fixed
