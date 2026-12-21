@@ -1633,19 +1633,19 @@ impl Renderer {
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 10.25,
+                    row_y as f32 + 5.25,
                     16.0,
                     ncol,
                     m.name,
                     2,
                     192,
                     Some(WHITE),
-                ); // 1195 align1 textw191.9 (placeY 8.25 + 2px TextField top gutter)
+                ); // 1195 align1 textw191.9 (Flash Projector baseline-matched)
             } else if m.is_placeholder() {
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 10.25,
+                    row_y as f32 + 5.25,
                     14.0,
                     BLACK,
                     "(Placeholder for future mission)",
@@ -1658,7 +1658,7 @@ impl Renderer {
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 10.25,
+                    row_y as f32 + 5.25,
                     14.0,
                     BLACK,
                     &format!("{} Grade Points required.", need),
@@ -1670,7 +1670,7 @@ impl Renderer {
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 10.25,
+                    row_y as f32 + 5.25,
                     14.0,
                     BLACK,
                     "",
@@ -1941,7 +1941,7 @@ impl Renderer {
         // transiently per draw - draw immediately per row instead)
         let _ = &mut rows;
         let mut draw_row = |txt: &str, x: i32, y: i32, bw: i32| {
-            self.draw_field_b(fb, x as f32, y as f32, 11.0, BLACK, txt, 2, bw, None);
+            self.draw_field_b(fb, x as f32, y as f32 - 1.0, 11.0, BLACK, txt, 2, bw, None);
             // 1344-1362 font1205 bold
         };
         scratch.clear();
@@ -2046,8 +2046,8 @@ impl Renderer {
         // spleft 1240 rel1331 (34,185) => abs (66,237)
         self.draw_field(
             fb,
-            66.0,
-            237.0,
+            65.0,
+            235.0,
             14.0,
             BLACK,
             &format!("Skill points: {}", as_i(sim.save.skillpoints)),
@@ -2157,7 +2157,7 @@ impl Renderer {
             } else {
                 ("Click to add 5 points to a skill", [255, 255, 255])
             };
-            self.draw_field(fb, 28.0, 273.0, 14.0, col, txt, 0, 188, None);
+            self.draw_field(fb, 28.0, 272.0, 13.0, col, txt, 0, 188, None);
         }
     }
 
@@ -2442,7 +2442,7 @@ impl Renderer {
                 self.draw_field(
                     fb,
                     192.0,
-                    row_y + 9.85,
+                    row_y + 7.85,
                     16.0,
                     BLACK,
                     w.name,
@@ -2464,33 +2464,33 @@ impl Renderer {
                 self.draw_field(
                     fb,
                     454.0,
-                    row_y + 9.8,
+                    row_y + 7.8,
                     16.0,
                     [255, 0, 0],
                     "You have this bow.",
                     0,
                     177,
                     Some(WHITE),
-                ); // 1465 rel-place +9.8 (cont651)
+                ); // 1465 rel-place +7.8 (Flash Projector baseline-matched)
             } else if locked {
                 let need = (w.req_s - s.totalscore) as i64;
                 self.draw_field(
                     fb,
                     193.0,
-                    row_y + 9.8,
+                    row_y + 6.8,
                     16.0,
                     BLACK,
                     &format!("- {} more points required -", need),
                     1,
                     376,
                     Some(WHITE),
-                ); // 1466 rel-place +9.8 (cont651)
+                ); // 1466 rel-place +6.8 (Flash Projector baseline-matched)
             } else {
                 let cost = sim.bow_cost(bid).unwrap_or(0.0);
                 self.draw_field(
                     fb,
                     192.0,
-                    row_y + 9.85,
+                    row_y + 7.85,
                     16.0,
                     BLACK,
                     w.name,
@@ -2626,7 +2626,7 @@ impl Renderer {
             fb,
             FontSlot::Regular,
             431.8,
-            20.0,
+            24.0,
             22.0,
             BLACK,
             "CURIOSITY SHOP",
@@ -2657,7 +2657,7 @@ impl Renderer {
             fb,
             FontSlot::Regular,
             364.0,
-            165.0,
+            168.0,
             16.0,
             BLACK,
             "Stat Sheet",
@@ -2666,8 +2666,8 @@ impl Renderer {
         self.draw_layout_line(
             fb,
             FontSlot::Regular,
-            526.0,
-            157.0,
+            525.0,
+            163.0,
             25.0,
             BLACK,
             "1234",
@@ -2858,6 +2858,16 @@ impl Renderer {
                 "99,999,999"
             };
             self.draw_field(fb, 454.0, 202.0, 25.0, BLACK, asc_cost, 2, 128, Some(WHITE)); // 1564 textw128
+            self.draw_layout_line(
+                fb,
+                FontSlot::Regular,
+                508.1,
+                228.0,
+                10.0,
+                BLACK,
+                "(non-refundable)",
+                1.0,
+            ); // 1567 inside 1568 @(491.1,199.6) + (-43,26.35) + xOffset 60
             Self::draw_disc(fb, 592.1, 199.6, [0, 0, 0]); // btn1565 disc (cont680)
             Self::zone(
                 zones,
@@ -3218,7 +3228,7 @@ impl Renderer {
             fb,
             FontSlot::Regular,
             46.85,
-            10.9,
+            14.9,
             27.0,
             BLACK,
             "Key Config",
@@ -4717,7 +4727,7 @@ impl Renderer {
         self.draw_field(
             fb,
             11.0,
-            33.0,
+            28.0,
             54.0,
             BLACK,
             &apply_commas(s.alltotalpoints),
@@ -4728,7 +4738,7 @@ impl Renderer {
         self.draw_field(
             fb,
             11.0,
-            123.0,
+            121.0,
             25.0,
             [255, 102, 0],
             &apply_commas(s.alltotaldamage),
@@ -4739,7 +4749,7 @@ impl Renderer {
         self.draw_field(
             fb,
             36.0,
-            181.0,
+            178.0,
             40.0,
             [255, 0, 0],
             &apply_commas(s.alltotalkills),
@@ -4750,7 +4760,7 @@ impl Renderer {
         self.draw_field(
             fb,
             61.5,
-            255.3,
+            252.3,
             30.0,
             [0, 0, 255],
             &apply_commas(s.alltotalcrits),
@@ -4761,7 +4771,7 @@ impl Renderer {
         self.draw_field(
             fb,
             252.0,
-            123.0,
+            120.0,
             40.0,
             [102, 0, 102],
             &apply_commas(s.alltotalmissions),
@@ -4772,7 +4782,7 @@ impl Renderer {
         self.draw_field(
             fb,
             280.05,
-            192.9,
+            190.9,
             32.0,
             [0, 102, 0],
             &apply_commas(s.alltotalwins),
@@ -4783,7 +4793,7 @@ impl Renderer {
         self.draw_field(
             fb,
             252.0,
-            255.0,
+            251.0,
             30.0,
             [102, 51, 0],
             &apply_commas(s.alltotalarrows),
@@ -4794,7 +4804,7 @@ impl Renderer {
         self.draw_field(
             fb,
             454.0,
-            136.0,
+            133.5,
             28.0,
             [255, 0, 51],
             &apply_commas(s.alltotallosses),
@@ -4805,7 +4815,7 @@ impl Renderer {
         self.draw_field(
             fb,
             520.0,
-            198.0,
+            195.5,
             28.0,
             [204, 153, 51],
             &apply_commas(s.alltotalquits),
@@ -4995,14 +5005,14 @@ impl Renderer {
         self.draw_field_b(
             fb,
             19.4,
-            273.3,
+            270.3,
             20.0,
             [255, 204, 0],
             &format!("You've earned {} of 83 badges so far.", earned),
             1,
             451,
             None,
-        ); // 1606 (cont470; was "out of")
+        ); // 1606 (cont470; Flash Projector baseline-matched)
            // scrollsphere: script positions _y = 54 + offset*118/badgepages (1603 sprite, page_txt inside).
         let pages = sim.badge_pages().max(1) as f32;
         let sy = 54.0 + off as f32 * 118.0 / pages;
@@ -5629,15 +5639,15 @@ impl Renderer {
            // depth 9: point_txt (1408)
         self.draw_field(
             fb,
-            9.0,
-            31.45,
+            8.0,
+            29.45,
             15.0,
             BLACK,
             &format!("Points: {}", apply_commas(sim.fakepoints.round())),
             0,
             250,
             None,
-        ); // 1408 place abs (8,31.45) fh15 (+left gutter)
+        ); // 1408 place abs (8,31.45) fh15 (Flash Projector baseline-matched)
            // depth 12: shotpow_txt (1409)
         if sim.bowpower > 0.0 && sim.bowpower <= s.bowwindmax {
             // SWF text retains 100% at cap (cont604)
@@ -5705,15 +5715,15 @@ impl Renderer {
         // depth 20: kill_txt (1416)
         self.draw_field(
             fb,
-            250.5,
-            35.6,
+            249.5,
+            32.6,
             16.0,
             BLACK,
             &format!("{}", as_i(sim.killcount.max(0.0))),
             0,
             100,
             None,
-        ); // 1416 edit field abs (249.85,35.1) fh16 (+left/top gutter)
+        ); // 1416 edit field (Flash Projector baseline-matched)
            // depths 21, 23, 25: mnow, mend, mstart (DefineShape 1417)
         swf_vectors::draw_fill_transformed(
             fb,
@@ -5761,14 +5771,14 @@ impl Renderer {
         self.draw_field(
             fb,
             159.3,
-            64.8,
+            62.8,
             12.0,
             [255, 255, 255],
             &format!("{}/{}", as_i(sim.mpout), as_i(s.mp)),
             1,
             75,
             None,
-        ); // 1422 abs (159.3,64.8)
+        ); // 1422 abs (159.3,62.8) (Flash Projector baseline-matched)
            // depth 33: hpbar_mc (1429)
         if sim.bossfight {
             if let Some((hp, maxhp)) = sim.boss_hp() {
@@ -5793,18 +5803,18 @@ impl Renderer {
                 self.draw_field_b(
                     fb,
                     382.7,
-                    6.5,
+                    3.5,
                     13.44,
                     [255, 255, 255],
                     &format!("{}/{}", hp_txt, hs_core::save::fmt_as2(maxhp)),
                     1,
                     206,
                     None,
-                ); // 1426 fh18*0.74655=13.44, textw275.5*.7466=205.7
+                ); // 1426 fh18*0.74655=13.44, textw275.5*.7466=205.7 (Flash Projector baseline-matched)
                 self.draw_field_b(
                     fb,
-                    426.3,
-                    25.85,
+                    429.3,
+                    22.85,
                     13.44,
                     BLACK,
                     sim.spawna.boss,
@@ -5812,7 +5822,7 @@ impl Renderer {
                     206,
                     None,
                 );
-                // 1427 fh18*0.74655=13.44, right gutter puts edge at 632.3
+                // 1427 fh18*0.74655=13.44 (Flash Projector baseline-matched)
             }
         }
         // depth 40: arrowcounter2_txt (1430)
@@ -5843,17 +5853,17 @@ impl Renderer {
         fb.fill_rect_cov(6.0, 4.0, efillw, 18.3, [0, 255, 0, 255]); // fill sprite over bg (depth order); CXFORM green-add -> (0,255,0)
         self.draw_field(
             fb,
-            22.55,
-            5.74,
+            24.55,
+            4.74,
             13.94,
             BLACK,
             &format!("{}/{}", as_i(s.exptotal), as_i(s.exptnl)),
             1,
             223,
             None,
-        ); // 1434 fh16*0.871338=13.94, scaled box w223 (cont654/660)
+        ); // 1434 fh16*0.871338=13.94, scaled box w223 (Flash Projector baseline-matched)
            // depth 49: level_txt (1437)
-        self.draw_text_bold(fb, 8, 6, 18.0, BLACK, &format!("LV.{}", as_i(s.level))); // 1437 edit field abs place (7,4.4) fh18 (+top gutter)
+        self.draw_text_bold(fb, 8, 2, 18.0, BLACK, &format!("LV.{}", as_i(s.level))); // 1437 edit field (Flash Projector baseline-matched)
                                                                                       // depths 50, 51: curcombo_txt (1438) & ccc_mc (1441)
         if !sim.combo_display.is_empty() {
             self.draw_text_bold(fb, 18, 169, 12.0, BLACK, &sim.combo_display); // 1438 bounds Xmin130 => text-left abs 18; edit baseline placeY(168)+fh12 => draw y169 (cont681; was 167)
