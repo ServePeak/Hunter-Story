@@ -1026,6 +1026,90 @@ def twip_to_px(x, y):
     return (x / 20.0, y / 20.0)
 
 
+def apply_matrix_xform(m):
+    a, b, c, d, tx, ty = m
+
+    def _xf(x, y):
+        px = x / 20.0
+        py = y / 20.0
+        return (a * px + b * py + tx, c * px + d * py + ty)
+
+    return _xf
+
+
+def extract_solid_layers(shape_tag, sid, xform=twip_to_px):
+    """Extract exact SWF solid-fill layers in paint order as [(rgba, ops), ...]."""
+    result = []
+    for li, (lf, _ll, fe, le) in enumerate(parse_swf_shape(shape_tag, sid)):
+        assert not le, f"Unexpected stroke edges in solid-only shape {sid} layer {li}"
+        for fi, eds in sorted(fe.items()):
+            entry = lf[fi - 1]
+            assert entry is not None and entry[0] == "solid", (
+                f"Expected solid fill in shape {sid} layer {li} fill {fi}, got {entry}"
+            )
+            loops = stitch_closed(eds, label=f"{sid}:L{li}:f{fi}")
+            ops = loops_to_ops(loops, xform)
+            if ops:
+                result.append((entry[1], ops))
+    return result
+
+
+def get_sprite_frame_placements(sprite_tag, target_frame):
+    """Return [(depth, cid, matrix), ...] active at 1-indexed `target_frame`."""
+    frame = 1
+    active = {}
+    for st in sprite_tag.findall("subTags/item"):
+        tp = st.attrib.get("type")
+        if tp == "ShowFrameTag":
+            if frame == target_frame:
+                return [(d, active[d][0], active[d][1]) for d in sorted(active)]
+            frame += 1
+        elif tp in ("PlaceObject2Tag", "PlaceObject3Tag"):
+            d = int(st.attrib["depth"])
+            cid = st.attrib.get("characterId")
+            m_el = st.find("matrix")
+            mat = parse_matrix(m_el) if m_el is not None else None
+            if st.attrib.get("placeFlagHasCharacter") == "true" and cid:
+                prev_m = active[d][1] if d in active else (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                active[d] = (cid, mat if mat is not None else prev_m)
+            elif d in active:
+                pcid, pmat = active[d]
+                active[d] = (pcid, mat if mat is not None else pmat)
+        elif tp in ("RemoveObject2Tag", "RemoveObjectTag"):
+            active.pop(int(st.attrib["depth"]), None)
+    raise RuntimeError(f"Frame {target_frame} not found in sprite {sprite_tag.attrib.get('spriteId')}")
+
+
+def collect_sprite_matrices(sprites, shapes, spid, frame_idx, arm_frame=1, parent_m=(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)):
+    """Flatten child shape placements in depth order as [(shape_id, affine_matrix), ...]."""
+    out = []
+    for _d, cid, mat in get_sprite_frame_placements(sprites[spid], frame_idx):
+        m = mul_matrix(parent_m, mat)
+        if cid in shapes:
+            out.append((cid, m))
+        elif cid in sprites:
+            cf = arm_frame if cid == "256" else 1
+            out.extend(collect_sprite_matrices(sprites, shapes, cid, cf, arm_frame=arm_frame, parent_m=m))
+    return out
+
+
+def fmt_mat6(m):
+    return "[" + ", ".join(f"{float(v):.6f}" for v in m) + "]"
+
+
+def write_solid_layers(out, name, layers):
+    for lidx, (_rgba, ops) in enumerate(layers):
+        write_ops_const(out, f"{name}_L{lidx}_OPS", ops)
+    out.append(f"const {name}: &[SolidLayer] = &[")
+    for lidx, (rgba, _ops) in enumerate(layers):
+        out.append(
+            f"    SolidLayer {{ color: [{rgba[0]}, {rgba[1]}, {rgba[2]}, {rgba[3]}], "
+            f"ops: {name}_L{lidx}_OPS }},"
+        )
+    out.append("];")
+    out.append("")
+
+
 def main():
     tree = ET.parse(XML_PATH)
     tags = tree.getroot().find("tags")
@@ -1314,6 +1398,12 @@ def main():
         "    pub ops: &'static [PathOp],",
         "}",
         "",
+        "",
+        "/// A single solid-fill vector layer in paint order.",
+        "pub struct SolidLayer {",
+        "    pub color: [u8; 4],",
+        "    pub ops: &'static [PathOp],",
+        "}",
         "",
         "/// One placed Century Gothic glyph in stage coordinates.",
         "#[derive(Clone, Copy)]",
@@ -1807,6 +1897,170 @@ def main():
     s1303_outer_loop = [max(s1303_bg_loops, key=loop_bbox_area)]
     write_ops_const(out, "SKILL_25_ORIG_BG_OPS", loops_to_ops(s1303_outer_loop, twip_to_px))
     write_ops_const(out, "SKILL_25_ORIG_TRI_OPS", loops_to_ops(s1303_tri_loops, twip_to_px))
+
+    # 10. Mission 90 ("The Return of Zakum") Flash-drawn vector sprites:
+    #     - Hunter special form (`DefineSprite 1406` frame 12 -> `1405` f1 -> `1401` + `1403`)
+    #     - GM (`DefineSprite 1151` frames 1..2 -> `1149`, `1150`)
+    #     - True Zakum (`DefineSprite 261` frames 1..2 -> 8x `255` arms + `259` body)
+    m_flip = (-1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    p1406_f12 = get_sprite_frame_placements(sprites["1406"], 12)
+    m_1405 = next((m for _d, c, m in p1406_f12 if c == "1405"), None)
+    assert m_1405 is not None, "Missing sprite 1405 in 1406 frame 12"
+    p1405_f1 = get_sprite_frame_placements(sprites["1405"], 1)
+    m_1402 = next((m for _d, c, m in p1405_f1 if c == "1402"), None)
+    m_1404 = next((m for _d, c, m in p1405_f1 if c == "1404"), None)
+    assert m_1402 is not None and m_1404 is not None, "Missing 1402/1404 in 1405 frame 1"
+    m_1401 = mul_matrix(mul_matrix(m_flip, m_1405), m_1402)
+    m_1403 = mul_matrix(mul_matrix(m_flip, m_1405), m_1404)
+    hunter_m90_layers = (
+        extract_solid_layers(shapes["1401"], "1401", xform=apply_matrix_xform(m_1401))
+        + extract_solid_layers(shapes["1403"], "1403", xform=apply_matrix_xform(m_1403))
+    )
+    write_solid_layers(out, "HUNTER_M90_LAYERS", hunter_m90_layers)
+
+    gm_f0_layers = extract_solid_layers(shapes["1149"], "1149")
+    gm_f1_layers = extract_solid_layers(shapes["1150"], "1150")
+    write_solid_layers(out, "GM_F0_LAYERS", gm_f0_layers)
+    write_solid_layers(out, "GM_F1_LAYERS", gm_f1_layers)
+
+    tz_arm_layers = extract_solid_layers(shapes["255"], "255")
+    tz_body_layers = extract_solid_layers(shapes["259"], "259")
+    write_solid_layers(out, "TRUEZAKUM_ARM_LAYERS", tz_arm_layers)
+    write_solid_layers(out, "TRUEZAKUM_BODY_LAYERS", tz_body_layers)
+
+    for fi in (0, 1):
+        parts = collect_sprite_matrices(sprites, shapes, "261", fi + 1, arm_frame=fi + 1)
+        arm_mats = [m for cid, m in parts if cid == "255"]
+        body_mats = [m for cid, m in parts if cid == "259"]
+        assert len(parts) == 9 and len(arm_mats) == 8 and len(body_mats) == 1, (
+            f"Unexpected truezakum frame {fi + 1} parts: {[c for c, _m in parts]}"
+        )
+        assert parts[-1][0] == "259", "truezakum body shape 259 must paint after arms"
+        out.append(f"const TRUEZAKUM_F{fi}_ARMS: [[f32; 6]; 8] = [")
+        for am in arm_mats:
+            out.append(f"    {fmt_mat6(am)},")
+        out.append("];")
+        out.append(f"const TRUEZAKUM_F{fi}_BODY: [f32; 6] = {fmt_mat6(body_mats[0])};")
+        out.append("")
+
+    out.extend([
+        "fn transform_ops_affine(ops: &[PathOp], m: [f32; 6], out: &mut Vec<PathOp>) {",
+        "    let [a, b, c, d, tx, ty] = m;",
+        "    for op in ops {",
+        "        out.push(match *op {",
+        "            MoveTo(x, y) => MoveTo(a * x + b * y + tx, c * x + d * y + ty),",
+        "            LineTo(x, y) => LineTo(a * x + b * y + tx, c * x + d * y + ty),",
+        "            QuadTo(cx, cy, ax, ay) => QuadTo(",
+        "                a * cx + b * cy + tx,",
+        "                c * cx + d * cy + ty,",
+        "                a * ax + b * ay + tx,",
+        "                c * ax + d * ay + ty,",
+        "            ),",
+        "            Close => Close,",
+        "        });",
+        "    }",
+        "}",
+        "",
+        "fn apply_layer_tint(",
+        "    color: [u8; 4],",
+        "    tint: Option<([i32; 3], [i32; 3], i32)>,",
+        "    alpha: f32,",
+        ") -> [u8; 4] {",
+        "    let (r, g, b, a_base) = match tint {",
+        "        Some((mult, add, am)) => (",
+        "            ((color[0] as i32 * mult[0]) / 256 + add[0]).clamp(0, 255) as u8,",
+        "            ((color[1] as i32 * mult[1]) / 256 + add[1]).clamp(0, 255) as u8,",
+        "            ((color[2] as i32 * mult[2]) / 256 + add[2]).clamp(0, 255) as u8,",
+        "            ((color[3] as i32 * am) / 256).clamp(0, 255),",
+        "        ),",
+        "        None => (color[0], color[1], color[2], color[3] as i32),",
+        "    };",
+        "    let a = ((a_base as f32) * alpha.clamp(0.0, 1.0))",
+        "        .round()",
+        "        .clamp(0.0, 255.0) as u8;",
+        "    [r, g, b, a]",
+        "}",
+        "",
+        "fn draw_solid_layers_affine(",
+        "    fb: &mut Framebuffer,",
+        "    layers: &[SolidLayer],",
+        "    m: [f32; 6],",
+        "    tint: Option<([i32; 3], [i32; 3], i32)>,",
+        "    alpha: f32,",
+        ") {",
+        "    let mut buf = Vec::new();",
+        "    for layer in layers {",
+        "        let col = apply_layer_tint(layer.color, tint, alpha);",
+        "        if col[3] == 0 {",
+        "            continue;",
+        "        }",
+        "        buf.clear();",
+        "        transform_ops_affine(layer.ops, m, &mut buf);",
+        "        fb.fill_path(&buf, col);",
+        "    }",
+        "}",
+        "",
+        "/// Draw the Mission 90 special hunter form (`DefineSprite 1406` frame 12) at stage `(ox, oy)`.",
+        "pub fn draw_hunter_mission90(fb: &mut Framebuffer, ox: f32, oy: f32) {",
+        "    draw_solid_layers_affine(fb, HUNTER_M90_LAYERS, [1.0, 0.0, 0.0, 1.0, ox, oy], None, 1.0);",
+        "}",
+        "",
+        "/// Draw a vectorized Mission 90 monster (`\"gm\"` or `\"truezakum\"`).",
+        "/// Returns `false` for all other monster links.",
+        "#[allow(clippy::too_many_arguments)]",
+        "pub fn draw_vector_monster(",
+        "    fb: &mut Framebuffer,",
+        "    link: &str,",
+        "    fidx: usize,",
+        "    ox: f32,",
+        "    oy: f32,",
+        "    sc: f32,",
+        "    tint: Option<([i32; 3], [i32; 3], i32)>,",
+        "    alpha: f32,",
+        ") -> bool {",
+        "    if sc == 0.0 {",
+        "        return true;",
+        "    }",
+        "    match link {",
+        "        \"gm\" => {",
+        "            let layers = if fidx == 0 {",
+        "                GM_F0_LAYERS",
+        "            } else {",
+        "                GM_F1_LAYERS",
+        "            };",
+        "            draw_solid_layers_affine(fb, layers, [sc, 0.0, 0.0, sc, ox, oy], tint, alpha);",
+        "            true",
+        "        }",
+        "        \"truezakum\" => {",
+        "            let (arms, body) = if fidx == 0 {",
+        "                (&TRUEZAKUM_F0_ARMS, TRUEZAKUM_F0_BODY)",
+        "            } else {",
+        "                (&TRUEZAKUM_F1_ARMS, TRUEZAKUM_F1_BODY)",
+        "            };",
+        "            for &[a, b, c, d, tx, ty] in arms {",
+        "                draw_solid_layers_affine(",
+        "                    fb,",
+        "                    TRUEZAKUM_ARM_LAYERS,",
+        "                    [sc * a, sc * b, sc * c, sc * d, ox + sc * tx, oy + sc * ty],",
+        "                    tint,",
+        "                    alpha,",
+        "                );",
+        "            }",
+        "            let [a, b, c, d, tx, ty] = body;",
+        "            draw_solid_layers_affine(",
+        "                fb,",
+        "                TRUEZAKUM_BODY_LAYERS,",
+        "                [sc * a, sc * b, sc * c, sc * d, ox + sc * tx, oy + sc * ty],",
+        "                tint,",
+        "                alpha,",
+        "            );",
+        "            true",
+        "        }",
+        "        _ => false,",
+        "    }",
+        "}",
+        "",
+    ])
 
     out.extend([
         "/// Draw the badge shield icon (`use_new` selects uncompressed `badges.png` vs SWF `1592`).",

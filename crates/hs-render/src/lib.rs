@@ -5604,25 +5604,39 @@ impl Renderer {
         for m in &sim.monsters {
             let alpha = (m.alpha / 100.0).clamp(0.0, 1.0) as f32;
             let fidx = (m.anim_frame.saturating_sub(1)).min(1);
+            let sc = if m.bossres.is_some() {
+                m.scale.max(0.2) as f32
+            } else {
+                1.0
+            };
+            // spawn/elite tint via monster clip frame CXFORM (1378 f2..f6; elite -> f5 mult64)
+            let tint: Option<([i32; 3], [i32; 3], i32)> = if m.elite {
+                Some(([64, 64, 64], [0, 0, 0], 256))
+            } else {
+                match m.fx {
+                    2 => Some(([128, 128, 128], [0, 128, 0], 256)),
+                    3 => Some(([102, 102, 102], [153, 0, 0], 256)),
+                    4 => Some(([256, 256, 256], [0, 0, 0], 128)),
+                    5 => Some(([64, 64, 64], [0, 0, 0], 256)),
+                    6 => Some(([256, 0, 256], [255, -255, 0], 125)),
+                    _ => None,
+                }
+            };
+            if sim.is_vector_quality()
+                && swf_vectors::draw_vector_monster(
+                    fb,
+                    m.link,
+                    fidx,
+                    m.x as f32 + 1.0,
+                    m.y as f32 - 1.0,
+                    sc,
+                    tint,
+                    alpha,
+                )
+            {
+                continue;
+            }
             if let Some(r) = pack.rect(m.link, fidx) {
-                let sc = if m.bossres.is_some() {
-                    m.scale.max(0.2) as f32
-                } else {
-                    1.0
-                };
-                // spawn/elite tint via monster clip frame CXFORM (1378 f2..f6; elite -> f5 mult64)
-                let tint: Option<([i32; 3], [i32; 3], i32)> = if m.elite {
-                    Some(([64, 64, 64], [0, 0, 0], 256))
-                } else {
-                    match m.fx {
-                        2 => Some(([128, 128, 128], [0, 128, 0], 256)),
-                        3 => Some(([102, 102, 102], [153, 0, 0], 256)),
-                        4 => Some(([256, 256, 256], [0, 0, 0], 128)),
-                        5 => Some(([64, 64, 64], [0, 0, 0], 256)),
-                        6 => Some(([256, 0, 256], [255, -255, 0], 125)),
-                        _ => None,
-                    }
-                };
                 match tint {
                     Some((mult, add, am)) => fb.blit_cxform_scaled(
                         pack,
@@ -5695,7 +5709,11 @@ impl Renderer {
         // hunter 1406 load: frame1 +1 per level>=20,30,...,110 (11 frames); missionid==90 -> frame12.
         // (X1 has no special frame - it enters at level>=160 so level-based frame 11 applies.)
         let hf = Self::hunter_frame(s);
-        self.blit(fb, pack, "hunter", hf, 53.0, 193.0, 1.0, true, 1.0); // 1406 abs (53,193) = rel(52,194)+root(1,-1) (cont654)
+        if hf == 11 && sim.is_vector_quality() {
+            swf_vectors::draw_hunter_mission90(fb, 53.0, 193.0);
+        } else {
+            self.blit(fb, pack, "hunter", hf, 53.0, 193.0, 1.0, true, 1.0); // 1406 abs (53,193) = rel(52,194)+root(1,-1) (cont654)
+        }
         let hcol: [u8; 3] = if sim.hit_testing {
             BLACK
         } else {
@@ -9578,6 +9596,318 @@ mod tests {
         assert!(
             !has_yellow_tag,
             "unknown local date must not produce a LATEST SAVE border/tag"
+        );
+    }
+
+    #[test]
+    fn mission90_sprites_vectorized_only_in_new_quality() {
+        use crate::vector::DrawCmd;
+        use hs_core::entities::Monster;
+
+        fn mk_monster(
+            id: u64,
+            link: &'static str,
+            x: f64,
+            y: f64,
+            anim_frame: usize,
+            scale: f64,
+            boss: bool,
+            elite: bool,
+            alpha: f64,
+        ) -> Monster {
+            Monster {
+                id,
+                slot: 0,
+                x,
+                y,
+                hp: 1000.0,
+                hpx: 1000.0,
+                kb: 0.0,
+                xvel: 0.0,
+                xvela: 0.0,
+                xp: 0.0,
+                fx: 1,
+                link,
+                hurt: 0,
+                recoil: 0,
+                kbdist: 0.0,
+                kbdistp: 0.0,
+                kbdx: 0.0,
+                bossres: if boss { Some(1) } else { None },
+                elite,
+                alpha,
+                scale,
+                anim_frame,
+                snail_frozen: false,
+                dims_w: 0.0,
+                dims_h: 0.0,
+                dims_ox: 0.0,
+                dims_oy: 0.0,
+                mask_idx: None,
+                mask_frames: None,
+            }
+        }
+
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut sim = Sim::new(hs_core::Save::default());
+        sim.save.missionid = "90".into();
+        sim.save.quality = hs_core::save::QUAL_NEW;
+        sim.phase = Phase::Combat;
+        assert_eq!(Renderer::hunter_frame(&sim.save), 11);
+        sim.monsters = vec![
+            mk_monster(1, "truezakum", 520.0, 240.0, 1, 0.5, true, false, 100.0),
+            mk_monster(2, "truezakum", 380.0, 240.0, 2, 0.5, true, false, 100.0),
+            mk_monster(3, "gm", 180.0, 240.0, 1, 1.0, false, false, 100.0),
+            mk_monster(4, "gm", 250.0, 240.0, 2, 1.0, false, true, 50.0),
+        ];
+
+        assert!(sim.is_vector_quality());
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        let _ = r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+        let new_cmds = fb.take_commands().expect("recorded commands");
+        let new_fills = new_cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::FillPath { .. }))
+            .count();
+        let new_atlas_imgs: Vec<_> = new_cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::Image { .. }))
+            .collect();
+        assert!(
+            new_atlas_imgs.is_empty(),
+            "Mission 90 New quality must not emit raster DrawCmd::Image for hunter/gm/truezakum, got: {new_atlas_imgs:?}"
+        );
+
+        sim.save.quality = hs_core::save::QUAL_ORIGINAL;
+        assert!(!sim.is_vector_quality());
+        let mut fb_orig = Framebuffer::new();
+        fb_orig.start_recording();
+        let _ = r.render(&sim, &pack, Panel::Menu, 0, &mut fb_orig);
+        let orig_cmds = fb_orig.take_commands().expect("recorded commands");
+        let orig_fills = orig_cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::FillPath { .. }))
+            .count();
+        let orig_atlas_imgs = orig_cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::Image { .. }))
+            .count();
+        assert_eq!(
+            orig_atlas_imgs, 5,
+            "Mission 90 Original quality must blit hunter[11] + 4 monsters via DrawCmd::Image"
+        );
+        assert!(
+            new_fills > orig_fills + 40,
+            "expected substantially more FillPath cmds in New ({new_fills}) vs Original ({orig_fills})"
+        );
+    }
+
+    #[test]
+    fn mission90_vectors_match_original_silhouettes_and_colors() {
+        let pack = AssetPack::load();
+        let white_bg = |fb: &mut Framebuffer| {
+            fb.fill_rect(0, 0, 640, 300, [255, 255, 255, 255]);
+        };
+        let is_fg = |px: &[u8]| px[0] < 248 || px[1] < 248 || px[2] < 248;
+
+        let check_case = |label: &str,
+                          draw_orig: &dyn Fn(&mut Framebuffer),
+                          draw_vec: &dyn Fn(&mut Framebuffer),
+                          min_iou: f64,
+                          max_mean_rgb_err: f64,
+                          palette: &[[u8; 3]]| {
+            let mut a = Framebuffer::new();
+            let mut b = Framebuffer::new();
+            white_bg(&mut a);
+            white_bg(&mut b);
+            draw_orig(&mut a);
+            draw_vec(&mut b);
+
+            let mut inter = 0u64;
+            let mut union = 0u64;
+            let mut rgb_err_sum = 0.0f64;
+            let mut rgb_err_cnt = 0u64;
+            let (w, h) = (a.w as usize, a.h as usize);
+            let fg_at = |fb: &Framebuffer, x: usize, y: usize| -> bool {
+                let i = (y * w + x) * 4;
+                is_fg(&fb.pixels[i..i + 4])
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    let fa = is_fg(&a.pixels[i..i + 4]);
+                    let fb_ = is_fg(&b.pixels[i..i + 4]);
+                    if fa || fb_ {
+                        union += 1;
+                    }
+                    if fa && fb_ {
+                        inter += 1;
+                        // Measure interior color error (skip 1px AA silhouette/boundaries)
+                        let interior = x > 0
+                            && y > 0
+                            && x + 1 < w
+                            && y + 1 < h
+                            && fg_at(&a, x - 1, y)
+                            && fg_at(&a, x + 1, y)
+                            && fg_at(&a, x, y - 1)
+                            && fg_at(&a, x, y + 1)
+                            && fg_at(&b, x - 1, y)
+                            && fg_at(&b, x + 1, y)
+                            && fg_at(&b, x, y - 1)
+                            && fg_at(&b, x, y + 1);
+                        if interior {
+                            let dr = (a.pixels[i] as f64 - b.pixels[i] as f64).abs();
+                            let dg = (a.pixels[i + 1] as f64 - b.pixels[i + 1] as f64).abs();
+                            let db = (a.pixels[i + 2] as f64 - b.pixels[i + 2] as f64).abs();
+                            rgb_err_sum += (dr + dg + db) / 3.0;
+                            rgb_err_cnt += 1;
+                        }
+                    }
+                }
+            }
+            let iou = if union > 0 {
+                inter as f64 / union as f64
+            } else {
+                0.0
+            };
+            let mean_err = if rgb_err_cnt > 0 {
+                rgb_err_sum / rgb_err_cnt as f64
+            } else {
+                999.0
+            };
+            assert!(
+                iou >= min_iou,
+                "{label}: IoU {iou:.4} < {min_iou} (inter={inter}, union={union})"
+            );
+            assert!(
+                mean_err <= max_mean_rgb_err,
+                "{label}: mean interior RGB error {mean_err:.2} > {max_mean_rgb_err}"
+            );
+            for &[cr, cg, cb] in palette {
+                let hits = b
+                    .pixels
+                    .chunks_exact(4)
+                    .filter(|px| {
+                        (px[0] as i32 - cr as i32).abs() <= 12
+                            && (px[1] as i32 - cg as i32).abs() <= 12
+                            && (px[2] as i32 - cb as i32).abs() <= 12
+                    })
+                    .count();
+                assert!(
+                    hits > 0,
+                    "{label}: vectorized render missing palette color [{cr}, {cg}, {cb}]"
+                );
+            }
+        };
+
+        // Hunter frame 11 (Mission 90)
+        check_case(
+            "hunter[11]",
+            &|fb| {
+                let r = pack.rect("hunter", 11).unwrap();
+                fb.blit_at(&pack, r, 53.0, 193.0, 1.0, true, 1.0);
+            },
+            &|fb| swf_vectors::draw_hunter_mission90(fb, 53.0, 193.0),
+            0.88,
+            18.0,
+            &[[0, 0, 0], [255, 204, 102], [102, 51, 0], [0, 255, 255]],
+        );
+
+        // GM frame 0 & frame 1
+        check_case(
+            "gm[0]",
+            &|fb| {
+                let r = pack.rect("gm", 0).unwrap();
+                fb.blit_at(&pack, r, 200.0, 230.0, 1.0, false, 1.0);
+            },
+            &|fb| {
+                assert!(swf_vectors::draw_vector_monster(
+                    fb, "gm", 0, 200.0, 230.0, 1.0, None, 1.0
+                ));
+            },
+            0.90,
+            15.0,
+            &[[0, 0, 0], [0, 0, 255], [255, 0, 0], [255, 204, 153]],
+        );
+        check_case(
+            "gm[1]",
+            &|fb| {
+                let r = pack.rect("gm", 1).unwrap();
+                fb.blit_at(&pack, r, 200.0, 230.0, 1.0, false, 1.0);
+            },
+            &|fb| {
+                assert!(swf_vectors::draw_vector_monster(
+                    fb, "gm", 1, 200.0, 230.0, 1.0, None, 1.0
+                ));
+            },
+            0.88,
+            20.0,
+            &[
+                [0, 0, 0],
+                [255, 204, 153],
+                [0, 0, 255],
+                [255, 0, 0],
+                [102, 102, 102],
+                [0, 255, 0],
+            ],
+        );
+
+        // True Zakum frame 0 & frame 1 (scaled 0.5 to fit full body + arms in 640x300)
+        let tz_palette = [
+            [255, 153, 0],
+            [102, 51, 0],
+            [140, 70, 0],
+            [255, 204, 0],
+            [255, 255, 0],
+            [100, 86, 53],
+            [159, 137, 85],
+            [102, 102, 0],
+        ];
+        check_case(
+            "truezakum[0]",
+            &|fb| {
+                let r = pack.rect("truezakum", 0).unwrap();
+                fb.blit_at(&pack, r, 350.0, 250.0, 0.5, false, 1.0);
+            },
+            &|fb| {
+                assert!(swf_vectors::draw_vector_monster(
+                    fb,
+                    "truezakum",
+                    0,
+                    350.0,
+                    250.0,
+                    0.5,
+                    None,
+                    1.0
+                ));
+            },
+            0.90,
+            15.0,
+            &tz_palette,
+        );
+        check_case(
+            "truezakum[1]",
+            &|fb| {
+                let r = pack.rect("truezakum", 1).unwrap();
+                fb.blit_at(&pack, r, 350.0, 250.0, 0.5, false, 1.0);
+            },
+            &|fb| {
+                assert!(swf_vectors::draw_vector_monster(
+                    fb,
+                    "truezakum",
+                    1,
+                    350.0,
+                    250.0,
+                    0.5,
+                    None,
+                    1.0
+                ));
+            },
+            0.90,
+            15.0,
+            &tz_palette,
         );
     }
 }
