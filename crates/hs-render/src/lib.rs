@@ -1616,11 +1616,15 @@ impl Renderer {
             let unlocked = !locked;
             // NOTE cont303 comment claimed btn1194 persists into frame2; tags prove
             // RemoveObject2 depth4 in 1197 f2 - locked rows have NO button (cont651).
-            // 1197 load assigns levelname color BEFORE frame2 text replacement:
-            // locked/placeholder text retains blue/red (cont621). Ours must too.
+            // 1197 load sets levelname_txt color on Frame 1's EditText 1195 (depth 6),
+            // using AS2 undefined <= 980 == false for empty b/c slots (0.0 in Rust).
+            // Frame 2 replaces depth 6 with fresh EditText 1196 (depth 1, default BLACK).
             let ncol = if m.a.odds == 13370.0 {
                 [0, 0, 255]
-            } else if m.a.odds <= 980.0 || m.b.odds <= 980.0 || m.c.odds <= 980.0 {
+            } else if m.a.odds <= 980.0
+                || (m.b.odds > 0.0 && m.b.odds <= 980.0)
+                || (m.c.odds > 0.0 && m.c.odds <= 980.0)
+            {
                 [255, 0, 0]
             } else {
                 BLACK
@@ -1629,34 +1633,34 @@ impl Renderer {
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 8.0,
+                    row_y as f32 + 10.25,
                     16.0,
                     ncol,
                     m.name,
                     2,
                     192,
                     Some(WHITE),
-                ); // 1195 align1 textw191.9
+                ); // 1195 align1 textw191.9 (placeY 8.25 + 2px TextField top gutter)
             } else if m.is_placeholder() {
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 8.0,
+                    row_y as f32 + 10.25,
                     14.0,
-                    ncol,
+                    BLACK,
                     "(Placeholder for future mission)",
                     1,
                     397,
                     Some(WHITE),
-                ); // 1196 align2 textw396.9
+                ); // 1196 fresh EditText (default BLACK), align2 textw396.9
             } else if mid < 80 {
                 let need = (m.req_gp - s.totalgp).max(0.0) as i64;
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 8.0,
+                    row_y as f32 + 10.25,
                     14.0,
-                    ncol,
+                    BLACK,
                     &format!("{} Grade Points required.", need),
                     1,
                     397,
@@ -1666,9 +1670,9 @@ impl Renderer {
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 8.0,
+                    row_y as f32 + 10.25,
                     14.0,
-                    ncol,
+                    BLACK,
                     "",
                     1,
                     397,
@@ -5625,7 +5629,7 @@ impl Renderer {
            // depth 9: point_txt (1408)
         self.draw_field(
             fb,
-            8.0,
+            9.0,
             31.45,
             15.0,
             BLACK,
@@ -5633,7 +5637,7 @@ impl Renderer {
             0,
             250,
             None,
-        ); // 1408 place abs (8,31.45) fh15 (cont681)
+        ); // 1408 place abs (8,31.45) fh15 (+left gutter)
            // depth 12: shotpow_txt (1409)
         if sim.bowpower > 0.0 && sim.bowpower <= s.bowwindmax {
             // SWF text retains 100% at cap (cont604)
@@ -5701,15 +5705,15 @@ impl Renderer {
         // depth 20: kill_txt (1416)
         self.draw_field(
             fb,
-            249.85,
-            35.1,
+            250.5,
+            35.6,
             16.0,
             BLACK,
             &format!("{}", as_i(sim.killcount.max(0.0))),
             0,
             100,
             None,
-        ); // 1416 edit field abs (249.85,35.1) fh16 (cont681; was draw_text ascent-baseline)
+        ); // 1416 edit field abs (249.85,35.1) fh16 (+left/top gutter)
            // depths 21, 23, 25: mnow, mend, mstart (DefineShape 1417)
         swf_vectors::draw_fill_transformed(
             fb,
@@ -5757,14 +5761,14 @@ impl Renderer {
         self.draw_field(
             fb,
             159.3,
-            64.5,
+            64.8,
             12.0,
             [255, 255, 255],
             &format!("{}/{}", as_i(sim.mpout), as_i(s.mp)),
             1,
             75,
             None,
-        ); // 1422 abs (159.3,64.5) (cont654)
+        ); // 1422 abs (159.3,64.8)
            // depth 33: hpbar_mc (1429)
         if sim.bossfight {
             if let Some((hp, maxhp)) = sim.boss_hp() {
@@ -5788,17 +5792,27 @@ impl Renderer {
                 };
                 self.draw_field_b(
                     fb,
-                    382.0,
-                    7.0,
-                    13.0,
+                    382.7,
+                    6.5,
+                    13.44,
                     [255, 255, 255],
                     &format!("{}/{}", hp_txt, hs_core::save::fmt_as2(maxhp)),
                     1,
                     206,
                     None,
-                ); // 1426 textw275.5*.7466=205.7
-                self.draw_field_b(fb, 427.0, 25.0, 13.0, BLACK, sim.spawna.boss, 2, 206, None);
-                // 1427 textw275.5*.7466=205.7
+                ); // 1426 fh18*0.74655=13.44, textw275.5*.7466=205.7
+                self.draw_field_b(
+                    fb,
+                    426.3,
+                    25.85,
+                    13.44,
+                    BLACK,
+                    sim.spawna.boss,
+                    2,
+                    206,
+                    None,
+                );
+                // 1427 fh18*0.74655=13.44, right gutter puts edge at 632.3
             }
         }
         // depth 40: arrowcounter2_txt (1430)
@@ -5829,17 +5843,17 @@ impl Renderer {
         fb.fill_rect_cov(6.0, 4.0, efillw, 18.3, [0, 255, 0, 255]); // fill sprite over bg (depth order); CXFORM green-add -> (0,255,0)
         self.draw_field(
             fb,
-            22.6,
-            5.7,
-            16.0,
+            22.55,
+            5.74,
+            13.94,
             BLACK,
             &format!("{}/{}", as_i(s.exptotal), as_i(s.exptnl)),
             1,
-            221,
+            223,
             None,
-        ); // 1434 abs box (cont654/660)
+        ); // 1434 fh16*0.871338=13.94, scaled box w223 (cont654/660)
            // depth 49: level_txt (1437)
-        self.draw_text_bold(fb, 8, 5, 18.0, BLACK, &format!("LV.{}", as_i(s.level))); // 1437 edit field abs place (7,4.4) fh18: baseline placeY+fh (cont681; was ascent-baseline 2px high)
+        self.draw_text_bold(fb, 8, 6, 18.0, BLACK, &format!("LV.{}", as_i(s.level))); // 1437 edit field abs place (7,4.4) fh18 (+top gutter)
                                                                                       // depths 50, 51: curcombo_txt (1438) & ccc_mc (1441)
         if !sim.combo_display.is_empty() {
             self.draw_text_bold(fb, 18, 169, 12.0, BLACK, &sim.combo_display); // 1438 bounds Xmin130 => text-left abs 18; edit baseline placeY(168)+fh12 => draw y169 (cont681; was 167)
@@ -10106,5 +10120,38 @@ mod tests {
                 "quality={quality}: hitdebug_txt must not overwrite True Zakum pixels (overwritten={overwritten}, max_diff={max_diff}, sample={sample_diff:?})"
             );
         }
+    }
+
+    #[test]
+    fn mission77_placeholder_renders_black() {
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut sim = Sim::new(hs_core::Save::default());
+        sim.save.totalgp = 10_000.0;
+        let mut fb = Framebuffer::new();
+        // Page 15 (0-indexed) displays missions 76..=80; row 2 (y ~ 72..92) is Mission 77.
+        let _ = r.render(&sim, &pack, Panel::Missions, 15, &mut fb);
+        let mut black_px = 0u32;
+        let mut red_px = 0u32;
+        for y in 72..94usize {
+            for x in 290..530usize {
+                let i = (y * fb.w as usize + x) * 4;
+                let (cr, cg, cb) = (fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]);
+                if cr < 60 && cg < 60 && cb < 60 {
+                    black_px += 1;
+                }
+                if cr > 180 && cg < 80 && cb < 80 {
+                    red_px += 1;
+                }
+            }
+        }
+        assert!(
+            black_px > 100,
+            "expected black placeholder text ink on Mission 77 row, got {black_px}px"
+        );
+        assert_eq!(
+            red_px, 0,
+            "Mission 77 placeholder must render BLACK (EditText 1196), got {red_px} red px"
+        );
     }
 }
