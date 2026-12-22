@@ -5771,8 +5771,8 @@ impl Renderer {
         self.draw_field(
             fb,
             159.3,
-            62.8,
-            12.0,
+            63.8,
+            11.0,
             [255, 255, 255],
             &format!("{}/{}", as_i(sim.mpout), as_i(s.mp)),
             1,
@@ -5803,25 +5803,15 @@ impl Renderer {
                 self.draw_field_b(
                     fb,
                     382.7,
-                    3.5,
-                    13.44,
+                    3.94,
+                    13.0,
                     [255, 255, 255],
                     &format!("{}/{}", hp_txt, hs_core::save::fmt_as2(maxhp)),
                     1,
                     206,
                     None,
                 ); // 1426 fh18*0.74655=13.44, textw275.5*.7466=205.7 (Flash Projector baseline-matched)
-                self.draw_field_b(
-                    fb,
-                    429.3,
-                    22.85,
-                    13.44,
-                    BLACK,
-                    sim.spawna.boss,
-                    2,
-                    206,
-                    None,
-                );
+                self.draw_field_b(fb, 429.3, 23.29, 13.0, BLACK, sim.spawna.boss, 2, 206, None);
                 // 1427 fh18*0.74655=13.44 (Flash Projector baseline-matched)
             }
         }
@@ -5854,8 +5844,8 @@ impl Renderer {
         self.draw_field(
             fb,
             24.55,
-            4.74,
-            13.94,
+            5.68,
+            13.0,
             BLACK,
             &format!("{}/{}", as_i(s.exptotal), as_i(s.exptnl)),
             1,
