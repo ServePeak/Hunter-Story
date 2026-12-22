@@ -237,6 +237,8 @@ pub struct Renderer {
     // detached before drawing so this borrow never overlaps framebuffer writes
     // or glyph-cache borrows.
     layout_scratch: std::cell::RefCell<Vec<PlacedGlyph>>,
+    /// True while drawing Flash device-font (DefineEditText) fields.
+    device_text: std::cell::Cell<bool>,
     // cont808 NEW-100a: reusable glyph-miss coverage scratch (was Vec::new
     // per miss; paired primitive A/B 4.28x). Contents moved into cache.
     glyph_pix_scratch: std::cell::RefCell<Vec<(i32, i32, f32)>>,
@@ -375,6 +377,7 @@ impl Renderer {
             last_panel: std::cell::Cell::new(Panel::Intro),
             glyph_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             layout_scratch: std::cell::RefCell::new(Vec::new()),
+            device_text: std::cell::Cell::new(false),
             glyph_pix_scratch: std::cell::RefCell::new(Vec::new()),
             ascii_gid,
         }
@@ -507,6 +510,17 @@ impl Renderer {
             prev = Some((advance_gid, active_slot));
         }
         width
+    }
+
+    /// Flash hands DefineEditText (device font) fields to the OS rasterizer,
+    /// which renders ~12-22% more ink than plain unhinted coverage.
+    #[inline]
+    fn boost(&self, cov: f32) -> f32 {
+        if !self.device_text.get() || cov <= 0.0 || cov >= 1.0 {
+            return cov;
+        }
+        // gamma 0.7 calibrated against Flash Projector ink weight (ratio ~1.0)
+        cov.powf(0.7)
     }
 
     fn layout_line(
@@ -654,7 +668,7 @@ impl Renderer {
                     for (gx, gy, cov) in pix.iter() {
                         let px = (minx + *gx as f32).round() as i32;
                         let py = (miny + *gy as f32).round() as i32;
-                        let a = *cov * alpha;
+                        let a = self.boost(*cov) * alpha;
                         if a >= 1.0 && py == run_y && px == run_x1 {
                             run_x1 = px + 1;
                             continue;
@@ -701,7 +715,7 @@ impl Renderer {
                         color[0],
                         color[1],
                         color[2],
-                        cov * alpha,
+                        self.boost(cov) * alpha,
                     );
                     pix.push((gx as i32, gy as i32, cov));
                 });
@@ -1173,6 +1187,7 @@ impl Renderer {
             .ascent();
         let dy = size - ascent;
         let mut cy = y + dy;
+        self.device_text.set(true);
         for line in s.split('\n') {
             // cont789 LOOP2a-lite: left-aligned fields never use the measured
             // width (sx == x) - skip the whole second pass there. Center/right
@@ -1194,6 +1209,7 @@ impl Renderer {
             *self.layout_scratch.borrow_mut() = glyphs;
             cy += lh;
         }
+        self.device_text.set(false);
     }
 
     /// Bold variant of draw_field (font 1205 fields).
@@ -5604,9 +5620,9 @@ impl Renderer {
         // depth 1: ground
         fb.stroke_fill_rect(
             0.0,
-            260.0,
+            260.5, // Flash draws the 1px ground line as one crisp row (y=260)
             640.0,
-            40.0,
+            39.5,
             1.0,
             [0, 0, 0, 255],
             [0, 153, 0, 255],
@@ -8566,7 +8582,7 @@ mod tests {
                 h,
                 fill: [0, 153, 0, 255],
                 ..
-            } if (*y - 260.0).abs() < 0.01 && (*w - 640.0).abs() < 0.01 && (*h - 40.0).abs() < 0.01
+            } if (*y - 260.5).abs() < 0.01 && (*w - 640.0).abs() < 0.01 && (*h - 39.5).abs() < 0.01
         )));
         let fill_paths = cmds_c
             .iter()
