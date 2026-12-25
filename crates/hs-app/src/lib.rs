@@ -2210,22 +2210,24 @@ impl App {
         self.full_upload = true;
     }
     /// Window inner size (logical px) for a resolution mode + optional
-    /// current size. Fixed modes size the window to the exact stage
-    /// multiple; Dynamic keeps the current size (draggable edges).
+    /// current size. Desktop fixed modes size the window to the exact stage
+    /// multiple; desktop Dynamic defaults to 2x (1280x600) and stays
+    /// resizable, matching what cycling back to Dynamic produces.
     fn mode_window_size(&self, cur: Option<(f64, f64)>) -> (f64, f64) {
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
-            let f = hs_core::res_scale_factor(self.sim.save.res_scale);
-            if f > 0 {
-                return ((W as f64) * f as f64, (H as f64) * f as f64);
-            }
+            let _ = cur;
+            desktop_window_size(self.sim.save.res_scale)
         }
-        let _ = cur;
-        cur.unwrap_or((960.0, 450.0))
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = self;
+            cur.unwrap_or((960.0, 450.0))
+        }
     }
     /// Apply the current resolution mode: resize + resizable-lock the
     /// desktop window (fixed = exact size, not resizable; Dynamic =
-    /// resizable with draggable edges, keeps current size).
+    /// resizable at the 2x default size).
     /// Desktop only; mobile choreography never calls this.
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn apply_res_mode(&mut self) {
@@ -3035,6 +3037,19 @@ impl App {
         frame.present();
         let _ = config;
     }
+}
+
+/// Desktop window inner size (logical px) for a resolution mode. Fixed
+/// 1x/2x use exact stage multiples; Dynamic opens the same 2x default
+/// (1280x600) while remaining resizable, so cycling 1x -> 2x -> Dynamic
+/// lands on the same size as a fresh Dynamic launch.
+#[cfg(any(test, not(any(target_os = "ios", target_os = "android"))))]
+fn desktop_window_size(res_scale: u8) -> (f64, f64) {
+    let f = match hs_core::res_scale_factor(res_scale) {
+        0 => 2,
+        f => f,
+    };
+    (W as f64 * f as f64, H as f64 * f as f64)
 }
 
 /// Display rect (w, h, ox, oy) of the 640x300 stage inside a (sw, sh)
@@ -4090,5 +4105,13 @@ mod lifecycle_tests {
         // Small fold cover screen: 2x clamps to fit, aspect kept.
         let vp = surface_viewport(800.0, 600.0, hs_core::RES_2X);
         assert_eq!(vp, (800.0, 375.0, 0.0, 112.5));
+    }
+
+    #[test]
+    fn desktop_dynamic_window_defaults_to_2x() {
+        assert_eq!(desktop_window_size(hs_core::RES_1X), (640.0, 300.0));
+        assert_eq!(desktop_window_size(hs_core::RES_2X), (1280.0, 600.0));
+        // Fresh Dynamic launches and cycling back to Dynamic both land on 2x.
+        assert_eq!(desktop_window_size(hs_core::RES_DYNAMIC), (1280.0, 600.0));
     }
 }

@@ -23,9 +23,9 @@ What's new compared to the original:
 - You can run it as a proper app on macOS, Windows, Android, and
   iOS now, not just in a browser through Kongregate. Everything
   the game needs is packed into the one download.
-- The window can be bigger than 640×300. The default is 640×300,
-  same as always, but you can pick 1x, 2x, or let it fill the
-  window under Options → More Options.
+- The window can be bigger than 640×300. Desktop starts in a
+  resizable 1280×600 (2×) window; under Options → More Options you
+  can pick 1x, 2x, or Dynamic (fills the current window).
 - Your save isn't stuck in one browser anymore. You can copy it
   out as a code or a file, or put it in your Google Drive
   ([how that works](docs/SAVE_TRANSFER.md)).
@@ -40,9 +40,9 @@ tests. That part isn't negotiable.
 |---|---|---|
 | **OS** | Any | A bigger window, for showing off |
 | **Processor** | Sure | Very fast processor |
-| **Memory** | 128 MB RAM | 999 GB RAM, just in case |
+| **Memory** | 128 MB RAM | 256 MB RAM |
 | **Graphics** | you'll need a screen | Special Graphics Card That Makes 640x300 Look Like AAAA |
-| **Storage** | 80 MB available space (it's the whole game) | 80 MB available space |
+| **Storage** | 25 MB available space (the whole game) | 50 MB available space |
 | **Sound Card** | a speaker or headphones, probably | Sound Card That Makes The Music Sound Like A Live Orchestra Even Though It's Not |
 | **Network** | no | Airplane mode, unbothered |
 | **Additional Notes** | in theory, if your computer can run a web browser, it can run HunterStory | — |
