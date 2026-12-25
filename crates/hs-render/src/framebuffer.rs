@@ -28,6 +28,51 @@ pub struct Framebuffer {
     suppress: std::cell::Cell<u32>,
 }
 
+struct PathScratch {
+    pts: Vec<[f32; 2]>,
+    ranges: Vec<(usize, usize, bool)>,
+    edges: Vec<([f32; 2], [f32; 2])>,
+    row_edges: Vec<([f32; 2], [f32; 2])>,
+    hits: Vec<u8>,
+    xs: Vec<f32>,
+    segs: Vec<([f32; 2], [f32; 2])>,
+    row_segs: Vec<([f32; 2], [f32; 2])>,
+    poly_xs: Vec<f32>,
+}
+
+impl PathScratch {
+    const fn new() -> Self {
+        Self {
+            pts: Vec::new(),
+            ranges: Vec::new(),
+            edges: Vec::new(),
+            row_edges: Vec::new(),
+            hits: Vec::new(),
+            xs: Vec::new(),
+            segs: Vec::new(),
+            row_segs: Vec::new(),
+            poly_xs: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static PATH_SCRATCH: std::cell::RefCell<PathScratch> =
+        const { std::cell::RefCell::new(PathScratch::new()) };
+}
+
+/// Round a non-negative color channel to u8 without a libm call
+/// (bit-identical to f32::round for [0,255], saturating like `as u8`).
+#[inline]
+fn rnd_u8(v: f32) -> u8 {
+    let f = v as i32;
+    (f + ((v - f as f32) >= 0.5) as i32).min(255) as u8
+}
+#[derive(Clone, Copy)]
+enum FillPaint<'a> {
+    Solid([u8; 4]),
+    Grad(&'a PathGradient),
+}
 impl Default for Framebuffer {
     fn default() -> Self {
         Self::new()
@@ -73,6 +118,11 @@ impl Framebuffer {
                 c.push(cmd);
             }
         }
+    }
+    /// True when a command would actually be retained (recording and not
+    /// suppressed by an outer composite op).
+    fn should_record(&self) -> bool {
+        self.suppress.get() == 0 && self.cmds.is_some()
     }
     /// Renderer-level hook (e.g. a laid-out text run) to push a command.
     pub fn emit(&mut self, cmd: DrawCmd) {
@@ -138,32 +188,37 @@ impl Framebuffer {
     /// rounds src*a + dst*(1-a) per channel; alpha forced opaque).
     pub fn blend(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
         if let Some(i) = self.idx(x, y) {
-            let a = a.clamp(0.0, 1.0);
-            if a <= 0.0 {
-                return;
-            }
-            if a >= 1.0 {
-                // cont686 H9: opaque direct copy (bit-exact: (src*1+dst*0).round()==src, verified all pairs)
-                self.pixels[i] = r;
-                self.pixels[i + 1] = g;
-                self.pixels[i + 2] = b;
-                self.pixels[i + 3] = 255;
-                return;
-            }
-            let inv = 1.0 - a;
-            // cont686 H9: vectorizable round-away-from-zero for non-negative v
-            // (v - floor(v) is exact in f32 here; avoids libm roundf). Bit-exact
-            // vs f32::round for all v in [0,255]: halves go up, matching round().
-            #[inline]
-            fn rnd(v: f32) -> u8 {
-                let f = v as i32;
-                (f + ((v - f as f32) >= 0.5) as i32).min(255) as u8
-            }
-            self.pixels[i] = rnd(r as f32 * a + self.pixels[i] as f32 * inv);
-            self.pixels[i + 1] = rnd(g as f32 * a + self.pixels[i + 1] as f32 * inv);
-            self.pixels[i + 2] = rnd(b as f32 * a + self.pixels[i + 2] as f32 * inv);
-            self.pixels[i + 3] = 255;
+            self.blend_pixel(i, r, g, b, a);
         }
+    }
+    /// Source-over blend at an already bounds-checked pixel byte offset.
+    #[inline]
+    fn blend_pixel(&mut self, i: usize, r: u8, g: u8, b: u8, a: f32) {
+        let a = a.clamp(0.0, 1.0);
+        if a <= 0.0 {
+            return;
+        }
+        if a >= 1.0 {
+            // cont686 H9: opaque direct copy (bit-exact: (src*1+dst*0).round()==src, verified all pairs)
+            self.pixels[i] = r;
+            self.pixels[i + 1] = g;
+            self.pixels[i + 2] = b;
+            self.pixels[i + 3] = 255;
+            return;
+        }
+        let inv = 1.0 - a;
+        // cont686 H9: vectorizable round-away-from-zero for non-negative v
+        // (v - floor(v) is exact in f32 here; avoids libm roundf). Bit-exact
+        // vs f32::round for all v in [0,255]: halves go up, matching round().
+        #[inline]
+        fn rnd(v: f32) -> u8 {
+            let f = v as i32;
+            (f + ((v - f as f32) >= 0.5) as i32).min(255) as u8
+        }
+        self.pixels[i] = rnd(r as f32 * a + self.pixels[i] as f32 * inv);
+        self.pixels[i + 1] = rnd(g as f32 * a + self.pixels[i + 1] as f32 * inv);
+        self.pixels[i + 2] = rnd(b as f32 * a + self.pixels[i + 2] as f32 * inv);
+        self.pixels[i + 3] = 255;
     }
     /// Blend with alpha from an 8-bit texel byte (exact11 path): integer math
     /// ((t*257)>>16) proven bit-identical to the f32 form for all 2^24 triples
@@ -393,10 +448,14 @@ impl Framebuffer {
             ox * oy
         }
         let hw = sw * 0.5;
-        let x0 = (x - hw).floor() as i32;
-        let x1 = (x + w + hw).ceil() as i32;
-        let y0 = (y - hw).floor() as i32;
-        let y1 = (y + h + hw).ceil() as i32;
+        let x0 = ((x - hw).floor() as i32).max(0);
+        let x1 = ((x + w + hw).ceil() as i32).min(self.w as i32);
+        let y0 = ((y - hw).floor() as i32).max(0);
+        let y1 = ((y + h + hw).ceil() as i32).min(self.h as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.mark_dirty(y0, y1);
         for py in y0..y1 {
             let mut px = x0;
             while px < x1 {
@@ -427,13 +486,7 @@ impl Framebuffer {
                     px = xend;
                     continue;
                 }
-                let i = match self.idx(px, py) {
-                    Some(i) => i,
-                    None => {
-                        px += 1;
-                        continue;
-                    }
-                };
+                let i = (py as u32 * self.w + px as u32) as usize * 4;
                 let band = a_out - a_in;
                 let mut v = [
                     self.pixels[i] as f32,
@@ -446,9 +499,9 @@ impl Framebuffer {
                 for c in 0..3 {
                     v[c] = stroke[c] as f32 * band + v[c] * (1.0 - band);
                 } // stroke band over
-                self.pixels[i] = v[0].round() as u8;
-                self.pixels[i + 1] = v[1].round() as u8;
-                self.pixels[i + 2] = v[2].round() as u8;
+                self.pixels[i] = rnd_u8(v[0]);
+                self.pixels[i + 1] = rnd_u8(v[1]);
+                self.pixels[i + 2] = rnd_u8(v[2]);
                 self.pixels[i + 3] = 255;
                 px += 1;
             }
@@ -466,16 +519,21 @@ impl Framebuffer {
             color: c,
         });
         let _sem = self.sem();
-        let x0 = x.floor() as i32;
-        let x1 = (x + w).ceil() as i32;
-        let y0 = y.floor() as i32;
-        let y1 = (y + h).ceil() as i32;
+        let x0 = (x.floor() as i32).max(0);
+        let x1 = ((x + w).ceil() as i32).min(self.w as i32);
+        let y0 = (y.floor() as i32).max(0);
+        let y1 = ((y + h).ceil() as i32).min(self.h as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.mark_dirty(y0, y1);
         // cont789 #2: interior pixels have ox==1 && oy==1 exactly -> a==1.0
         // when c[3]==255, so the blend degenerates to a solid copy. Consume
         // maximal interior runs with one fill_rect row call (exact same bytes).
         let opaque = c[3] == 255;
         let af = c[3] as f32 / 255.0;
         for py in y0..y1 {
+            let row_base = (py as u32 * self.w) as usize * 4;
             let oy = ((py as f32 + 1.0).min(y + h) - (py as f32).max(y)).max(0.0);
             let mut px = x0;
             while px < x1 {
@@ -493,16 +551,12 @@ impl Framebuffer {
                 }
                 let a = ox * oy * af;
                 if a > 0.003 {
-                    if let Some(i) = self.idx(px, py) {
-                        let inv = 1.0 - a;
-                        self.pixels[i] =
-                            (c[0] as f32 * a + self.pixels[i] as f32 * inv).round() as u8;
-                        self.pixels[i + 1] =
-                            (c[1] as f32 * a + self.pixels[i + 1] as f32 * inv).round() as u8;
-                        self.pixels[i + 2] =
-                            (c[2] as f32 * a + self.pixels[i + 2] as f32 * inv).round() as u8;
-                        self.pixels[i + 3] = 255;
-                    }
+                    let i = row_base + (px as usize) * 4;
+                    let inv = 1.0 - a;
+                    self.pixels[i] = rnd_u8(c[0] as f32 * a + self.pixels[i] as f32 * inv);
+                    self.pixels[i + 1] = rnd_u8(c[1] as f32 * a + self.pixels[i + 1] as f32 * inv);
+                    self.pixels[i + 2] = rnd_u8(c[2] as f32 * a + self.pixels[i + 2] as f32 * inv);
+                    self.pixels[i + 3] = 255;
                 }
                 px += 1;
             }
@@ -673,6 +727,7 @@ impl Framebuffer {
             let sy = ((((py as f32 + 0.5 - y) / dh) * (h as f32)).floor() as i32).clamp(0, max_sy)
                 as usize;
             let row = sy * w as usize;
+            let row_base = (py as u32 * self.w) as usize * 4;
             for px in x0..x1 {
                 let ox = ((px as f32 + 1.0).min(x + dw) - (px as f32).max(x)).max(0.0);
                 let cov = ox * oy * alpha;
@@ -686,19 +741,14 @@ impl Framebuffer {
                 if pa <= 0.001 {
                     continue;
                 }
-                if let Some(i) = self.idx(px, py) {
-                    let inv = 1.0 - pa;
-                    self.pixels[i] = (rgba[o] as f32 * pa + self.pixels[i] as f32 * inv)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    self.pixels[i + 1] = (rgba[o + 1] as f32 * pa + self.pixels[i + 1] as f32 * inv)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    self.pixels[i + 2] = (rgba[o + 2] as f32 * pa + self.pixels[i + 2] as f32 * inv)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    self.pixels[i + 3] = 255;
-                }
+                let i = row_base + (px as usize) * 4;
+                let inv = 1.0 - pa;
+                self.pixels[i] = rnd_u8(rgba[o] as f32 * pa + self.pixels[i] as f32 * inv);
+                self.pixels[i + 1] =
+                    rnd_u8(rgba[o + 1] as f32 * pa + self.pixels[i + 1] as f32 * inv);
+                self.pixels[i + 2] =
+                    rnd_u8(rgba[o + 2] as f32 * pa + self.pixels[i + 2] as f32 * inv);
+                self.pixels[i + 3] = 255;
             }
         }
     }
@@ -1682,12 +1732,14 @@ impl Framebuffer {
         stroke: [u8; 4],
         fill: [u8; 4],
     ) {
-        self.rec(DrawCmd::FillStrokePoly {
-            points: points.to_vec(),
-            sw,
-            stroke,
-            fill,
-        });
+        if self.should_record() {
+            self.rec(DrawCmd::FillStrokePoly {
+                points: points.to_vec(),
+                sw,
+                stroke,
+                fill,
+            });
+        }
         let _sem = self.sem();
         if points.len() < 2 {
             return;
@@ -1707,28 +1759,16 @@ impl Framebuffer {
         let y0 = (min_y - pad).floor().max(0.0) as i32;
         let x1 = (max_x + pad).ceil().min(self.w as f32) as i32;
         let y1 = (max_y + pad).ceil().min(self.h as f32) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.mark_dirty(y0, y1);
         let n = points.len();
         let do_fill = fill[3] > 0 && n >= 3;
         let do_stroke = sw > 0.0 && stroke[3] > 0;
         let fa = fill[3] as f32 / 255.0;
         let sa = stroke[3] as f32 / 255.0;
         let hw = sw * 0.5;
-        fn point_in_poly(px: f32, py: f32, pts: &[[f32; 2]]) -> bool {
-            let mut inside = false;
-            let mut j = pts.len() - 1;
-            for i in 0..pts.len() {
-                let (xi, yi) = (pts[i][0], pts[i][1]);
-                let (xj, yj) = (pts[j][0], pts[j][1]);
-                if (yi > py) != (yj > py) {
-                    let t = (py - yi) / (yj - yi);
-                    if px < xi + t * (xj - xi) {
-                        inside = !inside;
-                    }
-                }
-                j = i;
-            }
-            inside
-        }
         fn seg_dist(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> f32 {
             let dx = b[0] - a[0];
             let dy = b[1] - a[1];
@@ -1739,38 +1779,78 @@ impl Framebuffer {
             let t = (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0);
             (px - (a[0] + t * dx)).hypot(py - (a[1] + t * dy))
         }
-        for py in y0..y1 {
-            for px in x0..x1 {
+        PATH_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let poly_xs = &mut scratch.poly_xs;
+            for py in y0..y1 {
+                let row_base = (py as u32 * self.w) as usize * 4;
+                let mut sy_start = [0usize; 5];
                 if do_fill {
-                    let mut hits = 0u32;
-                    for sy in 0..4 {
+                    poly_xs.clear();
+                    for (sy, start) in sy_start[..4].iter_mut().enumerate() {
+                        *start = poly_xs.len();
                         let y = py as f32 + (sy as f32 + 0.5) * 0.25;
-                        for sx in 0..4 {
-                            let x = px as f32 + (sx as f32 + 0.5) * 0.25;
-                            if point_in_poly(x, y, points) {
-                                hits += 1;
+                        let mut j = n - 1;
+                        for i in 0..n {
+                            let (xi, yi) = (points[i][0], points[i][1]);
+                            let (xj, yj) = (points[j][0], points[j][1]);
+                            if (yi > y) != (yj > y) {
+                                let t = (y - yi) / (yj - yi);
+                                poly_xs.push(xi + t * (xj - xi));
                             }
+                            j = i;
                         }
                     }
-                    if hits > 0 {
-                        let cov = hits as f32 / 16.0;
-                        self.blend(px, py, fill[0], fill[1], fill[2], cov * fa);
-                    }
+                    sy_start[4] = poly_xs.len();
                 }
-                if do_stroke {
-                    let cx = px as f32 + 0.5;
-                    let cy = py as f32 + 0.5;
-                    let mut d = f32::INFINITY;
-                    for i in 0..n {
-                        d = d.min(seg_dist(cx, cy, points[i], points[(i + 1) % n]));
+                for px in x0..x1 {
+                    let i = row_base + (px as usize) * 4;
+                    if do_fill {
+                        let mut hits = 0u32;
+                        for sy in 0..4 {
+                            let crossings = &poly_xs[sy_start[sy]..sy_start[sy + 1]];
+                            for sx in 0..4 {
+                                let x = px as f32 + (sx as f32 + 0.5) * 0.25;
+                                let mut inside = false;
+                                for &cx in crossings {
+                                    if x < cx {
+                                        inside = !inside;
+                                    }
+                                }
+                                if inside {
+                                    hits += 1;
+                                }
+                            }
+                        }
+                        if hits > 0 {
+                            let cov = hits as f32 / 16.0;
+                            self.blend_pixel(i, fill[0], fill[1], fill[2], cov * fa);
+                        }
                     }
-                    let cov = (hw + 0.5 - d).clamp(0.0, 1.0);
-                    if cov > 0.003 {
-                        self.blend(px, py, stroke[0], stroke[1], stroke[2], cov * sa);
+                    if do_stroke {
+                        let cx = px as f32 + 0.5;
+                        let cy = py as f32 + 0.5;
+                        let mut d = f32::INFINITY;
+                        for k in 0..n {
+                            let a = points[k];
+                            let b = points[(k + 1) % n];
+                            if cx < a[0].min(b[0]) - hw - 1.0
+                                || cx > a[0].max(b[0]) + hw + 1.0
+                                || cy < a[1].min(b[1]) - hw - 1.0
+                                || cy > a[1].max(b[1]) + hw + 1.0
+                            {
+                                continue;
+                            }
+                            d = d.min(seg_dist(cx, cy, a, b));
+                        }
+                        let cov = (hw + 0.5 - d).clamp(0.0, 1.0);
+                        if cov > 0.003 {
+                            self.blend_pixel(i, stroke[0], stroke[1], stroke[2], cov * sa);
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     /// Filled and/or stroked ellipse in stage coordinates (fill first, then
@@ -1838,31 +1918,43 @@ impl Framebuffer {
         }
     }
 
-    /// Flatten a [`PathOp`] stream into subpaths `(points, closed)`,
-    /// subdividing each quadratic Bézier into 8 linear segments.
-    fn flatten_path_ops(ops: &[PathOp]) -> Vec<(Vec<[f32; 2]>, bool)> {
-        let mut subpaths: Vec<(Vec<[f32; 2]>, bool)> = Vec::new();
-        let mut cur: Vec<[f32; 2]> = Vec::new();
+    /// Flatten a [`PathOp`] stream into reusable flat storage: `pts` holds all
+    /// points and `ranges` holds `(start, end, closed)` subpath ranges.
+    fn flatten_path_ops(
+        ops: &[PathOp],
+        pts: &mut Vec<[f32; 2]>,
+        ranges: &mut Vec<(usize, usize, bool)>,
+    ) {
+        pts.clear();
+        ranges.clear();
+        let mut cur_start = 0usize;
+        let mut cur_empty = true;
         let mut last = [0.0f32, 0.0f32];
         for op in ops {
             match *op {
                 PathOp::MoveTo(x, y) => {
-                    if !cur.is_empty() {
-                        subpaths.push((std::mem::take(&mut cur), false));
+                    if !cur_empty {
+                        ranges.push((cur_start, pts.len(), false));
                     }
-                    cur.push([x, y]);
+                    pts.push([x, y]);
+                    cur_start = pts.len() - 1;
+                    cur_empty = false;
                     last = [x, y];
                 }
                 PathOp::LineTo(x, y) => {
-                    if cur.is_empty() {
-                        cur.push(last);
+                    if cur_empty {
+                        pts.push(last);
+                        cur_start = pts.len() - 1;
+                        cur_empty = false;
                     }
-                    cur.push([x, y]);
+                    pts.push([x, y]);
                     last = [x, y];
                 }
                 PathOp::QuadTo(cx, cy, ax, ay) => {
-                    if cur.is_empty() {
-                        cur.push(last);
+                    if cur_empty {
+                        pts.push(last);
+                        cur_start = pts.len() - 1;
+                        cur_empty = false;
                     }
                     let [x0, y0] = last;
                     const STEPS: usize = 8;
@@ -1871,120 +1963,190 @@ impl Framebuffer {
                         let mt = 1.0 - t;
                         let px = mt * mt * x0 + 2.0 * mt * t * cx + t * t * ax;
                         let py = mt * mt * y0 + 2.0 * mt * t * cy + t * t * ay;
-                        cur.push([px, py]);
+                        pts.push([px, py]);
                     }
                     last = [ax, ay];
                 }
                 PathOp::Close => {
-                    if !cur.is_empty() {
-                        let first = cur[0];
-                        subpaths.push((std::mem::take(&mut cur), true));
+                    if !cur_empty {
+                        let first = pts[cur_start];
+                        ranges.push((cur_start, pts.len(), true));
+                        cur_start = pts.len();
+                        cur_empty = true;
                         last = first;
                     }
                 }
             }
         }
-        if !cur.is_empty() {
-            subpaths.push((cur, false));
+        if !cur_empty {
+            ranges.push((cur_start, pts.len(), false));
         }
-        subpaths
     }
 
     /// Internal 4×4 supersampled scanline even-odd rasterizer shared by solid and gradient fills.
-    fn rasterize_fill_path(&mut self, ops: &[PathOp], mut sample: impl FnMut(f32, f32) -> [u8; 4]) {
+    fn rasterize_fill_path(&mut self, ops: &[PathOp], paint: FillPaint<'_>) {
         let _sem = self.sem();
-        let subpaths = Self::flatten_path_ops(ops);
-        let mut edges: Vec<([f32; 2], [f32; 2])> = Vec::new();
-        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
-        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for (pts, _closed) in &subpaths {
-            let n = pts.len();
-            if n < 3 {
-                continue;
-            }
-            for &[px, py] in pts {
-                min_x = min_x.min(px);
-                min_y = min_y.min(py);
-                max_x = max_x.max(px);
-                max_y = max_y.max(py);
-            }
-            for i in 0..n {
-                let a = pts[i];
-                let b = pts[(i + 1) % n];
-                if (a[1] - b[1]).abs() > 1e-7 {
-                    edges.push((a, b));
-                }
-            }
-        }
-        if edges.is_empty() {
-            return;
-        }
-        let x0 = min_x.floor().max(0.0) as i32;
-        let y0 = min_y.floor().max(0.0) as i32;
-        let x1 = max_x.ceil().min(self.w as f32) as i32;
-        let y1 = max_y.ceil().min(self.h as f32) as i32;
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        let mut row_edges: Vec<([f32; 2], [f32; 2])> = Vec::new();
-        let mut hits_buf: Vec<u8> = Vec::with_capacity((x1 - x0) as usize);
-        let mut xs: Vec<f32> = Vec::with_capacity(16);
-        for py in y0..y1 {
-            let yf0 = py as f32;
-            let yf1 = yf0 + 1.0;
-            row_edges.clear();
-            for &(a, b) in &edges {
-                let ey0 = a[1].min(b[1]);
-                let ey1 = a[1].max(b[1]);
-                if ey1 > yf0 && ey0 < yf1 {
-                    row_edges.push((a, b));
-                }
-            }
-            if row_edges.is_empty() {
-                continue;
-            }
-            hits_buf.clear();
-            hits_buf.resize((x1 - x0) as usize, 0);
-            for sy in 0..4 {
-                let y = yf0 + (sy as f32 + 0.5) * 0.25;
-                xs.clear();
-                for &(a, b) in &row_edges {
-                    if (a[1] > y) != (b[1] > y) {
-                        let t = (y - a[1]) / (b[1] - a[1]);
-                        xs.push(a[0] + t * (b[0] - a[0]));
-                    }
-                }
-                if xs.len() < 2 {
+        PATH_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let PathScratch {
+                pts,
+                ranges,
+                edges,
+                row_edges,
+                hits,
+                xs,
+                ..
+            } = &mut *scratch;
+            Self::flatten_path_ops(ops, pts, ranges);
+            edges.clear();
+            let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+            let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for &(start, end, _closed) in ranges.iter() {
+                let n = end - start;
+                if n < 3 {
                     continue;
                 }
-                xs.sort_unstable_by(|u, v| u.partial_cmp(v).unwrap_or(std::cmp::Ordering::Equal));
-                let mut pair = 0usize;
-                while pair + 1 < xs.len() {
-                    let span_l = xs[pair];
-                    let span_r = xs[pair + 1];
-                    let px_lo = (span_l - 0.125).floor().max(x0 as f32) as i32;
-                    let px_hi = (span_r - 0.125).ceil().min(x1 as f32) as i32;
-                    for px in px_lo..px_hi {
-                        let idx = (px - x0) as usize;
-                        for sx in 0..4 {
-                            let sx_x = px as f32 + (sx as f32 + 0.5) * 0.25;
-                            if sx_x >= span_l && sx_x < span_r {
-                                hits_buf[idx] += 1;
+                let sub = &pts[start..end];
+                for &[px, py] in sub {
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                }
+                for i in 0..n {
+                    let a = sub[i];
+                    let b = sub[(i + 1) % n];
+                    if (a[1] - b[1]).abs() > 1e-7 {
+                        edges.push((a, b));
+                    }
+                }
+            }
+            if edges.is_empty() {
+                return;
+            }
+            let x0 = min_x.floor().max(0.0) as i32;
+            let y0 = min_y.floor().max(0.0) as i32;
+            let x1 = max_x.ceil().min(self.w as f32) as i32;
+            let y1 = max_y.ceil().min(self.h as f32) as i32;
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            let width = (x1 - x0) as usize;
+            self.mark_dirty(y0, y1);
+            for py in y0..y1 {
+                let yf0 = py as f32;
+                let yf1 = yf0 + 1.0;
+                row_edges.clear();
+                for &(a, b) in edges.iter() {
+                    let ey0 = a[1].min(b[1]);
+                    let ey1 = a[1].max(b[1]);
+                    if ey1 > yf0 && ey0 < yf1 {
+                        row_edges.push((a, b));
+                    }
+                }
+                if row_edges.is_empty() {
+                    continue;
+                }
+                hits.clear();
+                hits.resize(width, 0);
+                for sy in 0..4 {
+                    let y = yf0 + (sy as f32 + 0.5) * 0.25;
+                    xs.clear();
+                    for &(a, b) in row_edges.iter() {
+                        if (a[1] > y) != (b[1] > y) {
+                            let t = (y - a[1]) / (b[1] - a[1]);
+                            xs.push(a[0] + t * (b[0] - a[0]));
+                        }
+                    }
+                    if xs.len() < 2 {
+                        continue;
+                    }
+                    xs.sort_unstable_by(|u, v| {
+                        u.partial_cmp(v).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    let mut pair = 0usize;
+                    while pair + 1 < xs.len() {
+                        let span_l = xs[pair];
+                        let span_r = xs[pair + 1];
+                        let px_lo = (span_l - 0.125).floor().max(x0 as f32) as i32;
+                        let px_hi = (span_r - 0.125).ceil().min(x1 as f32) as i32;
+                        for px in px_lo..px_hi {
+                            let idx = (px - x0) as usize;
+                            let base = px as f32;
+                            if base + 0.125 >= span_l && base + 0.875 < span_r {
+                                hits[idx] += 4;
+                            } else {
+                                let mut n = 0u8;
+                                if base + 0.125 >= span_l && base + 0.125 < span_r {
+                                    n += 1;
+                                }
+                                if base + 0.375 >= span_l && base + 0.375 < span_r {
+                                    n += 1;
+                                }
+                                if base + 0.625 >= span_l && base + 0.625 < span_r {
+                                    n += 1;
+                                }
+                                if base + 0.875 >= span_l && base + 0.875 < span_r {
+                                    n += 1;
+                                }
+                                hits[idx] += n;
+                            }
+                        }
+                        pair += 2;
+                    }
+                }
+                let row_base = (py as u32 * self.w) as usize * 4;
+                match paint {
+                    FillPaint::Solid(color) => {
+                        let alpha = color[3] as f32 / 255.0;
+                        let opaque = color[3] == 255;
+                        let mut i = 0usize;
+                        while i < width {
+                            let hit = hits[i];
+                            if hit == 0 {
+                                i += 1;
+                                continue;
+                            }
+                            if opaque && hit == 16 {
+                                let mut j = i + 1;
+                                while j < width && hits[j] == 16 {
+                                    j += 1;
+                                }
+                                self.fill_run(x0 + i as i32, x0 + j as i32, py, color);
+                                i = j;
+                                continue;
+                            }
+                            let px = x0 + i as i32;
+                            let cov = (hit as f32 / 16.0) * alpha;
+                            self.blend_pixel(
+                                row_base + (px as usize) * 4,
+                                color[0],
+                                color[1],
+                                color[2],
+                                cov,
+                            );
+                            i += 1;
+                        }
+                    }
+                    FillPaint::Grad(grad) => {
+                        for (i, &hit) in hits.iter().enumerate() {
+                            if hit > 0 {
+                                let px = x0 + i as i32;
+                                let c = grad.sample(px as f32 + 0.5, py as f32 + 0.5);
+                                let cov = (hit as f32 / 16.0) * (c[3] as f32 / 255.0);
+                                self.blend_pixel(
+                                    row_base + (px as usize) * 4,
+                                    c[0],
+                                    c[1],
+                                    c[2],
+                                    cov,
+                                );
                             }
                         }
                     }
-                    pair += 2;
                 }
             }
-            for (i, &hits) in hits_buf.iter().enumerate() {
-                if hits > 0 {
-                    let px = x0 + i as i32;
-                    let c = sample(px as f32 + 0.5, py as f32 + 0.5);
-                    let cov = (hits as f32 / 16.0) * (c[3] as f32 / 255.0);
-                    self.blend(px, py, c[0], c[1], c[2], cov);
-                }
-            }
-        }
+        });
     }
 
     /// Multi-subpath even-odd fill (supports holes and quadratic Bézier curves).
@@ -1992,11 +2154,13 @@ impl Framebuffer {
         if color[3] == 0 || ops.is_empty() {
             return;
         }
-        self.rec(DrawCmd::FillPath {
-            ops: ops.to_vec(),
-            color,
-        });
-        self.rasterize_fill_path(ops, |_, _| color);
+        if self.should_record() {
+            self.rec(DrawCmd::FillPath {
+                ops: ops.to_vec(),
+                color,
+            });
+        }
+        self.rasterize_fill_path(ops, FillPaint::Solid(color));
     }
 
     /// Multi-subpath even-odd fill painted with a linear or radial gradient.
@@ -2004,11 +2168,13 @@ impl Framebuffer {
         if ops.is_empty() {
             return;
         }
-        self.rec(DrawCmd::FillPathGrad {
-            ops: ops.to_vec(),
-            grad: grad.clone(),
-        });
-        self.rasterize_fill_path(ops, |x, y| grad.sample(x, y));
+        if self.should_record() {
+            self.rec(DrawCmd::FillPathGrad {
+                ops: ops.to_vec(),
+                grad: grad.clone(),
+            });
+        }
+        self.rasterize_fill_path(ops, FillPaint::Grad(grad));
     }
 
     /// Open or closed path stroke. `round: true` uses Flash-style round caps
@@ -2017,82 +2183,105 @@ impl Framebuffer {
         if color[3] == 0 || width <= 0.0 || ops.is_empty() {
             return;
         }
-        self.rec(DrawCmd::StrokePath {
-            ops: ops.to_vec(),
-            width,
-            color,
-            round,
-        });
+        if self.should_record() {
+            self.rec(DrawCmd::StrokePath {
+                ops: ops.to_vec(),
+                width,
+                color,
+                round,
+            });
+        }
         let _sem = self.sem();
-        let subpaths = Self::flatten_path_ops(ops);
-        let mut segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
-        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
-        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for (pts, closed) in &subpaths {
-            let n = pts.len();
-            if n < 2 {
-                continue;
-            }
-            for &[px, py] in pts {
-                min_x = min_x.min(px);
-                min_y = min_y.min(py);
-                max_x = max_x.max(px);
-                max_y = max_y.max(py);
-            }
-            for i in 0..n - 1 {
-                segs.push((pts[i], pts[i + 1]));
-            }
-            if *closed {
-                segs.push((pts[n - 1], pts[0]));
-            }
-        }
-        if segs.is_empty() {
-            return;
-        }
-        let hw = width * 0.5;
-        let pad = hw + 1.5;
-        let x0 = (min_x - pad).floor().max(0.0) as i32;
-        let y0 = (min_y - pad).floor().max(0.0) as i32;
-        let x1 = (max_x + pad).ceil().min(self.w as f32) as i32;
-        let y1 = (max_y + pad).ceil().min(self.h as f32) as i32;
-        let sa = color[3] as f32 / 255.0;
-        let _ = round;
-        fn seg_dist(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> f32 {
-            let dx = b[0] - a[0];
-            let dy = b[1] - a[1];
-            let len2 = dx * dx + dy * dy;
-            if len2 <= 1e-8 {
-                return (px - a[0]).hypot(py - a[1]);
-            }
-            let t = (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0);
-            (px - (a[0] + t * dx)).hypot(py - (a[1] + t * dy))
-        }
-        let mut row_segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
-        for py in y0..y1 {
-            let cy = py as f32 + 0.5;
-            row_segs.clear();
-            for &(a, b) in &segs {
-                let sy0 = a[1].min(b[1]) - pad;
-                let sy1 = a[1].max(b[1]) + pad;
-                if cy >= sy0 && cy <= sy1 {
-                    row_segs.push((a, b));
+        PATH_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let PathScratch {
+                pts,
+                ranges,
+                segs,
+                row_segs,
+                ..
+            } = &mut *scratch;
+            Self::flatten_path_ops(ops, pts, ranges);
+            segs.clear();
+            let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+            let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for &(start, end, closed) in ranges.iter() {
+                let n = end - start;
+                if n < 2 {
+                    continue;
+                }
+                let sub = &pts[start..end];
+                for &[px, py] in sub {
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                }
+                for i in start..end - 1 {
+                    segs.push((pts[i], pts[i + 1]));
+                }
+                if closed {
+                    segs.push((pts[end - 1], pts[start]));
                 }
             }
-            if row_segs.is_empty() {
-                continue;
+            if segs.is_empty() {
+                return;
             }
-            for px in x0..x1 {
-                let cx = px as f32 + 0.5;
-                let mut d = f32::INFINITY;
-                for &(a, b) in &row_segs {
-                    d = d.min(seg_dist(cx, cy, a, b));
+            let hw = width * 0.5;
+            let pad = hw + 1.5;
+            let x0 = (min_x - pad).floor().max(0.0) as i32;
+            let y0 = (min_y - pad).floor().max(0.0) as i32;
+            let x1 = (max_x + pad).ceil().min(self.w as f32) as i32;
+            let y1 = (max_y + pad).ceil().min(self.h as f32) as i32;
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            self.mark_dirty(y0, y1);
+            let sa = color[3] as f32 / 255.0;
+            let _ = round;
+            fn seg_dist(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> f32 {
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let len2 = dx * dx + dy * dy;
+                if len2 <= 1e-8 {
+                    return (px - a[0]).hypot(py - a[1]);
                 }
-                let cov = (hw + 0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.003 {
-                    self.blend(px, py, color[0], color[1], color[2], cov * sa);
+                let t = (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0);
+                (px - (a[0] + t * dx)).hypot(py - (a[1] + t * dy))
+            }
+            for py in y0..y1 {
+                let cy = py as f32 + 0.5;
+                row_segs.clear();
+                for &(a, b) in segs.iter() {
+                    let sy0 = a[1].min(b[1]) - pad;
+                    let sy1 = a[1].max(b[1]) + pad;
+                    if cy >= sy0 && cy <= sy1 {
+                        row_segs.push((a, b));
+                    }
+                }
+                if row_segs.is_empty() {
+                    continue;
+                }
+                let row_base = (py as u32 * self.w) as usize * 4;
+                for px in x0..x1 {
+                    let cx = px as f32 + 0.5;
+                    let mut d = f32::INFINITY;
+                    for &(a, b) in row_segs.iter() {
+                        d = d.min(seg_dist(cx, cy, a, b));
+                    }
+                    let cov = (hw + 0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.003 {
+                        self.blend_pixel(
+                            row_base + (px as usize) * 4,
+                            color[0],
+                            color[1],
+                            color[2],
+                            cov * sa,
+                        );
+                    }
                 }
             }
-        }
+        });
     }
 
     /// Blit main-timeline frame background `n` (1-based).

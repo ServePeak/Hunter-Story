@@ -11,6 +11,14 @@ hunterstory-signed.apk
 *.profraw
 *.profdata
 
+# Local build/snapshot artifacts kept on disk, never committed.
+/hs-app.exe
+/HunterStory-web.zip
+/icons.zip
+/hunterstory.swf
+__pycache__/
+*.pyc
+
 # Vendored toolchain (fetch via tools/fetch_ffdec.sh) and trimmed
 # FFDec dump subdirs (regenerable with FFDec; see README).
 tools/ffdec/

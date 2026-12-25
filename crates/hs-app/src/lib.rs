@@ -275,6 +275,12 @@ struct App {
     bind_group: Option<wgpu::BindGroup>,
     uni_buf: Option<wgpu::Buffer>,
     sampler: Option<wgpu::Sampler>,
+    bind_layout: Option<wgpu::BindGroupLayout>,
+    /// New-quality high-resolution vector target (None until first replay).
+    hi_tex: Option<wgpu::Texture>,
+    hi_bind_group: Option<wgpu::BindGroup>,
+    hi_size: (u32, u32),
+    native_vec: hs_render::NativeVectorReplayer,
     // Shared pointer state machine (cont934); mouse pid = u64::MAX sentinel.
     ptr: hs_render::PointerState<u64>,
     cursor_pointer: bool, // hover-cursor latch: only call set_cursor_icon on change (cont641 #9)
@@ -2406,6 +2412,10 @@ impl App {
         self.surface = None;
         self.pipeline = None;
         self.bind_group = None;
+        self.bind_layout = None;
+        self.hi_tex = None;
+        self.hi_bind_group = None;
+        self.hi_size = (0, 0);
         self.uni_buf = None;
         self.sampler = None;
         self.tex_view = None;
@@ -2699,11 +2709,70 @@ impl App {
         self.pipeline = Some(pipeline);
         self.bind_group = Some(bind_group);
         self.uni_buf = Some(uni_buf);
+        self.bind_layout = Some(bind_layout);
+        // A fresh device/bind-layout invalidates any old vector target.
+        self.hi_tex = None;
+        self.hi_bind_group = None;
+        self.hi_size = (0, 0);
         self.sampler = Some(sampler);
         self.window = Some(window);
     }
 
-    fn draw(&mut self) {
+    /// Ensure the high-resolution vector target texture and its bind group
+    /// match `w x h`. Bind groups are immutable in wgpu, so a resize rebuilds
+    /// both.
+    fn ensure_hi_texture(&mut self, w: u32, h: u32) -> bool {
+        if self.hi_tex.is_some() && self.hi_bind_group.is_some() && self.hi_size == (w, h) {
+            return true;
+        }
+        let (Some(device), Some(layout), Some(sampler), Some(uni_buf)) = (
+            self.device.as_ref(),
+            self.bind_layout.as_ref(),
+            self.sampler.as_ref(),
+            self.uni_buf.as_ref(),
+        ) else {
+            return false;
+        };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fb-hi"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fb-hi"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uni_buf.as_entire_binding(),
+                },
+            ],
+        });
+        self.hi_tex = Some(tex);
+        self.hi_bind_group = Some(bind_group);
+        self.hi_size = (w, h);
+        true
+    }
+
+    fn draw(&mut self, cmds: Option<&[hs_render::DrawCmd]>) {
         // Never acquire from a surface whose last configure failed:
         // wgpu's fatal-panic path (sink missing) aborts the process.
         // Retry configure at the last known size and skip this frame;
@@ -2727,18 +2796,66 @@ impl App {
             }
             return;
         }
+        // New quality: replay the recorded command stream at the physical
+        // display resolution. Any replay/allocation failure falls through to
+        // the bit-exact 640x300 CPU framebuffer (Original-quality fallback).
+        let mut use_hi = false;
+        if let (Some(cmds), Some(cfg)) = (cmds, self.config.as_ref()) {
+            let (vdw, _, _, _) =
+                surface_viewport(cfg.width as f64, cfg.height as f64, self.sim.save.res_scale);
+            let tw = vdw.round().max(1.0) as u32;
+            let th = ((tw as f64) * (H as f64) / (W as f64)).round().max(1.0) as u32;
+            let max_dim = self
+                .device
+                .as_ref()
+                .map(|d| d.limits().max_texture_dimension_2d)
+                .unwrap_or(0);
+            if !cmds.is_empty()
+                && tw <= max_dim
+                && th <= max_dim
+                && self
+                    .native_vec
+                    .replay(&self.renderer, &self.pack, cmds, tw, th, &self.fb.pixels)
+                && self.ensure_hi_texture(tw, th)
+            {
+                if let (Some(tex), Some(queue)) = (self.hi_tex.as_ref(), self.queue.as_ref()) {
+                    let px = self.native_vec.pixels();
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        px,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(tw * 4),
+                            rows_per_image: Some(th),
+                        },
+                        wgpu::Extent3d {
+                            width: tw,
+                            height: th,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    use_hi = true;
+                }
+            }
+        }
         // Scoped acquire: the error path must be able to drop_gpu()
         // (surface lost), which needs &mut self - refs can't outlive it.
         let frame = {
-            let (Some(surface), Some(_queue), Some(_config), Some(_pipeline), Some(_bind)) = (
-                &self.surface,
-                &self.queue,
-                &self.config,
-                &self.pipeline,
-                &self.bind_group,
-            ) else {
+            let Some(surface) = self.surface.as_ref() else {
                 return;
             };
+            if self.queue.is_none()
+                || self.config.is_none()
+                || self.pipeline.is_none()
+                || self.bind_group.is_none()
+            {
+                return;
+            }
             match surface.get_current_texture() {
                 Ok(f) => f,
                 Err(e) => {
@@ -2759,12 +2876,17 @@ impl App {
                 }
             }
         };
+        let active_bind = if use_hi {
+            self.hi_bind_group.as_ref()
+        } else {
+            self.bind_group.as_ref()
+        };
         let (Some(_surface), Some(queue), Some(config), Some(pipeline), Some(bind_group)) = (
             &self.surface,
             &self.queue,
             &self.config,
             &self.pipeline,
-            &self.bind_group,
+            active_bind,
         ) else {
             return;
         };
@@ -2812,59 +2934,67 @@ impl App {
         } else {
             None
         };
-        let band = if self.full_upload {
-            None
+        if use_hi {
+            // The high-res target was uploaded above. Force a full raster
+            // upload if a later frame falls back to Original quality.
+            self.full_upload = true;
+            self.fb.reset_dirty();
         } else {
-            self.fb.dirty_band()
-        };
-        match band {
-            Some((y0, y1)) if y1 > y0 => {
-                let row_bytes = (W * 4) as usize;
-                let slice = &self.fb.pixels[(y0 as usize) * row_bytes..(y1 as usize) * row_bytes];
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: self.tex.as_ref().unwrap(),
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    slice,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(W * 4),
-                        rows_per_image: Some(y1 - y0),
-                    },
-                    wgpu::Extent3d {
-                        width: W,
-                        height: y1 - y0,
-                        depth_or_array_layers: 1,
-                    },
-                );
+            let band = if self.full_upload {
+                None
+            } else {
+                self.fb.dirty_band()
+            };
+            match band {
+                Some((y0, y1)) if y1 > y0 => {
+                    let row_bytes = (W * 4) as usize;
+                    let slice =
+                        &self.fb.pixels[(y0 as usize) * row_bytes..(y1 as usize) * row_bytes];
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: self.tex.as_ref().unwrap(),
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        slice,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(W * 4),
+                            rows_per_image: Some(y1 - y0),
+                        },
+                        wgpu::Extent3d {
+                            width: W,
+                            height: y1 - y0,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                _ => {
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: self.tex.as_ref().unwrap(),
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &self.fb.pixels,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(W * 4),
+                            rows_per_image: Some(H),
+                        },
+                        wgpu::Extent3d {
+                            width: W,
+                            height: H,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
             }
-            _ => {
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: self.tex.as_ref().unwrap(),
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &self.fb.pixels,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(W * 4),
-                        rows_per_image: Some(H),
-                    },
-                    wgpu::Extent3d {
-                        width: W,
-                        height: H,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
+            self.full_upload = false;
+            self.fb.reset_dirty();
         }
-        self.full_upload = false;
-        self.fb.reset_dirty();
         if let Some(t) = t0u {
             self.prof.upload_ms += t.elapsed().as_secs_f64() * 1000.0;
             self.prof.uploads += 1;
@@ -3140,6 +3270,10 @@ impl ApplicationHandler for App {
                     } else {
                         None
                     };
+                    let record_vector = self.sim.is_vector_quality();
+                    if record_vector {
+                        self.fb.start_recording();
+                    }
                     self.renderer.render_into(
                         &self.sim,
                         &self.pack,
@@ -3173,6 +3307,11 @@ impl ApplicationHandler for App {
                         self.renderer
                             .draw_text(&mut self.fb, 4, 4, 10.0, [255, 80, 80], &txt);
                     }
+                    let vector_cmds = if record_vector {
+                        self.fb.take_commands()
+                    } else {
+                        None
+                    };
                     // Hover cursor: pointer over any clickable zone (cont641 #9).
                     let hov =
                         hs_render::hit_test(&self.zones, self.mouse.0 as f32, self.mouse.1 as f32)
@@ -3187,7 +3326,7 @@ impl ApplicationHandler for App {
                             });
                         }
                     }
-                    self.draw();
+                    self.draw(vector_cmds.as_deref());
                 } else if self.prof.on {
                     self.prof.skipped += 1;
                 }
@@ -3457,6 +3596,11 @@ fn default_app() -> App {
         surface_ok: false,
         configure_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         tex: None,
+        bind_layout: None,
+        hi_tex: None,
+        hi_bind_group: None,
+        hi_size: (0, 0),
+        native_vec: hs_render::NativeVectorReplayer::new(),
         tex_view: None,
         pipeline: None,
         bind_group: None,

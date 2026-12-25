@@ -639,6 +639,8 @@ impl VectorReplayer {
                 color,
                 alpha,
                 rotation,
+                device_text: _,
+                device_gamma: _,
                 glyphs,
             } => {
                 main.save();
@@ -665,7 +667,7 @@ impl VectorReplayer {
                     if cur_bold != Some(bold) {
                         let weight = if bold { "bold" } else { "normal" };
                         let font = format!(
-                            "{} {:.2}px Arial, Helvetica, sans-serif",
+                            "{} {:.2}px HSArial, Arial, Helvetica, sans-serif",
                             weight, *size as f64
                         );
                         main.set_font(&font);

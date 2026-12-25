@@ -3,10 +3,16 @@ name = "hs-render"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# Native (desktop/Android/iOS) high-resolution CPU vector replay (Phase B).
+# Web uses Canvas2D replay in hs-web, so wasm builds never pull tiny-skia.
+native-vector = ["dep:tiny-skia"]
 [dependencies]
 hs-core = { path = "../hs-core" }
 hs-assets = { path = "../hs-assets" }
 ab_glyph = "0.2"
+tiny-skia = { version = "0.11", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 serde_json = "1.0" # profile_bench example only (cont915)

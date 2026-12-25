@@ -9,6 +9,30 @@ release workflow extracts the section matching the pushed tag and
 publishes it as the release body. **Add a new section at the top
 (in the same commit as the release) before tagging.**
 
+## [2.2.0] — 2026-12-25
+
+### Added
+
+- **High-resolution native New quality:** desktop, Android, and iOS now replay the recorded vector command stream at the physical viewport resolution through tiny-skia and a high-resolution wgpu texture, keeping text, shapes, and gradients crisp at any display scale. **Original** quality remains the bit-exact 640×300 rasterizer, and oversized viewports or empty frames fall back safely to it.
+- **Android immersive fullscreen:** `HunterActivity` hides the status and navigation bars, supports transient swipe reveal, re-hides on resume/focus, and draws into the landscape cutout.
+- **Mission 90 vector sprites (`New` quality):** vectorized Flash-drawn Hunter special form, GM, and True Zakum frames with SWF layering, affine transforms, and spawn/elite tinting; `Original` retains the untouched bitmaps.
+- **Packed Arial on Web:** web builds ship `arial_full.ttf` and `arial_bold.ttf` as `HSArial` and wait for them to load before New-quality Canvas text, keeping glyph metrics consistent across operating systems.
+- **Device-font ink parity in native replay:** recorded glyph runs carry per-field device-text gamma so replayed text matches the CPU/web ink weight.
+
+### Changed
+
+- **Flash Projector text alignment:** calibrated dynamic text baselines, gutters, and field positions across Shop, Curiosity Shop, Total Stats, Missions, Badges, Options, and HUD; restored Curiosity Shop `"(non-refundable)"` subtext; recentered the XP counter; floored scaled HUD device-font sizes to Flash letter spacing; comma-formatted Shop GP (`5,000`).
+- **Uniform Arial font slots:** regular and bold text use consistent full Arial faces, fixing mismatched glyph heights and widths caused by mixing SWF subset glyphs.
+- **Combat rendering:** static ground and scene layers now draw beneath dynamic monsters, arrows, and damage numbers; the ground line renders as a crisp single row; boss HP bar/hit-debug layering matches the SWF order.
+- **Renderer performance:** reused thread-local scratch buffers, skipped command cloning when not recording, cached glyph coverage, batched solid full-coverage path runs, precomputed polygon row crossings, and culled stroke edges — about 27% lower panel render time with pixel-identical output and near-zero hot-path allocations.
+- **Repository hygiene:** local build snapshots and root `hunterstory.swf` are untracked and ignored.
+
+### Fixed
+
+- **Badge card corruption:** non-numeric keys in the badge map no longer zero out every regular badge card.
+- **Mission 77 placeholder color:** empty option slots no longer overwrite the black replacement text with blue/red frame-1 color.
+- **Native high-resolution texture safety:** replay is skipped when viewport dimensions exceed the GPU texture limit, falling back to the raster path.
+
 ## [2.1.1] — 2026-12-20
 
 ### Added

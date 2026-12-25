@@ -44,6 +44,7 @@ text = open(path).read()
 open(path, "w").write(text.replace("__HS_VERSION__", ver))
 PYEOF
 cp web/icon.png "$DIST/icon.png"
+cp assets/pack/arial_full.ttf assets/pack/arial_bold.ttf "$DIST/"
 echo "ok: $DIST ($(du -sh "$DIST" | cut -f1))"
 
 # Web is the one platform that ships multiple loose files, so zip them into

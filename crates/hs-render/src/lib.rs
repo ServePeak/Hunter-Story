@@ -17,8 +17,12 @@ use hs_core::{apply_commas, Phase, Sim, BADGES, MISSIONS, WEAPONS};
 mod framebuffer;
 mod swf_vectors;
 mod vector;
+#[cfg(feature = "native-vector")]
+mod vector_native;
 pub use framebuffer::Framebuffer;
 pub use vector::{DrawCmd, GlyphCmd, PathGradient, PathOp};
+#[cfg(feature = "native-vector")]
+pub use vector_native::NativeVectorReplayer;
 
 /// Framebuffer width in pixels (stage width).
 pub const W: u32 = FRAME_W;
@@ -196,8 +200,8 @@ pub fn hit_test(zones: &[Zone], x: f32, y: f32) -> Option<UiAction> {
     None
 }
 
-type GlyphKey = (u8, u16, u32, u32, u32);
-type GlyphEntry = (f32, f32, Vec<(i32, i32, f32)>);
+type GlyphKey = (u8, u16, u32, u32, u32, u32);
+type GlyphEntry = Vec<(i16, i16, f32)>;
 
 /// CPU renderer: Sim + AssetPack -> Framebuffer + zones.
 /// Owns font programs and the glyph raster cache; stateless per frame
@@ -237,9 +241,14 @@ pub struct Renderer {
     // detached before drawing so this borrow never overlaps framebuffer writes
     // or glyph-cache borrows.
     layout_scratch: std::cell::RefCell<Vec<PlacedGlyph>>,
+    /// True while drawing Flash device-font (DefineEditText) fields.
+    device_text: std::cell::Cell<bool>,
+    /// Coverage gamma while `device_text` is active (default 0.7; callers may
+    /// temporarily override it for measured small-size fields, e.g. mana).
+    device_gamma: std::cell::Cell<f32>,
     // cont808 NEW-100a: reusable glyph-miss coverage scratch (was Vec::new
     // per miss; paired primitive A/B 4.28x). Contents moved into cache.
-    glyph_pix_scratch: std::cell::RefCell<Vec<(i32, i32, f32)>>,
+    glyph_pix_scratch: std::cell::RefCell<Vec<(i16, i16, f32)>>,
     // cont789 LOOP2b: per-font [u16;128] ASCII GlyphId tables built once in
     // new(); same gid values as cmap lookups (pure function of font).
     ascii_gid: [[u16; 128]; 4],
@@ -277,6 +286,10 @@ struct ScaledFonts<'a> {
     bold_sub: Option<ab_glyph::PxScaleFont<&'a FontArc>>,
     full: Option<ab_glyph::PxScaleFont<&'a FontArc>>,
 }
+
+/// Coverage gamma applied to Flash device-font (DefineEditText) fields by
+/// default. Smaller glyphs can override this via `Renderer::device_gamma`.
+const DEFAULT_DEVICE_GAMMA: f32 = 0.7;
 
 // cont686 Phase 3: TextLayout scaffolding removed; layout_line returns
 // (placements, width) directly and ScaledFonts is constructed per call.
@@ -375,6 +388,8 @@ impl Renderer {
             last_panel: std::cell::Cell::new(Panel::Intro),
             glyph_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             layout_scratch: std::cell::RefCell::new(Vec::new()),
+            device_text: std::cell::Cell::new(false),
+            device_gamma: std::cell::Cell::new(DEFAULT_DEVICE_GAMMA),
             glyph_pix_scratch: std::cell::RefCell::new(Vec::new()),
             ascii_gid,
         }
@@ -461,9 +476,9 @@ impl Renderer {
     ///
     /// This intentionally mirrors the former text_width + draw_text_font
     /// arithmetic operation-for-operation: regular text may fall back to the
-    /// full font per glyph, while bold text advances with Bold but may use
-    /// BoldSub outlines. Returning the width and placements together removes
-    /// the second cmap/kern/advance pass from draw_field*.
+    /// full font per glyph, while bold text uses FontSlot::Bold uniformly.
+    /// Returning the width and placements together removes the second
+    /// cmap/kern/advance pass from draw_field*.
     fn layout_width_only(&self, slot: FontSlot, size: f32, s: &str) -> f32 {
         // Cont686 parity note: alignment width historically came from
         // text_width/text_width_bold, whose kern pairs use DEVICE gids (for
@@ -487,7 +502,7 @@ impl Renderer {
             }
             let mut active_slot = slot;
             let mut gid = self.gid_of(slot, ch);
-            if slot == FontSlot::Regular && gid.0 == 0 && ch != ' ' {
+            if slot == FontSlot::Regular {
                 let fgid = self.gid_of(FontSlot::Full, ch);
                 if fgid.0 != 0 {
                     active_slot = FontSlot::Full;
@@ -507,6 +522,16 @@ impl Renderer {
             prev = Some((advance_gid, active_slot));
         }
         width
+    }
+
+    /// Flash hands DefineEditText (device font) fields to the OS rasterizer,
+    /// which renders ~12-22% more ink than plain unhinted coverage.
+    #[inline]
+    fn boost(&self, cov: f32) -> f32 {
+        if !self.device_text.get() || cov <= 0.0 || cov >= 1.0 {
+            return cov;
+        }
+        cov.powf(self.device_gamma.get())
     }
 
     fn layout_line(
@@ -547,14 +572,11 @@ impl Renderer {
             let mut outline_slot = slot;
             let mut outline_gid = gid;
 
-            if slot == FontSlot::Bold && ch != ' ' {
-                let sgid = self.gid_of(FontSlot::BoldSub, ch);
-                if sgid.0 != 0 {
-                    outline_slot = FontSlot::BoldSub;
-                    outline_gid = sgid;
-                }
-            }
-            if slot == FontSlot::Regular && gid.0 == 0 && ch != ' ' {
+            // Keep all bold glyphs on FontSlot::Bold (arial_bold.ttf, upem 2048)
+            // and all regular glyphs on FontSlot::Full (arial_full.ttf, upem 2048):
+            // mixing either with the 1024-upem SWF subsets (1205/1191, missing
+            // J/Z/9/G/etc.) produced mismatched glyph heights (~19% smaller J/Z/9).
+            if slot == FontSlot::Regular {
                 let fgid = self.gid_of(FontSlot::Full, ch);
                 if fgid.0 != 0 {
                     active_slot = FontSlot::Full;
@@ -567,18 +589,14 @@ impl Renderer {
             let active_scaled = self.scaled_for(&mut fonts, active_slot, size);
             if let Some((pgid, pslot, _)) = prev {
                 if pslot == active_slot {
-                    // Legacy parity (cont686 Phase 3): the old draw path kerns
-                    // against the OUTLINE gid (1205 subset gid for bold-sub
-                    // glyphs), even though advances use the device gid. Width
-                    // measurement (text_width_bold) kerns device gids; keep both.
                     let kern = active_scaled.kern(pgid, outline_gid);
                     caret_x += kern;
                     width += kern;
                 }
             }
 
-            // BoldSub is outline-only; all advances remain with Bold. Regular
-            // fallback advances and outlines both use Full.
+            // Regular fallback advances and outlines both use Full. Bold uses
+            // FontSlot::Bold uniformly for advances, outlines, and kerning.
             // cont789 LOOP2b: gid IS the Bold device gid on the Bold path
             // (only outline_gid diverges to BoldSub) - reuse, skip 2nd cmap.
             let advance_gid = gid;
@@ -622,6 +640,12 @@ impl Renderer {
                 color,
                 alpha,
                 rotation: None,
+                device_text: self.device_text.get(),
+                device_gamma: if self.device_text.get() {
+                    self.device_gamma.get()
+                } else {
+                    0.0
+                },
                 glyphs: mapped,
             });
         }
@@ -635,21 +659,25 @@ impl Renderer {
             let ogid = placed.gid;
             let oscaled = self.scaled_for(&mut fonts, placed.slot, size);
             let pscale = self.px_for_slot(placed.slot, size);
+            let gamma_bits = if self.device_text.get() {
+                self.device_gamma.get().to_bits()
+            } else {
+                0
+            };
             let key = (
                 placed.slot.index() as u8,
                 ogid.0,
                 pscale.x.to_bits(),
                 placed.caret_x.to_bits(),
                 placed.baseline_y.to_bits(),
+                gamma_bits,
             );
             // Replay in-place under the cache borrow: fb.blend never touches
             // the glyph cache, so holding the shared borrow is safe and avoids
             // cloning the coverage vector on every hit.
             let hit = {
                 let cache = self.glyph_cache.borrow();
-                cache.get(&key).map(|(minx, miny, pix)| {
-                    let minx = *minx;
-                    let miny = *miny;
+                cache.get(&key).map(|pix| {
                     // cont952 B8: full-coverage runs (cov*alpha>=1.0,
                     // consecutive rounded x on one row) fill directly -
                     // blend's opaque path writes the same [r,g,b,255].
@@ -659,8 +687,8 @@ impl Renderer {
                     let ink = [color[0], color[1], color[2], 255u8];
                     let (mut run_y, mut run_x0, mut run_x1) = (i32::MIN, 0i32, 0i32);
                     for (gx, gy, cov) in pix.iter() {
-                        let px = (minx + *gx as f32).round() as i32;
-                        let py = (miny + *gy as f32).round() as i32;
+                        let px = *gx as i32;
+                        let py = *gy as i32;
                         let a = *cov * alpha;
                         if a >= 1.0 && py == run_y && px == run_x1 {
                             run_x1 = px + 1;
@@ -702,21 +730,17 @@ impl Renderer {
                 let mut pix = std::mem::take(&mut *self.glyph_pix_scratch.borrow_mut());
                 pix.clear();
                 outlined.draw(|gx, gy, cov| {
-                    fb.blend(
-                        (bounds.min.x + gx as f32).round() as i32,
-                        (bounds.min.y + gy as f32).round() as i32,
-                        color[0],
-                        color[1],
-                        color[2],
-                        cov * alpha,
-                    );
-                    pix.push((gx as i32, gy as i32, cov));
+                    let px = (bounds.min.x + gx as f32).round() as i32;
+                    let py = (bounds.min.y + gy as f32).round() as i32;
+                    let eff = self.boost(cov);
+                    fb.blend(px, py, color[0], color[1], color[2], eff * alpha);
+                    pix.push((px as i16, py as i16, eff));
                 });
                 let mut cache = self.glyph_cache.borrow_mut();
                 if cache.len() > 20000 {
                     cache.clear();
                 }
-                cache.insert(key, (bounds.min.x, bounds.min.y, pix));
+                cache.insert(key, pix);
             }
         }
     }
@@ -782,6 +806,8 @@ impl Renderer {
                 color,
                 alpha: 1.0,
                 rotation: Some([px, py, -90.0]),
+                device_text: false,
+                device_gamma: 0.0,
                 glyphs: mapped,
             });
         }
@@ -1180,6 +1206,7 @@ impl Renderer {
             .ascent();
         let dy = size - ascent;
         let mut cy = y + dy;
+        self.device_text.set(true);
         for line in s.split('\n') {
             // cont789 LOOP2a-lite: left-aligned fields never use the measured
             // width (sx == x) - skip the whole second pass there. Center/right
@@ -1201,6 +1228,7 @@ impl Renderer {
             *self.layout_scratch.borrow_mut() = glyphs;
             cy += lh;
         }
+        self.device_text.set(false);
     }
 
     /// Bold variant of draw_field (font 1205 fields).
@@ -1623,11 +1651,15 @@ impl Renderer {
             let unlocked = !locked;
             // NOTE cont303 comment claimed btn1194 persists into frame2; tags prove
             // RemoveObject2 depth4 in 1197 f2 - locked rows have NO button (cont651).
-            // 1197 load assigns levelname color BEFORE frame2 text replacement:
-            // locked/placeholder text retains blue/red (cont621). Ours must too.
+            // 1197 load sets levelname_txt color on Frame 1's EditText 1195 (depth 6),
+            // using AS2 undefined <= 980 == false for empty b/c slots (0.0 in Rust).
+            // Frame 2 replaces depth 6 with fresh EditText 1196 (depth 1, default BLACK).
             let ncol = if m.a.odds == 13370.0 {
                 [0, 0, 255]
-            } else if m.a.odds <= 980.0 || m.b.odds <= 980.0 || m.c.odds <= 980.0 {
+            } else if m.a.odds <= 980.0
+                || (m.b.odds > 0.0 && m.b.odds <= 980.0)
+                || (m.c.odds > 0.0 && m.c.odds <= 980.0)
+            {
                 [255, 0, 0]
             } else {
                 BLACK
@@ -1636,34 +1668,34 @@ impl Renderer {
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 8.0,
+                    row_y as f32 + 5.25,
                     16.0,
                     ncol,
                     m.name,
                     2,
                     192,
                     Some(WHITE),
-                ); // 1195 align1 textw191.9
+                ); // 1195 align1 textw191.9 (Flash Projector baseline-matched)
             } else if m.is_placeholder() {
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 8.0,
+                    row_y as f32 + 5.25,
                     14.0,
-                    ncol,
+                    BLACK,
                     "(Placeholder for future mission)",
                     1,
                     397,
                     Some(WHITE),
-                ); // 1196 align2 textw396.9
+                ); // 1196 fresh EditText (default BLACK), align2 textw396.9
             } else if mid < 80 {
                 let need = (m.req_gp - s.totalgp).max(0.0) as i64;
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 8.0,
+                    row_y as f32 + 5.25,
                     14.0,
-                    ncol,
+                    BLACK,
                     &format!("{} Grade Points required.", need),
                     1,
                     397,
@@ -1673,9 +1705,9 @@ impl Renderer {
                 self.draw_field(
                     fb,
                     212.0,
-                    row_y as f32 + 8.0,
+                    row_y as f32 + 5.25,
                     14.0,
-                    ncol,
+                    BLACK,
                     "",
                     1,
                     397,
@@ -1944,7 +1976,7 @@ impl Renderer {
         // transiently per draw - draw immediately per row instead)
         let _ = &mut rows;
         let mut draw_row = |txt: &str, x: i32, y: i32, bw: i32| {
-            self.draw_field_b(fb, x as f32, y as f32, 11.0, BLACK, txt, 2, bw, None);
+            self.draw_field_b(fb, x as f32, y as f32 - 1.0, 11.0, BLACK, txt, 2, bw, None);
             // 1344-1362 font1205 bold
         };
         scratch.clear();
@@ -2049,8 +2081,8 @@ impl Renderer {
         // spleft 1240 rel1331 (34,185) => abs (66,237)
         self.draw_field(
             fb,
-            66.0,
-            237.0,
+            65.0,
+            235.0,
             14.0,
             BLACK,
             &format!("Skill points: {}", as_i(sim.save.skillpoints)),
@@ -2160,7 +2192,7 @@ impl Renderer {
             } else {
                 ("Click to add 5 points to a skill", [255, 255, 255])
             };
-            self.draw_field(fb, 28.0, 273.0, 14.0, col, txt, 0, 188, None);
+            self.draw_field(fb, 28.0, 272.0, 13.0, col, txt, 0, 188, None);
         }
     }
 
@@ -2353,7 +2385,7 @@ impl Renderer {
         self.draw_field_b(
             fb,
             192.1,
-            11.55,
+            9.55,
             16.0,
             [0, 0, 255],
             "Name of Bow",
@@ -2361,12 +2393,12 @@ impl Renderer {
             177,
             None,
         );
-        self.draw_field_b(fb, 386.0, 10.4, 19.0, [0, 0, 255], "ATK", 1, 51, None);
-        self.draw_field_b(fb, 453.5, 11.7, 16.0, [0, 0, 255], "Cost", 0, 98, None);
+        self.draw_field_b(fb, 386.0, 7.9, 19.0, [0, 0, 255], "ATK", 1, 51, None);
+        self.draw_field_b(fb, 453.5, 9.7, 16.0, [0, 0, 255], "Cost", 0, 98, None);
         self.draw_field(
             fb,
             5.0,
-            104.0,
+            102.0,
             23.0,
             BLACK,
             &apply_commas(s.totalscore),
@@ -2377,10 +2409,10 @@ impl Renderer {
         self.draw_field(
             fb,
             6.0,
-            43.0,
+            41.0,
             23.0,
             BLACK,
-            &format!("{}", as_i(s.totalgp)),
+            &apply_commas(s.totalgp),
             2,
             169,
             Some(WHITE),
@@ -2388,7 +2420,7 @@ impl Renderer {
         self.draw_field(
             fb,
             21.5,
-            250.0,
+            248.0,
             25.0,
             BLACK,
             &apply_commas(s.mesos),
@@ -2401,7 +2433,7 @@ impl Renderer {
         self.draw_field(
             fb,
             21.5,
-            172.0,
+            170.0,
             dsz,
             BLACK,
             &format!("{} ~ {}", mn, mx),
@@ -2445,7 +2477,7 @@ impl Renderer {
                 self.draw_field(
                     fb,
                     192.0,
-                    row_y + 9.85,
+                    row_y + 7.85,
                     16.0,
                     BLACK,
                     w.name,
@@ -2453,47 +2485,37 @@ impl Renderer {
                     177,
                     Some(WHITE),
                 );
-                self.draw_field(
-                    fb,
-                    386.0,
-                    row_y + 2.0,
-                    25.0,
-                    BLACK,
-                    &atktxt,
-                    1,
-                    50,
-                    Some(WHITE),
-                ); // 1462 rel-place +2 (cont651)
+                self.draw_field(fb, 386.0, row_y, 25.0, BLACK, &atktxt, 1, 50, Some(WHITE)); // 1462 rel-place +2 (cont651)
                 self.draw_field(
                     fb,
                     454.0,
-                    row_y + 9.8,
+                    row_y + 7.8,
                     16.0,
                     [255, 0, 0],
                     "You have this bow.",
                     0,
                     177,
                     Some(WHITE),
-                ); // 1465 rel-place +9.8 (cont651)
+                ); // 1465 rel-place +7.8 (Flash Projector baseline-matched)
             } else if locked {
                 let need = (w.req_s - s.totalscore) as i64;
                 self.draw_field(
                     fb,
                     193.0,
-                    row_y + 9.8,
+                    row_y + 6.8,
                     16.0,
                     BLACK,
                     &format!("- {} more points required -", need),
                     1,
                     376,
                     Some(WHITE),
-                ); // 1466 rel-place +9.8 (cont651)
+                ); // 1466 rel-place +6.8 (Flash Projector baseline-matched)
             } else {
                 let cost = sim.bow_cost(bid).unwrap_or(0.0);
                 self.draw_field(
                     fb,
                     192.0,
-                    row_y + 9.85,
+                    row_y + 7.85,
                     16.0,
                     BLACK,
                     w.name,
@@ -2501,21 +2523,11 @@ impl Renderer {
                     177,
                     Some(WHITE),
                 );
-                self.draw_field(
-                    fb,
-                    386.0,
-                    row_y + 2.0,
-                    25.0,
-                    BLACK,
-                    &atktxt,
-                    1,
-                    50,
-                    Some(WHITE),
-                ); // 1464 rel-place +2 (cont651)
+                self.draw_field(fb, 386.0, row_y, 25.0, BLACK, &atktxt, 1, 50, Some(WHITE)); // 1464 rel-place +2 (cont651)
                 self.draw_field(
                     fb,
                     454.0,
-                    row_y + 2.0,
+                    row_y,
                     25.0,
                     BLACK,
                     &apply_commas(cost),
@@ -2541,7 +2553,7 @@ impl Renderer {
         self.draw_field(
             fb,
             345.45,
-            250.0,
+            248.0,
             23.0,
             BLACK,
             &format!("Page {}", off / 5 + 1),
@@ -2629,7 +2641,7 @@ impl Renderer {
             fb,
             FontSlot::Regular,
             431.8,
-            20.0,
+            24.0,
             22.0,
             BLACK,
             "CURIOSITY SHOP",
@@ -2660,7 +2672,7 @@ impl Renderer {
             fb,
             FontSlot::Regular,
             364.0,
-            165.0,
+            168.0,
             16.0,
             BLACK,
             "Stat Sheet",
@@ -2669,8 +2681,8 @@ impl Renderer {
         self.draw_layout_line(
             fb,
             FontSlot::Regular,
-            526.0,
-            157.0,
+            525.0,
+            163.0,
             25.0,
             BLACK,
             "1234",
@@ -2679,7 +2691,7 @@ impl Renderer {
         self.draw_field(
             fb,
             5.0,
-            104.0,
+            102.0,
             23.0,
             BLACK,
             &apply_commas(s.totalscore),
@@ -2690,7 +2702,7 @@ impl Renderer {
         self.draw_field(
             fb,
             21.5,
-            250.0,
+            248.0,
             25.0,
             BLACK,
             &apply_commas(s.mesos),
@@ -2702,7 +2714,7 @@ impl Renderer {
         self.draw_field(
             fb,
             21.5,
-            172.0,
+            170.0,
             if mn > 9999 { 19.0 } else { 25.0 },
             BLACK,
             &format!("{} ~ {}", mn, mx),
@@ -2716,7 +2728,7 @@ impl Renderer {
             self.draw_field(
                 fb,
                 257.0,
-                68.0,
+                66.0,
                 16.0,
                 BLACK,
                 "All skill points have been reset.",
@@ -2729,7 +2741,7 @@ impl Renderer {
             self.draw_field(
                 fb,
                 261.0,
-                68.0,
+                66.0,
                 16.0,
                 BLACK,
                 "SP Reset",
@@ -2740,7 +2752,7 @@ impl Renderer {
             self.draw_field(
                 fb,
                 454.0,
-                60.0,
+                58.0,
                 25.0,
                 BLACK,
                 &apply_commas(spc),
@@ -2763,13 +2775,13 @@ impl Renderer {
         // frame2 after any buy this session (name only, align2 w380 abs x257, no button/cost);
         // else frame1 Fortune Cookie cost1. Re-entry reload resets to load state.
         if let Some(m) = sim.fortune_msg {
-            self.draw_field(fb, 257.0, 119.0, 16.0, BLACK, m, 1, 376, Some(WHITE));
+            self.draw_field(fb, 257.0, 117.0, 16.0, BLACK, m, 1, 376, Some(WHITE));
         // frame2 name 1548 textw376
         } else if s.canzakum && !s.dynascoretype && s.ascents > 0.0 {
             self.draw_field(
                 fb,
                 261.0,
-                119.0,
+                117.0,
                 16.0,
                 BLACK,
                 "% Score Display",
@@ -2780,7 +2792,7 @@ impl Renderer {
             self.draw_field(
                 fb,
                 454.0,
-                112.0,
+                110.0,
                 25.0,
                 BLACK,
                 &format!("{}", sim.score_type_cost() as i64),
@@ -2802,7 +2814,7 @@ impl Renderer {
             self.draw_field(
                 fb,
                 261.0,
-                119.0,
+                117.0,
                 16.0,
                 BLACK,
                 "Fortune Cookie",
@@ -2810,7 +2822,7 @@ impl Renderer {
                 177,
                 Some(WHITE),
             );
-            self.draw_field(fb, 454.0, 112.0, 25.0, BLACK, "1", 2, 128, Some(WHITE)); // 1545 textw128
+            self.draw_field(fb, 454.0, 110.0, 25.0, BLACK, "1", 2, 128, Some(WHITE)); // 1545 textw128
             Self::draw_disc(fb, 592.0, 109.55, [0, 0, 0]); // btn1546 disc (cont680)
             Self::zone(
                 zones,
@@ -2828,7 +2840,7 @@ impl Renderer {
             self.draw_field(
                 fb,
                 261.0,
-                209.0,
+                207.0,
                 16.0,
                 BLACK,
                 " Ascendance Test",
@@ -2860,7 +2872,17 @@ impl Renderer {
             } else {
                 "99,999,999"
             };
-            self.draw_field(fb, 454.0, 202.0, 25.0, BLACK, asc_cost, 2, 128, Some(WHITE)); // 1564 textw128
+            self.draw_field(fb, 454.0, 200.0, 25.0, BLACK, asc_cost, 2, 128, Some(WHITE)); // 1564 textw128
+            self.draw_layout_line(
+                fb,
+                FontSlot::Regular,
+                508.1,
+                228.0,
+                10.0,
+                BLACK,
+                "(non-refundable)",
+                1.0,
+            ); // 1567 inside 1568 @(491.1,199.6) + (-43,26.35) + xOffset 60
             Self::draw_disc(fb, 592.1, 199.6, [0, 0, 0]); // btn1565 disc (cont680)
             Self::zone(
                 zones,
@@ -3221,7 +3243,7 @@ impl Renderer {
             fb,
             FontSlot::Regular,
             46.85,
-            10.9,
+            14.9,
             27.0,
             BLACK,
             "Key Config",
@@ -4720,7 +4742,7 @@ impl Renderer {
         self.draw_field(
             fb,
             11.0,
-            33.0,
+            27.88,
             54.0,
             BLACK,
             &apply_commas(s.alltotalpoints),
@@ -4731,7 +4753,7 @@ impl Renderer {
         self.draw_field(
             fb,
             11.0,
-            123.0,
+            121.0,
             25.0,
             [255, 102, 0],
             &apply_commas(s.alltotaldamage),
@@ -4742,7 +4764,7 @@ impl Renderer {
         self.draw_field(
             fb,
             36.0,
-            181.0,
+            176.2,
             40.0,
             [255, 0, 0],
             &apply_commas(s.alltotalkills),
@@ -4753,7 +4775,7 @@ impl Renderer {
         self.draw_field(
             fb,
             61.5,
-            255.3,
+            252.3,
             30.0,
             [0, 0, 255],
             &apply_commas(s.alltotalcrits),
@@ -4764,7 +4786,7 @@ impl Renderer {
         self.draw_field(
             fb,
             252.0,
-            123.0,
+            118.2,
             40.0,
             [102, 0, 102],
             &apply_commas(s.alltotalmissions),
@@ -4775,7 +4797,7 @@ impl Renderer {
         self.draw_field(
             fb,
             280.05,
-            192.9,
+            189.87,
             32.0,
             [0, 102, 0],
             &apply_commas(s.alltotalwins),
@@ -4786,7 +4808,7 @@ impl Renderer {
         self.draw_field(
             fb,
             252.0,
-            255.0,
+            251.0,
             30.0,
             [102, 51, 0],
             &apply_commas(s.alltotalarrows),
@@ -4797,7 +4819,7 @@ impl Renderer {
         self.draw_field(
             fb,
             454.0,
-            136.0,
+            133.35,
             28.0,
             [255, 0, 51],
             &apply_commas(s.alltotallosses),
@@ -4808,7 +4830,7 @@ impl Renderer {
         self.draw_field(
             fb,
             520.0,
-            198.0,
+            195.35,
             28.0,
             [204, 153, 51],
             &apply_commas(s.alltotalquits),
@@ -4984,12 +5006,9 @@ impl Renderer {
     fn render_badges(&self, sim: &Sim, fb: &mut Framebuffer, zones: &mut Vec<Zone>) {
         let s = &sim.save;
         let off = s.badgepageoffset.clamp(0.0, 20.0) as i32;
-        let mut earned = 0i64;
-        for b in BADGES.iter() {
-            if s.badge(b.key) {
-                earned += 1;
-            }
-        } // howmanybadges=86 loop; text still says 83 (SWF verbatim)
+        // SWF howmanybadges loop is numeric 1..=86 only (text still says 83,
+        // verbatim); secret badges x1..x4 and the 402 joke entry are not counted.
+        let earned = BADGES.iter().take(86).filter(|b| s.badge(b.key)).count() as i64;
         Self::draw_badge_header_shield(fb, sim.is_vector_quality());
         fb.fill_path(swf_vectors::BADGES_TITLE_OPS, [255, 204, 0, 255]);
         Self::draw_arrow_tri(fb, 592.3, 12.35, 2);
@@ -4998,14 +5017,14 @@ impl Renderer {
         self.draw_field_b(
             fb,
             19.4,
-            273.3,
+            270.3,
             20.0,
             [255, 204, 0],
             &format!("You've earned {} of 83 badges so far.", earned),
             1,
             451,
             None,
-        ); // 1606 (cont470; was "out of")
+        ); // 1606 (cont470; Flash Projector baseline-matched)
            // scrollsphere: script positions _y = 54 + offset*118/badgepages (1603 sprite, page_txt inside).
         let pages = sim.badge_pages().max(1) as f32;
         let sy = 54.0 + off as f32 * 118.0 / pages;
@@ -5048,6 +5067,11 @@ impl Renderer {
             UiAction::Page(Panel::Badges, 1),
             "badge-next",
         ); // 1590 rot-90: x'=y+593.9, y'=-x+246
+
+        // Numeric highbadge (1..=86) only: BADGES also contains x1..x4/402,
+        // so scanning it for the last earned key would let any secret badge
+        // parse-fail to 0 and hide every regular card.
+        let highbadge = sim.badge_high();
         for j in 0..7i32 {
             let bid = off * 7 + j + 1;
             let (cx, cy) = if j < 3 {
@@ -5058,12 +5082,6 @@ impl Renderer {
             let b = BADGES.get((bid - 1) as usize);
             if let Some(b) = b {
                 let has = s.badge(b.key);
-                let highbadge = BADGES
-                    .iter()
-                    .rev()
-                    .find(|b| s.badge(b.key))
-                    .and_then(|b| b.key.parse::<i32>().ok())
-                    .unwrap_or(0);
                 if bid > highbadge {
                     continue;
                 } // 1600 load: bid>highbadge -> gotoAndStop(4) blank card
@@ -5590,39 +5608,345 @@ impl Renderer {
     }
     fn render_combat(&self, sim: &Sim, pack: &AssetPack, fb: &mut Framebuffer) {
         fb.fill_rect(0, 0, 640, 300, WHITE);
+        let s = &sim.save;
+
+        // Static DefineSprite_1444 timeline (AS2 negative depths -16383..-16333):
+        // drawn BEFORE dynamic duplicateMovieClip monsters, arrows, and damage numbers.
+        // depth 1: ground
         fb.stroke_fill_rect(
             0.0,
-            260.0,
+            260.5, // Flash draws the 1px ground line as one crisp row (y=260)
             640.0,
-            40.0,
+            39.5,
             1.0,
             [0, 0, 0, 255],
             [0, 153, 0, 255],
         );
-        let s = &sim.save;
+        // depth 6: hunter 1406 load: frame1 +1 per level>=20,30,...,110 (11 frames); missionid==90 -> frame12.
+        // (X1 has no special frame - it enters at level>=160 so level-based frame 11 applies.)
+        let hf = Self::hunter_frame(s);
+        if hf == 11 && sim.is_vector_quality() {
+            swf_vectors::draw_hunter_mission90(fb, 53.0, 193.0);
+        } else {
+            self.blit(fb, pack, "hunter", hf, 53.0, 193.0, 1.0, true, 1.0); // 1406 abs (53,193) = rel(52,194)+root(1,-1) (cont654)
+        }
+        // depth 8: hitdebug_txt (1407 white; btn1443 '?' sets textColor 0)
+        let hcol: [u8; 3] = if sim.hit_testing {
+            BLACK
+        } else {
+            [255, 255, 255]
+        };
+        self.draw_field(
+            fb,
+            383.0,
+            58.0,
+            13.0,
+            hcol,
+            &format!("hitTesting {} arrows per monster per frame", sim.arrowsout),
+            2,
+            250,
+            None,
+        ); // 1407 text-top = place58+0 (cont369; was FFDec-fitted 57)
+           // depth 9: point_txt (1408)
+        self.draw_field(
+            fb,
+            8.0,
+            29.45,
+            15.0,
+            BLACK,
+            &format!("Points: {}", apply_commas(sim.fakepoints.round())),
+            0,
+            250,
+            None,
+        ); // 1408 place abs (8,31.45) fh15 (Flash Projector baseline-matched)
+           // depth 12: shotpow_txt (1409)
+        if sim.bowpower > 0.0 && sim.bowpower <= s.bowwindmax {
+            // SWF text retains 100% at cap (cont604)
+            let pct = if s.bowwindmax > 0.0 {
+                (100.0 * sim.bowpower / s.bowwindmax).round() as i64
+            } else {
+                0
+            };
+            self.draw_field(
+                fb,
+                8.0,
+                56.4,
+                16.0,
+                BLACK,
+                &format!("Power: {}%", pct),
+                0,
+                135,
+                None,
+            ); // 1409 abs (8,56.4) (cont654)
+        }
+        // depth 15: arrowtype_mc (1414 + 1413)
+        let atf = if sim.specmult <= 1.0 {
+            0usize
+        } else if sim.specmult <= 1.25 {
+            1
+        } else if sim.specmult <= 1.5 {
+            2
+        } else if sim.specmult <= 1.75 {
+            3
+        } else {
+            4
+        };
+        swf_vectors::draw_arrowtype_icon(fb, atf, 153.3, 29.05, sim.is_vector_quality()); // 1414 abs (153.3,29.05)
+        if atf > 0 {
+            self.draw_field_b(
+                fb,
+                175.3,
+                47.0,
+                12.0,
+                BLACK,
+                &format!("{}", as_i(sim.specarrow)),
+                2,
+                26,
+                None,
+            );
+        } // 1413 xmin5.9: text-left=place+7.9, textw26
+          // depth 18: shottype_mc (1415)
+        let sta = if sim.wantshot > 0 { 0.5 } else { 1.0 };
+        let show_st = if sim.wantshot > 0 {
+            sim.wantshot
+        } else {
+            sim.shottype
+        }; // 1443 keyPress: icon shows pending skill dimmed
+        if show_st > 1 {
+            swf_vectors::draw_shottype_icon(
+                fb,
+                show_st.clamp(1, 14),
+                205.35,
+                28.05,
+                sta,
+                sim.is_vector_quality(),
+            );
+            // 1415 abs (205.35,28.05)
+        }
+        // depth 20: kill_txt (1416)
+        self.draw_field(
+            fb,
+            249.5,
+            32.6,
+            16.0,
+            BLACK,
+            &format!("{}", as_i(sim.killcount.max(0.0))),
+            0,
+            100,
+            None,
+        ); // 1416 edit field (Flash Projector baseline-matched)
+           // depths 21, 23, 25: mnow, mend, mstart (DefineShape 1417)
+        swf_vectors::draw_fill_transformed(
+            fb,
+            swf_vectors::COMBAT_MARKER_OPS,
+            sim.mnow as f32 + 1.0,
+            260.0,
+            1.0,
+            1.0,
+            [255, 255, 0, 255],
+        ); // mnow abs (exact SWF DefineShape 1417)
+        swf_vectors::draw_fill_transformed(
+            fb,
+            swf_vectors::COMBAT_MARKER_OPS,
+            sim.mend as f32 + 1.0,
+            260.0,
+            1.0,
+            1.0,
+            [255, 0, 0, 255],
+        ); // mend abs
+        swf_vectors::draw_fill_transformed(
+            fb,
+            swf_vectors::COMBAT_MARKER_OPS,
+            sim.mstart as f32 + 1.0,
+            260.0,
+            1.0,
+            1.0,
+            [0, 0, 255, 255],
+        ); // mstart abs
+           // depth 27: mpbar_mc (1424)
+           // cont685: mpbar analytic (sprite1424 scale .7466/.7469 at abs (153.3,64.15);
+           // bg 1419 fill-only, fill 1421 blue, border 1423 stroke 2px*.747=1.49).
+           // (Was hard fill_rects; baked frame3 fringe showed around them.)
+        fb.fill_rect_cov(153.3, 64.15, 86.6, 15.68, [102, 153, 153, 255]);
+        let mpf = if s.mp > 0.0 { sim.mpout / s.mp } else { 0.0 };
+        // SWF _xscale is unclamped: negative mpout mirrors the fill left of the
+        // bar (no mask on 1424); >1 overshoots right. Match both (cont607).
+        let fw = (86.6 * mpf) as f32;
+        if fw >= 0.0 {
+            fb.fill_rect_cov(153.3, 64.15, fw.min(86.6), 15.68, [0, 0, 255, 255]);
+        } else {
+            fb.fill_rect_cov(153.3 + fw, 64.15, -fw, 15.68, [0, 0, 255, 255]);
+        }
+        fb.stroke_rect_cov(153.3, 64.15, 86.6, 15.68, 1.49, [0, 0, 0, 255]);
+        // fill_mc plain blue (0,0,255), no CXFORM in 1424
+        // Projector's CoreText hinting weights 11px glyph stems heavier than
+        // our unhinted rasterizer; 0.5 gamma matches measured Projector ink
+        // (97.6%) for this field without changing other 11px device text.
+        self.device_gamma.set(0.5);
+        self.draw_field(
+            fb,
+            159.3,
+            63.8,
+            11.0,
+            [255, 255, 255],
+            &format!("{}/{}", as_i(sim.mpout), as_i(s.mp)),
+            1,
+            75,
+            None,
+        ); // 1422 abs (159.3,62.8) (Flash Projector baseline-matched)
+        self.device_gamma.set(DEFAULT_DEVICE_GAMMA);
+        // depth 33: hpbar_mc (1429)
+        if sim.bossfight {
+            if let Some((hp, maxhp)) = sim.boss_hp() {
+                // hpbar_mc 1429 frame2 at (335.4,6.0) scale (.7466,.7448): bg 1425 400x24 RGB(158,97,97);
+                // fill 1420 red scaled (3.448,1.143)=400x24, script _xscale=40000*hp/(maxhp*116) (fraction of 400);
+                // border 1428 black stroke 2 (20 twips) around 400x24; hp_txt rel (62,1.9), bossname rel (122.5,26)
+                // cont685: analytic - abs (336.4,5.0) 298.6x17.9 (1429 scale
+                // .7466/.7448 of 400x24), stroke 2px*.747=1.49 (1425/1428).
+                fb.fill_rect_cov(336.4, 5.0, 298.6, 17.9, [158, 97, 97, 255]);
+                let f = if maxhp > 0.0 {
+                    (hp / maxhp).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                fb.fill_rect_cov(336.4, 5.0, (298.6 * f) as f32, 17.9, [255, 0, 0, 255]);
+                fb.stroke_rect_cov(336.4, 5.0, 298.6, 17.9, 1.49, [0, 0, 0, 255]);
+                let hp_txt = if sim.boss_present() {
+                    hs_core::save::fmt_as2(hp)
+                } else {
+                    "undefined".to_string()
+                };
+                self.draw_field_b(
+                    fb,
+                    382.7,
+                    3.94,
+                    13.0,
+                    [255, 255, 255],
+                    &format!("{}/{}", hp_txt, hs_core::save::fmt_as2(maxhp)),
+                    1,
+                    206,
+                    None,
+                ); // 1426 fh18*0.74655=13.44, textw275.5*.7466=205.7 (Flash Projector baseline-matched)
+                self.draw_field_b(fb, 429.3, 23.29, 13.0, BLACK, sim.spawna.boss, 2, 206, None);
+                // 1427 fh18*0.74655=13.44 (Flash Projector baseline-matched)
+            }
+        }
+        // depth 40: arrowcounter2_txt (1430)
+        let shown = "Gimme a 'C'! Gimme an 'R'! Gimme an 'O'! Gimme a 'V'! Gimme a 'Y'! What does that spell?"; // 1430 initialText verbatim (never changes; J only recolors at mlast==0)
+        let acol = if sim.mlast_white {
+            [255, 255, 255]
+        } else {
+            [0, 153, 0]
+        }; // SWF: white only from exact-zero J press this mission (cont620)
+        self.draw_field(fb, 20.0, 284.0, 13.0, acol, shown, 1, 594, None); // 1430 textw593.8
+                                                                           // depth 43: expbar_mc (1436 @(5,5): bg 1433 300x21 (0,153,0); fill width = 300*fakexp/exptnl; exp_txt rel(19,2) w258 fh16 a2)
+                                                                           // cont685: analytic - sprite1436 scale .8713 at abs (6,4): bg 1433
+                                                                           // 300x21 -> 261.4x18.3, stroke 2px*.8713=1.74 (bg shape's own).
+        fb.stroke_fill_rect(
+            6.0,
+            4.0,
+            261.4,
+            18.3,
+            1.74,
+            [0, 0, 0, 255],
+            [0, 153, 0, 255],
+        );
+        let efillw = if s.exptnl > 0.0 {
+            (261.4 * sim.fakexp / s.exptnl).clamp(0.0, 261.4) as f32
+        } else {
+            0.0
+        };
+        fb.fill_rect_cov(6.0, 4.0, efillw, 18.3, [0, 255, 0, 255]); // fill sprite over bg (depth order); CXFORM green-add -> (0,255,0)
+        self.draw_field(
+            fb,
+            23.05,
+            4.68,
+            13.0,
+            BLACK,
+            &format!("{}/{}", as_i(s.exptotal), as_i(s.exptnl)),
+            1,
+            223,
+            None,
+        ); // 1434 fh16*0.871338=13.94, scaled box w223 (center/baseline measured vs Projector)
+           // depth 49: level_txt (1437)
+        self.draw_text_bold(fb, 8, 2, 18.0, BLACK, &format!("LV.{}", as_i(s.level))); // 1437 edit field (Flash Projector baseline-matched)
+                                                                                      // depths 50, 51: curcombo_txt (1438) & ccc_mc (1441)
+        if !sim.combo_display.is_empty() {
+            self.draw_text_bold(fb, 18, 169, 12.0, BLACK, &sim.combo_display); // 1438 bounds Xmin130 => text-left abs 18; edit baseline placeY(168)+fh12 => draw y169 (cont681; was 167)
+            if (2..=6).contains(&sim.combo_frame) {
+                // ccc_mc(1441) frames2-6 = burst 1440 (frames1..8, DefineShape 1439 circle r=6.0px +
+                // 1.0px stroke => outer r=6.5px, scaled 1.0..3.5 with alphaMult 192..26/256) under
+                // flat CXFORM mult=0 + add RGB, so fill and stroke collapse to one uniform circle.
+                let rgb: [u8; 3] = match sim.combo_frame {
+                    2 => [255, 255, 0],
+                    3 => [255, 102, 0],
+                    4 => [255, 0, 0],
+                    5 => [0, 0, 255],
+                    _ => [102, 0, 102],
+                };
+                const BURST_FRAMES: [(f32, u8); 8] = [
+                    (6.5 * 1.0, 191),
+                    (6.5 * 1.357132, 167),
+                    (6.5 * 1.7143097, 144),
+                    (6.5 * 2.0714417, 121),
+                    (6.5 * 2.4285736, 97),
+                    (6.5 * 2.7857056, 73),
+                    (6.5 * 3.142868, 50),
+                    (6.5 * 3.5, 26),
+                ];
+                let elapsed = sim.frame.saturating_sub(sim.combo_shot_frame) as usize;
+                if let Some(&(radius, alpha)) = BURST_FRAMES.get(elapsed) {
+                    fb.fill_stroke_ellipse(
+                        56.0,
+                        234.0,
+                        radius,
+                        radius,
+                        0.0,
+                        [0, 0, 0, 0],
+                        [rgb[0], rgb[1], rgb[2], alpha],
+                    );
+                }
+            }
+        }
 
+        // Dynamic duplicateMovieClip layer (_root.counter >= 100000):
+        // monsters, arrows, and damage numbers paint ON TOP of the entire static HUD/bar timeline.
         for m in &sim.monsters {
             let alpha = (m.alpha / 100.0).clamp(0.0, 1.0) as f32;
             let fidx = (m.anim_frame.saturating_sub(1)).min(1);
+            let sc = if m.bossres.is_some() {
+                m.scale.max(0.2) as f32
+            } else {
+                1.0
+            };
+            // spawn/elite tint via monster clip frame CXFORM (1378 f2..f6; elite -> f5 mult64)
+            let tint: Option<([i32; 3], [i32; 3], i32)> = if m.elite {
+                Some(([64, 64, 64], [0, 0, 0], 256))
+            } else {
+                match m.fx {
+                    2 => Some(([128, 128, 128], [0, 128, 0], 256)),
+                    3 => Some(([102, 102, 102], [153, 0, 0], 256)),
+                    4 => Some(([256, 256, 256], [0, 0, 0], 128)),
+                    5 => Some(([64, 64, 64], [0, 0, 0], 256)),
+                    6 => Some(([256, 0, 256], [255, -255, 0], 125)),
+                    _ => None,
+                }
+            };
+            if sim.is_vector_quality()
+                && swf_vectors::draw_vector_monster(
+                    fb,
+                    m.link,
+                    fidx,
+                    m.x as f32 + 1.0,
+                    m.y as f32 - 1.0,
+                    sc,
+                    tint,
+                    alpha,
+                )
+            {
+                continue;
+            }
             if let Some(r) = pack.rect(m.link, fidx) {
-                let sc = if m.bossres.is_some() {
-                    m.scale.max(0.2) as f32
-                } else {
-                    1.0
-                };
-                // spawn/elite tint via monster clip frame CXFORM (1378 f2..f6; elite -> f5 mult64)
-                let tint: Option<([i32; 3], [i32; 3], i32)> = if m.elite {
-                    Some(([64, 64, 64], [0, 0, 0], 256))
-                } else {
-                    match m.fx {
-                        2 => Some(([128, 128, 128], [0, 128, 0], 256)),
-                        3 => Some(([102, 102, 102], [153, 0, 0], 256)),
-                        4 => Some(([256, 256, 256], [0, 0, 0], 128)),
-                        5 => Some(([64, 64, 64], [0, 0, 0], 256)),
-                        6 => Some(([256, 0, 256], [255, -255, 0], 125)),
-                        _ => None,
-                    }
-                };
                 match tint {
                     Some((mult, add, am)) => fb.blit_cxform_scaled(
                         pack,
@@ -5692,58 +6016,6 @@ impl Renderer {
                 );
             }
         }
-        // hunter 1406 load: frame1 +1 per level>=20,30,...,110 (11 frames); missionid==90 -> frame12.
-        // (X1 has no special frame - it enters at level>=160 so level-based frame 11 applies.)
-        let hf = Self::hunter_frame(s);
-        self.blit(fb, pack, "hunter", hf, 53.0, 193.0, 1.0, true, 1.0); // 1406 abs (53,193) = rel(52,194)+root(1,-1) (cont654)
-        let hcol: [u8; 3] = if sim.hit_testing {
-            BLACK
-        } else {
-            [255, 255, 255]
-        }; // 1407 white; btn1443 '?' sets textColor 0
-        self.draw_field(
-            fb,
-            383.0,
-            58.0,
-            13.0,
-            hcol,
-            &format!("hitTesting {} arrows per monster per frame", sim.arrowsout),
-            2,
-            250,
-            None,
-        ); // 1407 text-top = place58+0 (cont369; was FFDec-fitted 57)
-        self.draw_field(
-            fb,
-            8.0,
-            31.45,
-            15.0,
-            BLACK,
-            &format!("Points: {}", apply_commas(sim.fakepoints.round())),
-            0,
-            250,
-            None,
-        ); // 1408 place abs (8,31.45) fh15 (cont681)
-        if sim.bowpower > 0.0 && sim.bowpower <= s.bowwindmax {
-            // SWF text retains 100% at cap (cont604)
-            let pct = if s.bowwindmax > 0.0 {
-                (100.0 * sim.bowpower / s.bowwindmax).round() as i64
-            } else {
-                0
-            };
-            self.draw_field(
-                fb,
-                8.0,
-                56.4,
-                16.0,
-                BLACK,
-                &format!("Power: {}%", pct),
-                0,
-                135,
-                Some(WHITE),
-            ); // 1409 abs (8,56.4) (cont654)
-        } else {
-            self.draw_field(fb, 8.0, 56.4, 16.0, BLACK, "", 0, 135, Some(WHITE));
-        }
         if s.dmggfx {
             // cont808 NEW-100a: reusable dmgnum text scratch (paired 3.55x).
             let mut dmg_txt = String::with_capacity(16);
@@ -5761,165 +6033,7 @@ impl Renderer {
                     d.crit && s.sk(2) > 0.0,
                 );
             } // 1410 abs offset (cont660)
-        }
-        let atf = if sim.specmult <= 1.0 {
-            0usize
-        } else if sim.specmult <= 1.25 {
-            1
-        } else if sim.specmult <= 1.5 {
-            2
-        } else if sim.specmult <= 1.75 {
-            3
         } else {
-            4
-        };
-        swf_vectors::draw_arrowtype_icon(fb, atf, 153.3, 29.05, sim.is_vector_quality()); // 1414 abs (153.3,29.05)
-        if atf > 0 {
-            self.draw_field_b(
-                fb,
-                175.3,
-                47.0,
-                12.0,
-                BLACK,
-                &format!("{}", as_i(sim.specarrow)),
-                2,
-                26,
-                None,
-            );
-        } // 1413 xmin5.9: text-left=place+7.9, textw26
-        let sta = if sim.wantshot > 0 { 0.5 } else { 1.0 };
-        let show_st = if sim.wantshot > 0 {
-            sim.wantshot
-        } else {
-            sim.shottype
-        }; // 1443 keyPress: icon shows pending skill dimmed
-        if show_st > 1 {
-            swf_vectors::draw_shottype_icon(
-                fb,
-                show_st.clamp(1, 14),
-                205.35,
-                28.05,
-                sta,
-                sim.is_vector_quality(),
-            );
-            // 1415 abs (205.35,28.05)
-        }
-        self.draw_field(
-            fb,
-            249.85,
-            35.1,
-            16.0,
-            BLACK,
-            &format!("{}", as_i(sim.killcount.max(0.0))),
-            0,
-            100,
-            None,
-        ); // 1416 edit field abs (249.85,35.1) fh16 (cont681; was draw_text ascent-baseline)
-        swf_vectors::draw_fill_transformed(
-            fb,
-            swf_vectors::COMBAT_MARKER_OPS,
-            sim.mnow as f32 + 1.0,
-            260.0,
-            1.0,
-            1.0,
-            [255, 255, 0, 255],
-        ); // mnow abs (exact SWF DefineShape 1417)
-        swf_vectors::draw_fill_transformed(
-            fb,
-            swf_vectors::COMBAT_MARKER_OPS,
-            sim.mend as f32 + 1.0,
-            260.0,
-            1.0,
-            1.0,
-            [255, 0, 0, 255],
-        ); // mend abs
-        swf_vectors::draw_fill_transformed(
-            fb,
-            swf_vectors::COMBAT_MARKER_OPS,
-            sim.mstart as f32 + 1.0,
-            260.0,
-            1.0,
-            1.0,
-            [0, 0, 255, 255],
-        ); // mstart abs
-           // cont685: mpbar analytic (sprite1424 scale .7466/.7469 at abs (153.3,64.15);
-           // bg 1419 fill-only, fill 1421 blue, border 1423 stroke 2px*.747=1.49).
-           // (Was hard fill_rects; baked frame3 fringe showed around them.)
-        fb.fill_rect_cov(153.3, 64.15, 86.6, 15.68, [102, 153, 153, 255]);
-        let mpf = if s.mp > 0.0 { sim.mpout / s.mp } else { 0.0 };
-        // SWF _xscale is unclamped: negative mpout mirrors the fill left of the
-        // bar (no mask on 1424); >1 overshoots right. Match both (cont607).
-        let fw = (86.6 * mpf) as f32;
-        if fw >= 0.0 {
-            fb.fill_rect_cov(153.3, 64.15, fw.min(86.6), 15.68, [0, 0, 255, 255]);
-        } else {
-            fb.fill_rect_cov(153.3 + fw, 64.15, -fw, 15.68, [0, 0, 255, 255]);
-        }
-        fb.stroke_rect_cov(153.3, 64.15, 86.6, 15.68, 1.49, [0, 0, 0, 255]);
-        // fill_mc plain blue (0,0,255), no CXFORM in 1424
-        self.draw_field(
-            fb,
-            159.3,
-            64.5,
-            12.0,
-            [255, 255, 255],
-            &format!("{}/{}", as_i(sim.mpout), as_i(s.mp)),
-            1,
-            75,
-            None,
-        ); // 1422 abs (159.3,64.5) (cont654)
-        if sim.bossfight {
-            if let Some((hp, maxhp)) = sim.boss_hp() {
-                // hpbar_mc 1429 frame2 at (335.4,6.0) scale (.7466,.7448): bg 1425 400x24 RGB(158,97,97);
-                // fill 1420 red scaled (3.448,1.143)=400x24, script _xscale=40000*hp/(maxhp*116) (fraction of 400);
-                // border 1428 black stroke 2 (20 twips) around 400x24; hp_txt rel (62,1.9), bossname rel (122.5,26)
-                // cont685: analytic - abs (336.4,5.0) 298.6x17.9 (1429 scale
-                // .7466/.7448 of 400x24), stroke 2px*.747=1.49 (1425/1428).
-                fb.fill_rect_cov(336.4, 5.0, 298.6, 17.9, [158, 97, 97, 255]);
-                let f = if maxhp > 0.0 {
-                    (hp / maxhp).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                fb.fill_rect_cov(336.4, 5.0, (298.6 * f) as f32, 17.9, [255, 0, 0, 255]);
-                fb.stroke_rect_cov(336.4, 5.0, 298.6, 17.9, 1.49, [0, 0, 0, 255]);
-                let hp_txt = if sim.boss_present() {
-                    hs_core::save::fmt_as2(hp)
-                } else {
-                    "undefined".to_string()
-                };
-                self.draw_field_b(
-                    fb,
-                    382.0,
-                    7.0,
-                    13.0,
-                    [255, 255, 255],
-                    &format!("{}/{}", hp_txt, hs_core::save::fmt_as2(maxhp)),
-                    1,
-                    206,
-                    None,
-                ); // 1426 textw275.5*.7466=205.7
-                self.draw_field_b(
-                    fb,
-                    427.0,
-                    25.0,
-                    13.0,
-                    BLACK,
-                    sim.spawna.boss,
-                    2,
-                    206,
-                    Some(WHITE),
-                ); // 1427 textw275.5*.7466=205.7
-            }
-        }
-        let shown = "Gimme a 'C'! Gimme an 'R'! Gimme an 'O'! Gimme a 'V'! Gimme a 'Y'! What does that spell?"; // 1430 initialText verbatim (never changes; J only recolors at mlast==0)
-        let acol = if sim.mlast_white {
-            [255, 255, 255]
-        } else {
-            [0, 153, 0]
-        }; // SWF: white only from exact-zero J press this mission (cont620)
-        self.draw_field(fb, 20.0, 284.0, 13.0, acol, shown, 1, 594, None); // 1430 textw593.8
-        if !s.dmggfx {
             // damagelo 1432: field 1431 fh20 bold1205 initial color RED; crit (crit>100&&sk02>0): textColor=255 (blue!) + clip scale 1.3
             let mut dmg_txt2 = String::with_capacity(16);
             for d in &sim.dmgnums {
@@ -5940,73 +6054,6 @@ impl Renderer {
                     120,
                     None,
                 ); // 1431 place rel1432 (2,2); sprite (damagex+10,damagey-25-stack) (cont681)
-            }
-        }
-        // expbar_mc 1436 @(5,5): bg 1433 300x21 (0,153,0); fill width = 300*fakexp/exptnl; exp_txt rel(19,2) w258 fh16 a2
-        // cont685: analytic - sprite1436 scale .8713 at abs (6,4): bg 1433
-        // 300x21 -> 261.4x18.3, stroke 2px*.8713=1.74 (bg shape's own).
-        fb.stroke_fill_rect(
-            6.0,
-            4.0,
-            261.4,
-            18.3,
-            1.74,
-            [0, 0, 0, 255],
-            [0, 153, 0, 255],
-        );
-        let efillw = if s.exptnl > 0.0 {
-            (261.4 * sim.fakexp / s.exptnl).clamp(0.0, 261.4) as f32
-        } else {
-            0.0
-        };
-        fb.fill_rect_cov(6.0, 4.0, efillw, 18.3, [0, 255, 0, 255]); // fill sprite over bg (depth order); CXFORM green-add -> (0,255,0)
-        self.draw_field(
-            fb,
-            22.6,
-            5.7,
-            16.0,
-            BLACK,
-            &format!("{}/{}", as_i(s.exptotal), as_i(s.exptnl)),
-            1,
-            221,
-            None,
-        ); // 1434 abs box (cont654/660)
-        self.draw_text_bold(fb, 8, 5, 18.0, BLACK, &format!("LV.{}", as_i(s.level))); // 1437 edit field abs place (7,4.4) fh18: baseline placeY+fh (cont681; was ascent-baseline 2px high)
-        if !sim.combo_display.is_empty() {
-            self.draw_text_bold(fb, 18, 169, 12.0, BLACK, &sim.combo_display); // 1438 bounds Xmin130 => text-left abs 18; edit baseline placeY(168)+fh12 => draw y169 (cont681; was 167)
-            if (2..=6).contains(&sim.combo_frame) {
-                // ccc_mc(1441) frames2-6 = burst 1440 (frames1..8, DefineShape 1439 circle r=6.0px +
-                // 1.0px stroke => outer r=6.5px, scaled 1.0..3.5 with alphaMult 192..26/256) under
-                // flat CXFORM mult=0 + add RGB, so fill and stroke collapse to one uniform circle.
-                let rgb: [u8; 3] = match sim.combo_frame {
-                    2 => [255, 255, 0],
-                    3 => [255, 102, 0],
-                    4 => [255, 0, 0],
-                    5 => [0, 0, 255],
-                    _ => [102, 0, 102],
-                };
-                const BURST_FRAMES: [(f32, u8); 8] = [
-                    (6.5 * 1.0, 191),
-                    (6.5 * 1.357132, 167),
-                    (6.5 * 1.7143097, 144),
-                    (6.5 * 2.0714417, 121),
-                    (6.5 * 2.4285736, 97),
-                    (6.5 * 2.7857056, 73),
-                    (6.5 * 3.142868, 50),
-                    (6.5 * 3.5, 26),
-                ];
-                let elapsed = sim.frame.saturating_sub(sim.combo_shot_frame) as usize;
-                if let Some(&(radius, alpha)) = BURST_FRAMES.get(elapsed) {
-                    fb.fill_stroke_ellipse(
-                        56.0,
-                        234.0,
-                        radius,
-                        radius,
-                        0.0,
-                        [0, 0, 0, 0],
-                        [rgb[0], rgb[1], rgb[2], alpha],
-                    );
-                }
             }
         }
     }
@@ -7784,10 +7831,9 @@ mod tests {
         }
     }
     #[test]
-    fn edit_field_baseline_is_place_plus_fontheight() {
-        // cont680 gate: Flash edit-field baseline = placeY + fontHeight. Shop GP
-        // field (fh23, place abs y43.35): digit ink must sit at y50..66 (FFDec
-        // frame5), not y43..59 (the old y+ascent baseline, ~7px high).
+    fn edit_field_baseline_matches_flash_projector() {
+        // Flash projector capture with totalgp=5000 (gp5000.png): "5,000" ink
+        // spans y47..66 (digits 47..63, comma descender to 66) for fh23.
         let pack = AssetPack::load();
         let r = Renderer::new(&pack);
         let mut save = hs_core::Save::default();
@@ -7808,12 +7854,12 @@ mod tests {
             }
         }
         assert!(
-            (49..=51).contains(&top),
-            "GP digit ink top {top} must match FFDec 50 (placeY+fh baseline)"
+            (46..=48).contains(&top),
+            "GP digit ink top {top} must match Flash projector 47"
         );
         assert!(
             (64..=66).contains(&bot),
-            "GP digit ink bottom {bot} must match FFDec 66"
+            "GP comma/descender bottom {bot} must match Flash projector 66"
         );
     }
     #[test]
@@ -8158,6 +8204,12 @@ mod tests {
         r.render(&sim, &pack, Panel::Badges, 0, &mut fb_seen);
         assert_eq!(px_rgb(&fb_seen, 19, 142), [64, 64, 140]);
         assert_eq!(px_rgb(&fb_seen, 50, 142), [64, 64, 140]);
+
+        // A secret "x1" key in the badge map must not parse-fail highbadge to 0.
+        sim.save.set_badge("x1");
+        let mut fb_x = Framebuffer::new();
+        r.render(&sim, &pack, Panel::Badges, 0, &mut fb_x);
+        assert_eq!(px_rgb(&fb_x, 19, 142), [64, 64, 140]);
 
         // Secret badges: x1 locked gray, x2 earned unseen red -> seen navy.
         let mut ssave = hs_core::Save {
@@ -8535,7 +8587,7 @@ mod tests {
                 h,
                 fill: [0, 153, 0, 255],
                 ..
-            } if (*y - 260.0).abs() < 0.01 && (*w - 640.0).abs() < 0.01 && (*h - 40.0).abs() < 0.01
+            } if (*y - 260.5).abs() < 0.01 && (*w - 640.0).abs() < 0.01 && (*h - 39.5).abs() < 0.01
         )));
         let fill_paths = cmds_c
             .iter()
@@ -9578,6 +9630,549 @@ mod tests {
         assert!(
             !has_yellow_tag,
             "unknown local date must not produce a LATEST SAVE border/tag"
+        );
+    }
+
+    #[test]
+    fn mission90_sprites_vectorized_only_in_new_quality() {
+        use crate::vector::DrawCmd;
+        use hs_core::entities::Monster;
+
+        fn mk_monster(
+            id: u64,
+            link: &'static str,
+            x: f64,
+            y: f64,
+            anim_frame: usize,
+            scale: f64,
+            boss: bool,
+            elite: bool,
+            alpha: f64,
+        ) -> Monster {
+            Monster {
+                id,
+                slot: 0,
+                x,
+                y,
+                hp: 1000.0,
+                hpx: 1000.0,
+                kb: 0.0,
+                xvel: 0.0,
+                xvela: 0.0,
+                xp: 0.0,
+                fx: 1,
+                link,
+                hurt: 0,
+                recoil: 0,
+                kbdist: 0.0,
+                kbdistp: 0.0,
+                kbdx: 0.0,
+                bossres: if boss { Some(1) } else { None },
+                elite,
+                alpha,
+                scale,
+                anim_frame,
+                snail_frozen: false,
+                dims_w: 0.0,
+                dims_h: 0.0,
+                dims_ox: 0.0,
+                dims_oy: 0.0,
+                mask_idx: None,
+                mask_frames: None,
+            }
+        }
+
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut sim = Sim::new(hs_core::Save::default());
+        sim.save.missionid = "90".into();
+        sim.save.quality = hs_core::save::QUAL_NEW;
+        sim.phase = Phase::Combat;
+        assert_eq!(Renderer::hunter_frame(&sim.save), 11);
+        sim.monsters = vec![
+            mk_monster(1, "truezakum", 520.0, 240.0, 1, 0.5, true, false, 100.0),
+            mk_monster(2, "truezakum", 380.0, 240.0, 2, 0.5, true, false, 100.0),
+            mk_monster(3, "gm", 180.0, 240.0, 1, 1.0, false, false, 100.0),
+            mk_monster(4, "gm", 250.0, 240.0, 2, 1.0, false, true, 50.0),
+        ];
+
+        assert!(sim.is_vector_quality());
+        let mut fb = Framebuffer::new();
+        fb.start_recording();
+        let _ = r.render(&sim, &pack, Panel::Menu, 0, &mut fb);
+        let new_cmds = fb.take_commands().expect("recorded commands");
+        let new_fills = new_cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::FillPath { .. }))
+            .count();
+        let new_atlas_imgs: Vec<_> = new_cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::Image { .. }))
+            .collect();
+        assert!(
+            new_atlas_imgs.is_empty(),
+            "Mission 90 New quality must not emit raster DrawCmd::Image for hunter/gm/truezakum, got: {new_atlas_imgs:?}"
+        );
+
+        sim.save.quality = hs_core::save::QUAL_ORIGINAL;
+        assert!(!sim.is_vector_quality());
+        let mut fb_orig = Framebuffer::new();
+        fb_orig.start_recording();
+        let _ = r.render(&sim, &pack, Panel::Menu, 0, &mut fb_orig);
+        let orig_cmds = fb_orig.take_commands().expect("recorded commands");
+        let orig_fills = orig_cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::FillPath { .. }))
+            .count();
+        let orig_atlas_imgs = orig_cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::Image { .. }))
+            .count();
+        assert_eq!(
+            orig_atlas_imgs, 5,
+            "Mission 90 Original quality must blit hunter[11] + 4 monsters via DrawCmd::Image"
+        );
+        assert!(
+            new_fills > orig_fills + 40,
+            "expected substantially more FillPath cmds in New ({new_fills}) vs Original ({orig_fills})"
+        );
+    }
+
+    #[test]
+    fn mission90_vectors_match_original_silhouettes_and_colors() {
+        let pack = AssetPack::load();
+        let white_bg = |fb: &mut Framebuffer| {
+            fb.fill_rect(0, 0, 640, 300, [255, 255, 255, 255]);
+        };
+        let is_fg = |px: &[u8]| px[0] < 248 || px[1] < 248 || px[2] < 248;
+
+        let check_case = |label: &str,
+                          draw_orig: &dyn Fn(&mut Framebuffer),
+                          draw_vec: &dyn Fn(&mut Framebuffer),
+                          min_iou: f64,
+                          max_mean_rgb_err: f64,
+                          palette: &[[u8; 3]]| {
+            let mut a = Framebuffer::new();
+            let mut b = Framebuffer::new();
+            white_bg(&mut a);
+            white_bg(&mut b);
+            draw_orig(&mut a);
+            draw_vec(&mut b);
+
+            let mut inter = 0u64;
+            let mut union = 0u64;
+            let mut rgb_err_sum = 0.0f64;
+            let mut rgb_err_cnt = 0u64;
+            let (w, h) = (a.w as usize, a.h as usize);
+            let fg_at = |fb: &Framebuffer, x: usize, y: usize| -> bool {
+                let i = (y * w + x) * 4;
+                is_fg(&fb.pixels[i..i + 4])
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    let fa = is_fg(&a.pixels[i..i + 4]);
+                    let fb_ = is_fg(&b.pixels[i..i + 4]);
+                    if fa || fb_ {
+                        union += 1;
+                    }
+                    if fa && fb_ {
+                        inter += 1;
+                        // Measure interior color error (skip 1px AA silhouette/boundaries)
+                        let interior = x > 0
+                            && y > 0
+                            && x + 1 < w
+                            && y + 1 < h
+                            && fg_at(&a, x - 1, y)
+                            && fg_at(&a, x + 1, y)
+                            && fg_at(&a, x, y - 1)
+                            && fg_at(&a, x, y + 1)
+                            && fg_at(&b, x - 1, y)
+                            && fg_at(&b, x + 1, y)
+                            && fg_at(&b, x, y - 1)
+                            && fg_at(&b, x, y + 1);
+                        if interior {
+                            let dr = (a.pixels[i] as f64 - b.pixels[i] as f64).abs();
+                            let dg = (a.pixels[i + 1] as f64 - b.pixels[i + 1] as f64).abs();
+                            let db = (a.pixels[i + 2] as f64 - b.pixels[i + 2] as f64).abs();
+                            rgb_err_sum += (dr + dg + db) / 3.0;
+                            rgb_err_cnt += 1;
+                        }
+                    }
+                }
+            }
+            let iou = if union > 0 {
+                inter as f64 / union as f64
+            } else {
+                0.0
+            };
+            let mean_err = if rgb_err_cnt > 0 {
+                rgb_err_sum / rgb_err_cnt as f64
+            } else {
+                999.0
+            };
+            assert!(
+                iou >= min_iou,
+                "{label}: IoU {iou:.4} < {min_iou} (inter={inter}, union={union})"
+            );
+            assert!(
+                mean_err <= max_mean_rgb_err,
+                "{label}: mean interior RGB error {mean_err:.2} > {max_mean_rgb_err}"
+            );
+            for &[cr, cg, cb] in palette {
+                let hits = b
+                    .pixels
+                    .chunks_exact(4)
+                    .filter(|px| {
+                        (px[0] as i32 - cr as i32).abs() <= 12
+                            && (px[1] as i32 - cg as i32).abs() <= 12
+                            && (px[2] as i32 - cb as i32).abs() <= 12
+                    })
+                    .count();
+                assert!(
+                    hits > 0,
+                    "{label}: vectorized render missing palette color [{cr}, {cg}, {cb}]"
+                );
+            }
+        };
+
+        // Hunter frame 11 (Mission 90)
+        check_case(
+            "hunter[11]",
+            &|fb| {
+                let r = pack.rect("hunter", 11).unwrap();
+                fb.blit_at(&pack, r, 53.0, 193.0, 1.0, true, 1.0);
+            },
+            &|fb| swf_vectors::draw_hunter_mission90(fb, 53.0, 193.0),
+            0.88,
+            18.0,
+            &[[0, 0, 0], [255, 204, 102], [102, 51, 0], [0, 255, 255]],
+        );
+
+        // GM frame 0 & frame 1
+        check_case(
+            "gm[0]",
+            &|fb| {
+                let r = pack.rect("gm", 0).unwrap();
+                fb.blit_at(&pack, r, 200.0, 230.0, 1.0, false, 1.0);
+            },
+            &|fb| {
+                assert!(swf_vectors::draw_vector_monster(
+                    fb, "gm", 0, 200.0, 230.0, 1.0, None, 1.0
+                ));
+            },
+            0.90,
+            15.0,
+            &[[0, 0, 0], [0, 0, 255], [255, 0, 0], [255, 204, 153]],
+        );
+        check_case(
+            "gm[1]",
+            &|fb| {
+                let r = pack.rect("gm", 1).unwrap();
+                fb.blit_at(&pack, r, 200.0, 230.0, 1.0, false, 1.0);
+            },
+            &|fb| {
+                assert!(swf_vectors::draw_vector_monster(
+                    fb, "gm", 1, 200.0, 230.0, 1.0, None, 1.0
+                ));
+            },
+            0.88,
+            20.0,
+            &[
+                [0, 0, 0],
+                [255, 204, 153],
+                [0, 0, 255],
+                [255, 0, 0],
+                [102, 102, 102],
+                [0, 255, 0],
+            ],
+        );
+
+        // True Zakum frame 0 & frame 1 (scaled 0.5 to fit full body + arms in 640x300)
+        let tz_palette = [
+            [255, 153, 0],
+            [102, 51, 0],
+            [140, 70, 0],
+            [255, 204, 0],
+            [255, 255, 0],
+            [100, 86, 53],
+            [159, 137, 85],
+            [102, 102, 0],
+        ];
+        check_case(
+            "truezakum[0]",
+            &|fb| {
+                let r = pack.rect("truezakum", 0).unwrap();
+                fb.blit_at(&pack, r, 350.0, 250.0, 0.5, false, 1.0);
+            },
+            &|fb| {
+                assert!(swf_vectors::draw_vector_monster(
+                    fb,
+                    "truezakum",
+                    0,
+                    350.0,
+                    250.0,
+                    0.5,
+                    None,
+                    1.0
+                ));
+            },
+            0.90,
+            15.0,
+            &tz_palette,
+        );
+        check_case(
+            "truezakum[1]",
+            &|fb| {
+                let r = pack.rect("truezakum", 1).unwrap();
+                fb.blit_at(&pack, r, 350.0, 250.0, 0.5, false, 1.0);
+            },
+            &|fb| {
+                assert!(swf_vectors::draw_vector_monster(
+                    fb,
+                    "truezakum",
+                    1,
+                    350.0,
+                    250.0,
+                    0.5,
+                    None,
+                    1.0
+                ));
+            },
+            0.90,
+            15.0,
+            &tz_palette,
+        );
+    }
+
+    #[test]
+    fn bold_glyph_runs_use_uniform_bold_slot() {
+        use crate::vector::DrawCmd;
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        for sample in ["JR. BALROG", "TROJAN HORSE", "ZAKUM", "LV.50"] {
+            let mut fb = Framebuffer::new();
+            fb.start_recording();
+            r.draw_field_b(&mut fb, 10.0, 10.0, 13.0, [0, 0, 0], sample, 0, 200, None);
+            let cmds = fb.take_commands().expect("recording active");
+            let glyphs = cmds
+                .iter()
+                .find_map(|c| match c {
+                    DrawCmd::GlyphRun { glyphs, .. } => Some(glyphs),
+                    _ => None,
+                })
+                .expect("expected GlyphRun");
+            assert!(!glyphs.is_empty());
+            assert!(
+                glyphs.iter().all(|g| g.slot == FontSlot::Bold as u8),
+                "{sample}: expected all glyphs on FontSlot::Bold ({}), got slots {:?}",
+                FontSlot::Bold as u8,
+                glyphs.iter().map(|g| g.slot).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn regular_glyph_runs_use_uniform_full_slot() {
+        use crate::vector::DrawCmd;
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        for sample in ["941/999", "Points: 0", "Green GJVWz9"] {
+            let mut fb = Framebuffer::new();
+            fb.start_recording();
+            r.draw_field(&mut fb, 10.0, 10.0, 12.0, [0, 0, 0], sample, 0, 200, None);
+            let cmds = fb.take_commands().expect("recording active");
+            let glyphs = cmds
+                .iter()
+                .find_map(|c| match c {
+                    DrawCmd::GlyphRun { glyphs, .. } => Some(glyphs),
+                    _ => None,
+                })
+                .expect("expected GlyphRun");
+            assert!(!glyphs.is_empty());
+            assert!(
+                glyphs
+                    .iter()
+                    .all(|g| g.slot == FontSlot::Full as u8 && !g.is_bold()),
+                "{sample}: expected all glyphs on FontSlot::Full ({}) non-bold, got slots {:?}",
+                FontSlot::Full as u8,
+                glyphs.iter().map(|g| g.slot).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn combat_monsters_paint_over_boss_hpbar_and_hitdebug() {
+        use hs_core::entities::Monster;
+        use hs_core::MISSIONS;
+
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let m90 = MISSIONS.iter().find(|m| m.key == "90").unwrap();
+
+        for quality in [hs_core::save::QUAL_NEW, hs_core::save::QUAL_ORIGINAL] {
+            let mut sim = Sim::new(hs_core::Save::default());
+            sim.save.missionid = "90".into();
+            sim.save.quality = quality;
+            sim.phase = Phase::Combat;
+            sim.bossfight = true;
+            sim.spawna = m90.a;
+            sim.monsters = vec![Monster {
+                id: 1,
+                slot: 0,
+                x: 646.0,
+                y: 235.0,
+                hp: m90.a.hp,
+                hpx: 1.0,
+                kb: m90.a.kb,
+                xvel: 0.0,
+                xvela: 0.0,
+                xp: m90.a.xp,
+                fx: 1,
+                link: "truezakum",
+                hurt: 0,
+                recoil: 0,
+                kbdist: 0.0,
+                kbdistp: 0.0,
+                kbdx: 0.0,
+                bossres: Some(5),
+                elite: false,
+                alpha: 100.0,
+                scale: 1.0,
+                anim_frame: 1,
+                snail_frozen: false,
+                dims_w: 0.0,
+                dims_h: 0.0,
+                dims_ox: 0.0,
+                dims_oy: 0.0,
+                mask_idx: None,
+                mask_frames: None,
+            }];
+            let mut fb_w = Framebuffer::new();
+            let _ = r.render(&sim, &pack, Panel::Menu, 0, &mut fb_w);
+            sim.hit_testing = true;
+            let mut fb_b = Framebuffer::new();
+            let _ = r.render(&sim, &pack, Panel::Menu, 0, &mut fb_b);
+
+            // Where True Zakum's top-left arm overlaps the red boss HP bar (y=8..20, x=550..620):
+            // pixels must be Zakum brown, not bare HP bar red [255,0,0].
+            let mut brown_over_hp = 0u32;
+            let mut pure_red_in_arm = 0u32;
+            for y in 8..20usize {
+                for x in 550..620usize {
+                    let i = (y * fb_w.w as usize + x) * 4;
+                    let (cr, cg, cb) = (fb_w.pixels[i], fb_w.pixels[i + 1], fb_w.pixels[i + 2]);
+                    if cr > 80 && cr < 170 && cg > 30 && cg < 95 && cb < 25 {
+                        brown_over_hp += 1;
+                    }
+                    if cr > 240 && cg < 20 && cb < 20 {
+                        pure_red_in_arm += 1;
+                    }
+                }
+            }
+            assert!(
+                brown_over_hp > 100,
+                "quality={quality}: expected True Zakum brown arm over red HP bar, got {brown_over_hp}px (pure_red={pure_red_in_arm}px)"
+            );
+
+            // Confirm hitdebug_txt IS drawn (black text appears left of Zakum when hit_testing=true).
+            let mut black_left = 0u32;
+            for y in 58..74usize {
+                for x in 383..500usize {
+                    let i = (y * fb_b.w as usize + x) * 4;
+                    if fb_b.pixels[i] < 40 && fb_b.pixels[i + 1] < 40 && fb_b.pixels[i + 2] < 40 {
+                        black_left += 1;
+                    }
+                }
+            }
+            assert!(
+                black_left > 50,
+                "quality={quality}: expected hitdebug_txt ink left of Zakum when hit_testing=true, got {black_left}px"
+            );
+
+            // Inside True Zakum's opaque brown interior (skip 1px AA edge where
+            // Zakum alpha < 1.0 legitimately blends over the text underneath),
+            // toggling hitdebug_txt white->black must not change a single pixel.
+            let is_brown = |px: usize, py: usize| -> bool {
+                let j = (py * fb_w.w as usize + px) * 4;
+                let (cr, cg, cb) = (fb_w.pixels[j], fb_w.pixels[j + 1], fb_w.pixels[j + 2]);
+                cr > 80 && cr < 170 && cg > 30 && cg < 95 && cb < 25
+            };
+            let mut brown_over_dbg = 0u32;
+            let mut overwritten = 0u32;
+            let mut max_diff = 0i32;
+            let mut sample_diff = None;
+            for y in 58..74usize {
+                for x in 520..635usize {
+                    if is_brown(x, y)
+                        && is_brown(x - 1, y)
+                        && is_brown(x + 1, y)
+                        && is_brown(x, y - 1)
+                        && is_brown(x, y + 1)
+                    {
+                        brown_over_dbg += 1;
+                        let i = (y * fb_w.w as usize + x) * 4;
+                        let diff = (fb_b.pixels[i] as i32 - fb_w.pixels[i] as i32)
+                            .abs()
+                            .max((fb_b.pixels[i + 1] as i32 - fb_w.pixels[i + 1] as i32).abs())
+                            .max((fb_b.pixels[i + 2] as i32 - fb_w.pixels[i + 2] as i32).abs());
+                        if diff > max_diff {
+                            max_diff = diff;
+                            sample_diff = Some((
+                                x,
+                                y,
+                                [fb_w.pixels[i], fb_w.pixels[i + 1], fb_w.pixels[i + 2]],
+                                [fb_b.pixels[i], fb_b.pixels[i + 1], fb_b.pixels[i + 2]],
+                            ));
+                        }
+                        if fb_b.pixels[i] < 40 && fb_b.pixels[i + 1] < 40 && fb_b.pixels[i + 2] < 40
+                        {
+                            overwritten += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                brown_over_dbg > 500,
+                "quality={quality}: expected True Zakum brown over hitdebug_txt band, got {brown_over_dbg}px"
+            );
+            assert!(
+                overwritten == 0 && max_diff <= 10,
+                "quality={quality}: hitdebug_txt must not overwrite True Zakum pixels (overwritten={overwritten}, max_diff={max_diff}, sample={sample_diff:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn mission77_placeholder_renders_black() {
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut sim = Sim::new(hs_core::Save::default());
+        sim.save.totalgp = 10_000.0;
+        let mut fb = Framebuffer::new();
+        // Page 15 (0-indexed) displays missions 76..=80; row 2 (y ~ 72..92) is Mission 77.
+        let _ = r.render(&sim, &pack, Panel::Missions, 15, &mut fb);
+        let mut black_px = 0u32;
+        let mut red_px = 0u32;
+        for y in 72..94usize {
+            for x in 290..530usize {
+                let i = (y * fb.w as usize + x) * 4;
+                let (cr, cg, cb) = (fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]);
+                if cr < 60 && cg < 60 && cb < 60 {
+                    black_px += 1;
+                }
+                if cr > 180 && cg < 80 && cb < 80 {
+                    red_px += 1;
+                }
+            }
+        }
+        assert!(
+            black_px > 100,
+            "expected black placeholder text ink on Mission 77 row, got {black_px}px"
+        );
+        assert_eq!(
+            red_px, 0,
+            "Mission 77 placeholder must render BLACK (EditText 1196), got {red_px} red px"
         );
     }
 }

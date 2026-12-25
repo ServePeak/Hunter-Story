@@ -6,6 +6,8 @@
 <title>HunterStory — Rust parity rebuild</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
+  @font-face{font-family:HSArial;font-weight:400;src:url(arial_full.ttf?v=__HS_VERSION__) format("truetype")}
+  @font-face{font-family:HSArial;font-weight:700;src:url(arial_bold.ttf?v=__HS_VERSION__) format("truetype")}
   html,body{margin:0;height:100%;background:#14161c;color:#e8e8e2;font-family:system-ui,sans-serif}
   .wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;box-sizing:border-box}
   canvas{width:min(96vw,calc(96vh * 640 / 300));height:auto;image-rendering:pixelated;border:2px solid #dcb450;border-radius:4px;background:#fff;touch-action:none}
@@ -26,6 +28,8 @@
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 <script type="module">
   import init from "./hs_web.js?v=__HS_VERSION__";
+  // Load the packed Arial faces first so Canvas text matches the SWF metrics on every OS.
+  try { await Promise.all([document.fonts.load("12px HSArial"), document.fonts.load("bold 12px HSArial")]); } catch (e) {}
   init({ module_or_path: "./hs_web_bg.wasm?v=__HS_VERSION__" });
 </script>
 </body>

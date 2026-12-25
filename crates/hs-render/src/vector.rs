@@ -304,6 +304,11 @@ pub enum DrawCmd {
         alpha: f32,
         /// Optional `[pivot_x, pivot_y, deg]` rotation about pivot (clockwise in stage coords).
         rotation: Option<[f32; 3]>,
+        /// True for Flash device-font (DefineEditText) fields, where the CPU
+        /// raster path boosts coverage to match the OS text rasterizer.
+        device_text: bool,
+        /// Coverage gamma used for this run (0.0 when `device_text` is false).
+        device_gamma: f32,
         glyphs: Vec<GlyphCmd>,
     },
 }

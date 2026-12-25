@@ -21,7 +21,7 @@
         android:icon="@mipmap/ic_launcher"
         android:hasCode="true">
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".HunterActivity"
             android:label="HunterStory"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density"

@@ -135,7 +135,7 @@ mkdir -p "$TMP/rgen"
 GMS_CP="$PLATFORM"
 for d in "$TMP"/gms/*/classes.jar "$TMP"/gms/*.jar; do GMS_CP="$GMS_CP:$d"; done
 mkdir -p "$TMP/javac-out"
-"$JAVAC" -source 8 -target 8 -cp "$GMS_CP" -d "$TMP/javac-out" tools/OAuthHelper.java
+"$JAVAC" -source 8 -target 8 -cp "$GMS_CP" -d "$TMP/javac-out" tools/OAuthHelper.java tools/HunterActivity.java
 find "$TMP/rgen" -name 'R.java' -print0 | xargs -0 "$JAVAC" -source 8 -target 8 -cp "$PLATFORM" -d "$TMP/javac-out"
 HELPER_CLASSES=$(find "$TMP/javac-out" -name '*.class')
 mkdir -p "$TMP/dexout"
