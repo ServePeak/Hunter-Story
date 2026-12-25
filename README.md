@@ -40,9 +40,9 @@ tests. That part isn't negotiable.
 |---|---|---|
 | **OS** | Any | A bigger window, for showing off |
 | **Processor** | Sure | Very fast processor |
-| **Memory** | 128 MB RAM | 256 MB RAM |
+| **Memory** | 128 MB RAM | 999 GB RAM, just in case |
 | **Graphics** | you'll need a screen | Special Graphics Card That Makes 640x300 Look Like AAAA |
-| **Storage** | 25 MB available space (the whole game) | 50 MB available space |
+| **Storage** | 25 MB available space (the whole game) | 1 GB available space, just in case |
 | **Sound Card** | a speaker or headphones, probably | Sound Card That Makes The Music Sound Like A Live Orchestra Even Though It's Not |
 | **Network** | no | Airplane mode, unbothered |
 | **Additional Notes** | in theory, if your computer can run a web browser, it can run HunterStory | — |
