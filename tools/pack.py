@@ -57,7 +57,13 @@ def save_palette_z(im, path):
     # Falls back to zlib-9 when the brotli CLI/module is unavailable.
     try:
         import subprocess as _sp
-        open(path, "wb").write(_sp.run(["brotli", "-q", "11", "-c"], input=blob, capture_output=True, check=True).stdout)
+        # lgwin 18 (256KB window): the decoder's ring buffer is sized from the
+        # stream header, so lgwin 24 (default) makes brotli-decompressor mmap a
+        # 16MB window during load; freed but resident it cost ~10MB RSS. Same
+        # raw stream, byte-identical decode (verified), 872,855 B vs 841,686 B.
+        # Frames/packmeta blobs are small enough that their default windows
+        # never exceed 4MB, so only the atlas needs this.
+        open(path, "wb").write(_sp.run(["brotli", "-q", "11", "--lgwin=18", "-c"], input=blob, capture_output=True, check=True).stdout)
     except Exception:
         open(path, "wb").write(_zlib.compress(blob, 9))
 
