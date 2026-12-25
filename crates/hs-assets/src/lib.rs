@@ -374,35 +374,39 @@ impl AssetPack {
     /// avoiding the owned Vec clone of `frame()`. Returns false on miss.
     /// cont789: exact same bytes as frame() (same decode + alpha force).
     pub fn frame_into(&self, n: usize, out: &mut Vec<u8>) -> bool {
-        if n == 0 {
-            return false;
-        }
-        if let Some(f) = self.frames.get(n - 1) {
+        self.frame_with(n, |px| {
             out.clear();
-            out.extend_from_slice(f);
-            return true;
+            out.extend_from_slice(px);
+        })
+        .is_some()
+    }
+    /// Borrow the decoded frame bytes (1-based) for the duration of `f`,
+    /// decoding into the one-frame cache if needed. Avoids the buffer copy
+    /// of `frame()`/`frame_into()` for callers that only read the pixels.
+    pub fn frame_with<R>(&self, n: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        if n == 0 {
+            return None;
+        }
+        if let Some(bytes) = self.frames.get(n - 1) {
+            return Some(f(bytes));
         }
         {
             let cache = self.frame_cache.borrow();
             if let Some((cn, px)) = &*cache {
                 if *cn == n {
-                    out.clear();
-                    out.extend_from_slice(px);
-                    return true;
+                    return Some(f(px));
                 }
             }
         }
-        let Some(png) = self.frame_pngs.get(n - 1) else {
-            return false;
-        };
-        let Some(px) = decode_frame_blob(png) else {
-            return false;
-        };
+        let png = self.frame_pngs.get(n - 1)?;
+        let px = decode_frame_blob(png)?;
         debug_assert_eq!(px.len(), (FRAME_W * FRAME_H * 4) as usize);
-        out.clear();
-        out.extend_from_slice(&px);
         *self.frame_cache.borrow_mut() = Some((n, px));
-        true
+        let cache = self.frame_cache.borrow();
+        let Some((_, px)) = &*cache else {
+            return None;
+        };
+        Some(f(px))
     }
 
     /// Number of main-timeline frame backgrounds available (17).

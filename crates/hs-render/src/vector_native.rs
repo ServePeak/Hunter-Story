@@ -44,7 +44,7 @@ pub struct NativeVectorReplayer {
     caches: Caches,
     target: Option<Pixmap>,
     target_size: (u32, u32),
-    out: Vec<u8>,
+    valid: bool,
 }
 
 impl NativeVectorReplayer {
@@ -67,11 +67,12 @@ impl NativeVectorReplayer {
         if target_w == 0 || target_h == 0 {
             return false;
         }
+        self.valid = false;
         let Self {
             caches,
             target,
             target_size,
-            out,
+            valid,
         } = self;
         if *target_size != (target_w, target_h) || target.is_none() {
             *target = Pixmap::new(target_w, target_h);
@@ -109,33 +110,31 @@ impl NativeVectorReplayer {
 
         // tiny-skia stores premultiplied RGBA; the wgpu blit texture is
         // straight RGBA8 (matching the CPU framebuffer and web canvas).
-        out.clear();
-        out.resize((target_w as usize) * (target_h as usize) * 4, 0);
-        for (dst, p) in out.chunks_exact_mut(4).zip(target.pixels()) {
-            let a = p.alpha();
+        // Convert in place: a separate output buffer would double the
+        // high-resolution target's RAM for no visual or API benefit.
+        for dst in target.data_mut().chunks_exact_mut(4) {
+            let a = dst[3];
             if a == 0 {
-                continue;
-            }
-            if a == 255 {
-                dst[0] = p.red();
-                dst[1] = p.green();
-                dst[2] = p.blue();
-                dst[3] = 255;
-            } else {
+                dst.fill(0);
+            } else if a < 255 {
                 let inv = 255.0 / a as f32;
-                dst[0] = (p.red() as f32 * inv).round().min(255.0) as u8;
-                dst[1] = (p.green() as f32 * inv).round().min(255.0) as u8;
-                dst[2] = (p.blue() as f32 * inv).round().min(255.0) as u8;
-                dst[3] = a;
+                dst[0] = (dst[0] as f32 * inv).round().min(255.0) as u8;
+                dst[1] = (dst[1] as f32 * inv).round().min(255.0) as u8;
+                dst[2] = (dst[2] as f32 * inv).round().min(255.0) as u8;
             }
         }
+        *valid = true;
         true
     }
 
     /// Straight RGBA8 pixels of the last successful [`Self::replay`] target,
     /// sized `target_w * target_h * 4`.
     pub fn pixels(&self) -> &[u8] {
-        &self.out
+        if self.valid {
+            self.target.as_ref().map(|t| t.data()).unwrap_or(&[])
+        } else {
+            &[]
+        }
     }
 }
 
@@ -149,37 +148,42 @@ fn draw_cmd(
 ) -> bool {
     match cmd {
         DrawCmd::Background { frame } => {
-            if caches.bg_frame != *frame || caches.bg.is_none() {
-                let mut buf = Vec::new();
-                if !pack.frame_into(*frame, &mut buf) {
+            let paint = PixmapPaint {
+                quality: FilterQuality::Bilinear,
+                ..Default::default()
+            };
+            pack.frame_with(*frame, |px| {
+                if px.len() != (W * H * 4) as usize {
                     return false;
                 }
-                let mut pm = match Pixmap::new(W, H) {
-                    Some(p) => p,
-                    None => return false,
-                };
-                let src = buf.chunks_exact(4);
-                for (dst, c) in pm.pixels_mut().iter_mut().zip(src) {
-                    *dst = ColorU8::from_rgba(c[0], c[1], c[2], c[3]).premultiply();
+                // Timeline frames are opacity-forced to 255 on decode, so
+                // straight RGBA is already premultiplied: draw directly from
+                // the pack's frame cache with no 768 KiB staging copy.
+                if px.chunks_exact(4).all(|c| c[3] == 255) {
+                    let Some(src) = PixmapRef::from_bytes(px, W, H) else {
+                        return false;
+                    };
+                    target.draw_pixmap(0, 0, src, &paint, base, None);
+                    return true;
                 }
-                caches.bg = Some(pm);
-                caches.bg_frame = *frame;
-            }
-            let Some(bg) = caches.bg.as_ref() else {
-                return false;
-            };
-            target.draw_pixmap(
-                0,
-                0,
-                bg.as_ref(),
-                &PixmapPaint {
-                    quality: FilterQuality::Bilinear,
-                    ..Default::default()
-                },
-                base,
-                None,
-            );
-            true
+                // Manual packs may carry alpha; premultiply into the cache.
+                if caches.bg_frame != *frame || caches.bg.is_none() {
+                    let Some(mut pm) = Pixmap::new(W, H) else {
+                        return false;
+                    };
+                    for (dst, c) in pm.pixels_mut().iter_mut().zip(px.chunks_exact(4)) {
+                        *dst = ColorU8::from_rgba(c[0], c[1], c[2], c[3]).premultiply();
+                    }
+                    caches.bg = Some(pm);
+                    caches.bg_frame = *frame;
+                }
+                let Some(bg) = caches.bg.as_ref() else {
+                    return false;
+                };
+                target.draw_pixmap(0, 0, bg.as_ref(), &paint, base, None);
+                true
+            })
+            .unwrap_or(false)
         }
 
         DrawCmd::Image {

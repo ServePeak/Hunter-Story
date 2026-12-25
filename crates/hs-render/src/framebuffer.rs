@@ -2290,19 +2290,20 @@ impl Framebuffer {
         let _sem = self.sem();
         // cont789 #7: decode into a thread-local scratch instead of cloning
         // 768KB per panel paint via frame(). Same bytes (frame_into parity).
-        thread_local! { static BG_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
-        let ok = BG_SCRATCH.with(|s| {
-            let mut buf = s.borrow_mut();
-            if pack.frame_into(frame_no, &mut buf) {
+        // cont1091: frame_with borrows the pack's one-frame cache directly,
+        // so no retained 768KB scratch Vec exists at all.
+        let ok = pack
+            .frame_with(frame_no, |buf| {
                 let n = (W * H * 4) as usize;
                 if buf.len() >= n {
                     self.pixels[..n].copy_from_slice(&buf[..n]);
                     self.mark_dirty(0, self.h as i32);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-            }
-            false
-        });
+            })
+            .unwrap_or(false);
         if !ok {
             self.fill_rect(0, 0, W as i32, H as i32, [32, 32, 40, 255]);
         }
