@@ -1909,4 +1909,59 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn native_replay_shifted_commands_matches_full_byte_for_byte() {
+        let rect = |x: i32, y: i32, w: i32, h: i32, color: [u8; 4]| DrawCmd::FillRect {
+            x,
+            y,
+            w,
+            h,
+            color,
+        };
+        let bg = rect(0, 0, W as i32, H as i32, [0, 0, 0, 255]);
+        let red = rect(20, 20, 30, 30, [255, 0, 0, 255]);
+        let green = rect(100, 100, 40, 40, [0, 255, 0, 255]);
+        let blue = rect(200, 40, 30, 30, [0, 0, 255, 255]);
+        let yellow = rect(320, 80, 20, 20, [255, 255, 0, 255]);
+        let orange = rect(250, 150, 15, 15, [255, 128, 0, 255]);
+        let frames = [
+            vec![bg.clone(), red.clone(), green, blue.clone(), yellow.clone()],
+            // Despawn green (shift blue/yellow left) and move yellow.
+            vec![
+                bg.clone(),
+                red.clone(),
+                blue.clone(),
+                rect(322, 80, 20, 20, [255, 255, 0, 255]),
+            ],
+            // Insert orange in the middle (shift blue/yellow right).
+            vec![
+                bg,
+                red,
+                orange,
+                blue,
+                rect(322, 80, 20, 20, [255, 255, 0, 255]),
+            ],
+        ];
+        let pack = AssetPack::load();
+        let renderer = Renderer::new(&pack);
+        let mut inc = NativeVectorReplayer::new();
+        for (i, cmds) in frames.iter().enumerate() {
+            assert!(inc.replay(&renderer, &pack, cmds, 1280, 600, &[]));
+            let mut full = NativeVectorReplayer::new();
+            assert!(full.replay(&renderer, &pack, cmds, 1280, 600, &[]));
+            assert_eq!(
+                inc.pixels(),
+                full.pixels(),
+                "shifted frame {i} must match full replay byte-for-byte"
+            );
+            if i > 0 {
+                assert!(
+                    !inc.dirty_rects().is_empty()
+                        && !inc.dirty_rects().contains(&(0, 0, 1280, 600)),
+                    "shifted frame {i} should stay on the retained dirty path"
+                );
+            }
+        }
+    }
 }
