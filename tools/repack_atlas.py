@@ -1,36 +1,37 @@
 #!/usr/bin/env python3
 """Repack the shipped atlas with MaxRects-BAF (round 5).
 
-The shipped 1536x3726 atlas (round-1 repack) was produced by a one-off
-script that never landed in-tree; tools/pack.py still emits its original
-2048-wide shelf layout, so pack.py alone cannot reproduce the shipped
-pack. This script closes that gap deterministically:
+The shipped 1536-wide atlas was produced from pack.py's original 2048-wide
+shelf layout; pack.py alone cannot reproduce it.  This script closes that
+gap deterministically:
 
   input : assets/pack/atlas.pal.z + manifest.json (current shipped pack)
   output: same rects, pixel-identical contents, re-placed into a
-          1536-wide canvas at 2.9% waste (was 12.1%), plus the
-          regenerated manifest.json (x/y/w/h updated, ox/oy kept).
+          1536-wide canvas at 2.9% waste, encoded in the block format
+          (v4, tools/atlas_blocks.py) and brotli'd with lgwin 18, plus
+          the regenerated manifest.json (x/y/w/h updated, ox/oy kept).
 
 Verification (run automatically): every rect's pixels in the new atlas
 equal the old atlas bytes; rect count and sprite set unchanged.
 
 Usage: python3 tools/repack_atlas.py [--width 1536] [--check]
 """
-import json, struct, subprocess, sys
+import array
+import json
+import sys
 from pathlib import Path
+
+import atlas_blocks
 
 OUT = Path(__file__).resolve().parent.parent / "assets/pack"
 WIDTH = 1536
 
+
 def load_pack():
-    blob = subprocess.run(["brotli", "-d", "-c", str(OUT / "atlas.pal.z")],
-                          capture_output=True, check=True).stdout
-    n = struct.unpack("<I", blob[:4])[0]
-    pal = blob[4:4 + n * 4]
-    idx = blob[4 + n * 4:]
-    vals = list(struct.unpack(f"<{len(idx) // 2}H", idx))
+    raw, w, h = atlas_blocks.load_pack_blob()
     man = json.load(open(OUT / "manifest.json"))
-    return pal, vals, man
+    return atlas_blocks.read_rgba(raw, w, h), man
+
 
 def pack_baf(rects, W):
     free = [[0, 0, W, 10 ** 9]]
@@ -65,22 +66,23 @@ def pack_baf(rects, W):
     H = max(y + r["h"] for _, r, x, y in placed)
     return H, placed
 
+
 def main():
     check_only = "--check" in sys.argv
     W = WIDTH
     for a in sys.argv:
         if a.startswith("--width="):
             W = int(a.split("=")[1])
-    pal, vals, man = load_pack()
+    colors, man = load_pack()
     W0 = man["w"]
     rects = [(name, r) for name, v in man["sprites"].items() for r in v]
     H, placed = pack_baf(rects, W)
-    newidx = [0] * (W * H)
+    new = array.array("I", [0]) * (W * H)
     for name, r, x, y in placed:
         for dy in range(r["h"]):
             soff = (r["y"] + dy) * W0 + r["x"]
             doff = (y + dy) * W + x
-            newidx[doff:doff + r["w"]] = vals[soff:soff + r["w"]]
+            new[doff:doff + r["w"]] = colors[soff:soff + r["w"]]
     # Verify: every rect pixel-identical, no overlaps (area accounting).
     area = 0
     for name, r, x, y in placed:
@@ -88,39 +90,15 @@ def main():
         for dy in range(r["h"]):
             soff = (r["y"] + dy) * W0 + r["x"]
             doff = (y + dy) * W + x
-            assert newidx[doff:doff + r["w"]] == vals[soff:soff + r["w"]], name
+            assert new[doff:doff + r["w"]] == colors[soff:soff + r["w"]], name
     print(f"canvas {W0}x{man['h']} -> {W}x{H} texels {W0*man['h']} -> {W*H} "
           f"({(W*H-W0*man['h'])/(W0*man['h']):.1%}), waste {(W*H-area)/(W*H):.1%}")
     if check_only:
         print("check-only: rect pixels verified, nothing written")
         return
-    n = len(pal) // 4
-    # Round 12 (v3): palette sorted by (A,R,G,B) descending with indices
-    # remapped, stored channel-planar [A][R][G][B]. Resolved RGBA is
-    # unchanged (colours travel with their indices). Sorted order makes
-    # neighbouring palette entries share alpha/run structure across the
-    # planar rows, and planarity groups equal-channel bytes: brotli-11
-    # 889,700 -> 841,882 (-47,818) measured on the round-10 stream.
-    # (Round 7's first-use remap is superseded: sorted order is canonical
-    # and measured better stacked; frequency order was worse, +11,980.)
-    # Wire flag: high bit of the colour count marks the planar form.
-    order = sorted(range(n), key=lambda i: (pal[i * 4 + 3], pal[i * 4],
-                                             pal[i * 4 + 1], pal[i * 4 + 2]),
-                   reverse=True)
-    assert len(set(order)) == n
-    remap = [0] * n
-    newpal = bytearray(len(pal))
-    for new_i, old_i in enumerate(order):
-        remap[old_i] = new_i
-        newpal[new_i * 4:new_i * 4 + 4] = pal[old_i * 4:old_i * 4 + 4]
-    for old_i in range(n):
-        assert newpal[remap[old_i] * 4:remap[old_i] * 4 + 4] == pal[old_i * 4:old_i * 4 + 4]
-    newidx = [remap[v] for v in newidx]
-    planes = (bytes(newpal[3::4]) + bytes(newpal[0::4]) +
-              bytes(newpal[1::4]) + bytes(newpal[2::4]))
-    blob = struct.pack("<I", n | 0x8000_0000) + planes + b"".join(struct.pack("<H", v) for v in newidx)
-    comp = subprocess.run(["brotli", "-q", "11", "-c"], input=blob,
-                          capture_output=True, check=True).stdout
+    blob = atlas_blocks.encode_blocks(new, W, H)
+    assert atlas_blocks.decode_blocks(blob, W, H) == new, "block round-trip mismatch"
+    comp = atlas_blocks._brotli_compress(blob)
     (OUT / "atlas.pal.z").write_bytes(comp)
     newman = {"w": W, "h": H, "sprites": {}}
     for name, r, x, y in placed:
@@ -131,6 +109,7 @@ def main():
     (OUT / "manifest.json").write_text(
         json.dumps(newman, separators=(",", ":")))
     print(f"wrote atlas.pal.z ({len(comp)}B) + manifest.json")
+
 
 if __name__ == "__main__":
     main()

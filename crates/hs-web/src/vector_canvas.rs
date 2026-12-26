@@ -107,6 +107,12 @@ impl VectorReplayer {
                 let slice = pack.atlas.get(s0..s1)?;
                 rgba.extend_from_slice(slice);
             }
+        } else if !pack.atlas_block_off.is_empty() {
+            for dy in 0..sh {
+                for dx in 0..sw {
+                    rgba.extend_from_slice(&pack.texel(sx + dx, sy + dy));
+                }
+            }
         } else if !pack.atlas_idx.is_empty() {
             let aw_us = aw as usize;
             let sw_us = sw as usize;

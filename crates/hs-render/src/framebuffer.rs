@@ -1010,13 +1010,13 @@ impl Framebuffer {
                     let cx1 = xend.min(self.w as i32);
                     if cx1 > cx0 {
                         self.mark_dirty(py, py + 1);
-                        if pack.atlas_idx.is_empty() {
+                        if !pack.has_palette() {
                             let s0 = row_start + ((r.x + (cx0 as f32 - dx0) as u32) as usize) * 4;
                             let d0 = ((py as u32 * self.w + cx0 as u32) * 4) as usize;
                             let len = ((cx1 - cx0) as usize) * 4;
                             self.pixels[d0..d0 + len].copy_from_slice(&pack.atlas[s0..s0 + len]);
                         } else {
-                            // Palette pack: no contiguous RGBA run; write texel by texel (same bytes).
+                            // Palette/block pack: no contiguous RGBA run; write texel by texel (same bytes).
                             for run_x in cx0..cx1 {
                                 let rgx = r.x + (run_x as f32 - dx0) as u32;
                                 let d0 = ((py as u32 * self.w + run_x as u32) * 4) as usize;

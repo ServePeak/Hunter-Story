@@ -28,11 +28,18 @@ pub struct Rect {
 /// rectangles, main-timeline frame backgrounds, and font programs.
 #[derive(Clone, Debug)]
 pub struct AssetPack {
-    pub atlas: Vec<u8>, // RGBA8 (manual/fixture packs); empty when palette is set
-    // Palette atlas (embedded packs): u16 colour indices, one per texel,
-    // row-major; `palette` holds the RGBA colours. texel() resolves either.
+    pub atlas: Vec<u8>, // RGBA8 (manual/fixture packs); empty when palette/block atlas is set
+    // Legacy palette atlas: u16 colour indices, one per texel, row-major;
+    // `palette` holds the RGBA colours. texel() resolves either.
     pub atlas_idx: Vec<u16>,
     pub palette: Vec<[u8; 4]>,
+    // Block-compressed atlas (shipped packs, tools/atlas_blocks.py): 8x8
+    // tiles with local palettes. `atlas_block_off[bi]` = (class << 30) |
+    // byte offset into `atlas_blocks`; `atlas_block_w` = tiles per row.
+    // RAM: ~2.9 MB vs 10.6 MB for the u16 index + palette form.
+    pub atlas_blocks: Vec<u8>,
+    pub atlas_block_off: Vec<u32>,
+    pub atlas_block_w: u32,
     pub atlas_w: u32,
     pub atlas_h: u32,
     pub rects: HashMap<String, Vec<Rect>>,
@@ -172,6 +179,38 @@ pub fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((out, w, h))
 }
 
+/// Check every block-atlas entry lies inside the payload and its palette
+/// count matches its class, so a malformed pack fails at load instead of
+/// panicking mid-frame.
+fn validate_blocks(offs: &[u32], data: &[u8]) {
+    for (bi, &e) in offs.iter().enumerate() {
+        let cls = e >> 30;
+        let start = (e & 0x3fff_ffff) as usize;
+        let need = match cls {
+            0 => 4,
+            _ => {
+                let k = *data
+                    .get(start)
+                    .unwrap_or_else(|| panic!("atlas block {bi}: offset {start} out of range"))
+                    as usize;
+                let nbytes = match cls {
+                    1 if (2..=4).contains(&k) => 16,
+                    2 if (5..=16).contains(&k) => 32,
+                    3 if (17..=64).contains(&k) => 49, // 48 bytes + 1 pad
+                    _ => panic!("atlas block {bi}: class {cls} bad colour count {k}"),
+                };
+                1 + 4 * k + nbytes
+            }
+        };
+        assert!(
+            start + need <= data.len(),
+            "atlas block {bi}: [{start}, {}) exceeds payload {}",
+            start + need,
+            data.len()
+        );
+    }
+}
+
 fn build(
     atlas_png: &[u8],
     manifest_json: &[u8],
@@ -190,60 +229,113 @@ fn build(
     let man_pre: Manifest =
         serde_json::from_str(std::str::from_utf8(manifest_json).expect("manifest.json utf8"))
             .expect("manifest.json parse");
-    let (atlas, atlas_idx, palette, aw, ah) = if atlas_png.starts_with(b"\x89PNG") {
-        let (rgba, w, h) = decode_png(atlas_png).expect("atlas.png decode");
-        (rgba, Vec::new(), Vec::new(), w, h)
-    } else {
-        use std::io::Read as _;
-        // Round-5 load-peak: stream the inflate directly into the u16
-        // index buffer (64 KiB staging chunks) instead of materialising
-        // the full 11.67 MB raw Vec next to the 11.45 MB index Vec.
-        // Peak during build drops from raw+idx (~23 MB) to idx+chunk.
-        // atlas.pal.z v2 is brotli; v1 zlib (0x78...) still decodes.
-        let mut dec: Box<dyn std::io::Read> = if atlas_png.first() == Some(&0x78) {
-            Box::new(flate2::read::ZlibDecoder::new(atlas_png))
+    let (atlas, atlas_idx, atlas_blocks, atlas_block_off, palette, aw, ah) =
+        if atlas_png.starts_with(b"\x89PNG") {
+            let (rgba, w, h) = decode_png(atlas_png).expect("atlas.png decode");
+            (rgba, Vec::new(), Vec::new(), Vec::new(), Vec::new(), w, h)
         } else {
-            Box::new(brotli_decompressor::Decompressor::new(atlas_png, 8192))
-        };
-        let mut hdr = [0u8; 4];
-        dec.read_exact(&mut hdr).expect("atlas palette header");
-        // Round 12 (v3): high bit of the count marks channel-planar
-        // palette storage ([A][R][G][B] rows, colours sorted by
-        // (A,R,G,B) desc). Plain counts are the v1/v2 interleaved form.
-        let raw_n = u32::from_le_bytes(hdr);
-        let planar = raw_n & 0x8000_0000 != 0;
-        let n = (raw_n & 0x7fff_ffff) as usize;
-        let mut pal_bytes = vec![0u8; n * 4];
-        dec.read_exact(&mut pal_bytes)
-            .expect("atlas palette colours");
-        let palette: Vec<[u8; 4]> = if planar {
-            let (a, rest) = pal_bytes.split_at(n);
-            let (r, rest) = rest.split_at(n);
-            let (g, b) = rest.split_at(n);
-            (0..n).map(|i| [r[i], g[i], b[i], a[i]]).collect()
-        } else {
-            pal_bytes.as_chunks::<4>().0.to_vec()
-        };
-        let texels = (man_pre.w * man_pre.h) as usize;
-        let mut idx = vec![0u16; texels];
-        let mut staging = [0u8; 64 * 1024];
-        let mut filled = 0usize;
-        while filled < texels {
-            let chunk_texels = (texels - filled).min(staging.len() / 2);
-            dec.read_exact(&mut staging[..chunk_texels * 2])
-                .expect("atlas palette indices");
-            for (i, pair) in staging[..chunk_texels * 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .enumerate()
-            {
-                idx[filled + i] = u16::from_le_bytes(*pair);
+            use std::io::Read as _;
+            // Round-5 load-peak: stream the inflate directly into the u16
+            // index buffer (64 KiB staging chunks) instead of materialising
+            // the full 11.67 MB raw Vec next to the 11.45 MB index Vec.
+            // Peak during build drops from raw+idx (~23 MB) to idx+chunk.
+            // atlas.pal.z v2 is brotli; v1 zlib (0x78...) still decodes.
+            let mut dec: Box<dyn std::io::Read> = if atlas_png.first() == Some(&0x78) {
+                Box::new(flate2::read::ZlibDecoder::new(atlas_png))
+            } else {
+                Box::new(brotli_decompressor::Decompressor::new(atlas_png, 8192))
+            };
+            let mut hdr = [0u8; 4];
+            dec.read_exact(&mut hdr).expect("atlas palette header");
+            // v4 (block-compressed) sets 0x4000_0000; the low bits carry the
+            // tile size (8). Legacy v1/v2 interleaved and v3 channel-planar
+            // palette streams stay readable: v3 sets 0x8000_0000.
+            let raw_n = u32::from_le_bytes(hdr);
+            if raw_n & 0x4000_0000 != 0 {
+                assert_eq!(raw_n & 0x3fff_ffff, 8, "atlas block size");
+                let mut bh = [0u8; 8];
+                dec.read_exact(&mut bh).expect("atlas block header");
+                let nb = u32::from_le_bytes(bh[0..4].try_into().unwrap()) as usize;
+                let data_len = u32::from_le_bytes(bh[4..8].try_into().unwrap()) as usize;
+                let bw = man_pre.w.div_ceil(8);
+                let bh_n = man_pre.h.div_ceil(8);
+                assert_eq!(nb, (bw * bh_n) as usize, "atlas block count");
+                let mut offs = vec![0u32; nb];
+                let mut stg = [0u8; 64 * 1024];
+                let mut done = 0usize;
+                while done < nb {
+                    let chunk = (nb - done).min(stg.len() / 4);
+                    dec.read_exact(&mut stg[..chunk * 4])
+                        .expect("atlas block offsets");
+                    for (i, b) in stg[..chunk * 4].as_chunks::<4>().0.iter().enumerate() {
+                        offs[done + i] = u32::from_le_bytes(*b);
+                    }
+                    done += chunk;
+                }
+                let mut data = vec![0u8; data_len];
+                let mut filled = 0usize;
+                while filled < data_len {
+                    let want = (data_len - filled).min(stg.len());
+                    dec.read_exact(&mut data[filled..filled + want])
+                        .expect("atlas block payload");
+                    filled += want;
+                }
+                validate_blocks(&offs, &data);
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    data,
+                    offs,
+                    Vec::new(),
+                    man_pre.w,
+                    man_pre.h,
+                )
+            } else {
+                // Round 12 (v3): high bit of the count marks channel-planar
+                // palette storage ([A][R][G][B] rows, colours sorted by
+                // (A,R,G,B) desc). Plain counts are the v1/v2 interleaved form.
+                let planar = raw_n & 0x8000_0000 != 0;
+                let n = (raw_n & 0x7fff_ffff) as usize;
+                let mut pal_bytes = vec![0u8; n * 4];
+                dec.read_exact(&mut pal_bytes)
+                    .expect("atlas palette colours");
+                let palette: Vec<[u8; 4]> = if planar {
+                    let (a, rest) = pal_bytes.split_at(n);
+                    let (r, rest) = rest.split_at(n);
+                    let (g, b) = rest.split_at(n);
+                    (0..n).map(|i| [r[i], g[i], b[i], a[i]]).collect()
+                } else {
+                    pal_bytes.as_chunks::<4>().0.to_vec()
+                };
+                let texels = (man_pre.w * man_pre.h) as usize;
+                let mut idx = vec![0u16; texels];
+                let mut staging = [0u8; 64 * 1024];
+                let mut filled = 0usize;
+                while filled < texels {
+                    let chunk_texels = (texels - filled).min(staging.len() / 2);
+                    dec.read_exact(&mut staging[..chunk_texels * 2])
+                        .expect("atlas palette indices");
+                    for (i, pair) in staging[..chunk_texels * 2]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .enumerate()
+                    {
+                        idx[filled + i] = u16::from_le_bytes(*pair);
+                    }
+                    filled += chunk_texels;
+                }
+                (
+                    Vec::new(),
+                    idx,
+                    Vec::new(),
+                    Vec::new(),
+                    palette,
+                    man_pre.w,
+                    man_pre.h,
+                )
             }
-            filled += chunk_texels;
-        }
-        (Vec::new(), idx, palette, man_pre.w, man_pre.h)
-    };
+        };
     let man = man_pre;
     let mut rects: HashMap<String, Vec<Rect>> = HashMap::new();
     for (name, list) in man.sprites {
@@ -320,12 +412,22 @@ fn build(
     if !sprite_ids.is_empty() {
         rects.clear();
     }
+    let aw = aw.max(man.w);
+    let ah = ah.max(man.h);
+    let atlas_block_w = if atlas_block_off.is_empty() {
+        0
+    } else {
+        aw.div_ceil(8)
+    };
     AssetPack {
         atlas,
         atlas_idx,
+        atlas_blocks,
+        atlas_block_off,
+        atlas_block_w,
         palette,
-        atlas_w: aw.max(man.w),
-        atlas_h: ah.max(man.h),
+        atlas_w: aw,
+        atlas_h: ah,
         rects,
         rects_by_id,
         sprite_ids,
@@ -515,12 +617,15 @@ impl AssetPack {
         ))
     }
 
-    /// Fetch one atlas texel as RGBA. Palette packs (embedded) resolve
-    /// through the colour table; manual/fixture packs read raw RGBA.
-    /// Out-of-range texels read as transparent black, matching the
-    /// framebuffer's historical bounds checks.
+    /// Fetch one atlas texel as RGBA. Block-packed packs resolve through
+    /// their 8x8 tile local palette; legacy palette packs through the colour
+    /// table; manual/fixture packs read raw RGBA. Out-of-range texels read
+    /// as transparent black, matching the framebuffer's bounds checks.
     #[inline]
     pub fn texel(&self, gx: u32, gy: u32) -> [u8; 4] {
+        if !self.atlas_block_off.is_empty() {
+            return self.texel_block(gx, gy);
+        }
         let i = (gy as usize) * (self.atlas_w as usize) + (gx as usize);
         if !self.atlas_idx.is_empty() {
             return self
@@ -540,6 +645,53 @@ impl AssetPack {
         } else {
             [0, 0, 0, 0]
         }
+    }
+
+    /// One texel from the 8x8 block atlas (see tools/atlas_blocks.py for the
+    /// wire layout; `validate_blocks` has checked every offset at load).
+    #[inline(always)]
+    fn texel_block(&self, gx: u32, gy: u32) -> [u8; 4] {
+        if gx >= self.atlas_w || gy >= self.atlas_h {
+            return [0, 0, 0, 0];
+        }
+        let bi = ((gy >> 3) * self.atlas_block_w + (gx >> 3)) as usize;
+        let e = self.atlas_block_off[bi];
+        let start = (e & 0x3fff_ffff) as usize;
+        let data = &self.atlas_blocks;
+        let cls = e >> 30;
+        if cls == 0 {
+            let s: &[u8; 4] = data[start..start + 4].try_into().unwrap();
+            return *s;
+        }
+        let t = (((gy & 7) << 3) | (gx & 7)) as usize;
+        let k = data[start] as usize;
+        let pal = start + 1;
+        let bits = pal + 4 * k;
+        let idx = match cls {
+            1 => {
+                let b: &[u8; 16] = data[bits..bits + 16].try_into().unwrap();
+                ((b[t >> 2] >> ((t & 3) * 2)) & 0x3) as usize
+            }
+            2 => {
+                let b: &[u8; 32] = data[bits..bits + 32].try_into().unwrap();
+                ((b[t >> 1] >> ((t & 1) * 4)) & 0xf) as usize
+            }
+            _ => {
+                let b: &[u8; 49] = data[bits..bits + 49].try_into().unwrap();
+                let bit = t * 6;
+                let v = u16::from_le_bytes([b[bit >> 3], b[(bit >> 3) + 1]]);
+                ((v >> (bit & 7)) & 0x3f) as usize
+            }
+        };
+        let o = pal + 4 * idx;
+        let s: &[u8; 4] = data[o..o + 4].try_into().unwrap();
+        *s
+    }
+
+    /// True when texels come from a palette/block atlas (not raw RGBA).
+    #[inline]
+    pub fn has_palette(&self) -> bool {
+        !self.atlas_idx.is_empty() || !self.atlas_block_off.is_empty()
     }
 
     /// Alpha-only fetch for the samplers' transparent-skip test. Same
@@ -654,11 +806,15 @@ mod tests {
     fn embedded_pack_loads() {
         let p = AssetPack::embedded();
         assert!(p.atlas_w == 1536 && p.atlas_h > 0); // repacked at 1536 wide (was 2048x5027, half-empty rows)
-                                                     // Embedded packs store the palette form: u16 indices + colour table,
-                                                     // no RGBA vec. RAM: 2 bytes/texel instead of 4.
-        assert!(p.atlas.is_empty() && !p.atlas_idx.is_empty() && !p.palette.is_empty());
-        assert_eq!(p.atlas_idx.len(), (p.atlas_w * p.atlas_h) as usize);
-        assert_eq!(p.palette.len(), 56127); // exact colour count of the shipped atlas
+                                                     // Shipped packs use the 8x8 block atlas: local palettes per tile, no
+                                                     // global u16 index buffer. RAM: ~2.9 MB vs 10.6 MB for idx+palette.
+        assert!(p.atlas.is_empty() && p.atlas_idx.is_empty() && p.palette.is_empty());
+        assert!(!p.atlas_blocks.is_empty() && !p.atlas_block_off.is_empty());
+        assert_eq!(
+            p.atlas_block_off.len(),
+            (p.atlas_w.div_ceil(8) * p.atlas_h.div_ceil(8)) as usize
+        );
+        assert_eq!(p.atlas_block_w, p.atlas_w.div_ceil(8));
         assert_eq!(p.frame_count_total(), 17); // cont686: frames decode lazily
         assert_eq!(
             p.frame(2).map(|f| f.len()),
