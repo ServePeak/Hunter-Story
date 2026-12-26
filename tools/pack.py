@@ -446,10 +446,14 @@ print(f"atlas {W}x{atlas_h} rects={sum(len(v) for v in rects.values())} sprites=
 # are what embedded builds ship. Regenerated here so pack changes can't
 # silently desync the embedded path. Frame PNGs are IDAT-recompressed
 # zlib-9 on their filtered scanlines first (round-2 step, -39KB).
-# Round 6: frames.br stores per-frame brotli11(raw RGB) instead of the
-# PNG bytes: concatenated PNG IDAT zlib streams cannot share a
-# dictionary across frames, raw RGB can (301,495 -> 181,989 B). The
-# on-disk frame_*.png files are unchanged (disk packs still read them);
+# Round 6: frames.bin stores per-frame brotli11(raw RGB) chunks instead of
+# the PNG bytes: concatenated PNG IDAT zlib streams cannot share a
+# dictionary across frames, raw RGB can (301,495 -> ~182 KB). The container
+# is NOT wrapped in an outer brotli stream: inflating that at load cost an
+# 8.64 MB temporary buffer (and a 4 MB decoder ring) to save ~4 KB on disk,
+# which is permanent wasm-heap growth on low-RAM clients. Each chunk uses
+# lgwin=18 so its decode ring is 256 KB instead of 1-4 MB (~+250 B total).
+# The on-disk frame_*.png files are unchanged (disk packs still read them);
 # hs-assets dispatches PNG vs brotli-RGB by signature.
 import struct as _st, zlib as _zl, subprocess as _sp
 def _brotli11(raw):
@@ -480,9 +484,8 @@ _fb = []
 for _n in _uniq:
     _im = _Image.open(f"{OUT}/frame_{_n}.png").convert("RGB")
     assert _im.size == (640, 300), _n
-    _fb.append(_sp.run(["brotli", "-q", "11", "-c"], input=_im.tobytes(), capture_output=True, check=True).stdout)
+    _fb.append(_sp.run(["brotli", "-q", "11", "--lgwin=18", "-c"], input=_im.tobytes(), capture_output=True, check=True).stdout)
 _frames_raw = b"".join(_st.pack("<I", len(_x)) for _x in _fb) + b"".join(_fb)
-_b = _brotli11(_frames_raw)
-if _b is not None: open(f"{OUT}/frames.br", "wb").write(_b)
-print(f"embedded blobs: packmeta.br + frames.br regenerated")
+open(f"{OUT}/frames.bin", "wb").write(_frames_raw)
+print(f"embedded blobs: packmeta.br + frames.bin regenerated")
 

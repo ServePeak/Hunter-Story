@@ -94,34 +94,40 @@ struct ManifestRect {
 /// brotli11(raw RGB) since round 6; manual/disk packs store PNG bytes.
 /// PNG dispatch is by signature, which brotli streams cannot forge
 /// (a brotli stream starting 0x89 0x50 0x4E 0x47 would be required).
-fn decode_frame_blob(bytes: &[u8]) -> Option<Vec<u8>> {
+fn decode_frame_blob_into(bytes: &[u8], out: &mut Vec<u8>) -> bool {
     use std::io::Read as _;
     if bytes.starts_with(b"\x89PNG") {
-        let (mut px, w, h) = decode_png(bytes)?;
+        let Some((mut px, w, h)) = decode_png(bytes) else {
+            return false;
+        };
         debug_assert_eq!((w, h), (FRAME_W, FRAME_H));
         for i in (3..px.len()).step_by(4) {
             px[i] = 255;
         }
-        Some(px)
-    } else {
-        let mut rgb = Vec::with_capacity((FRAME_W * FRAME_H * 3) as usize);
-        brotli_decompressor::Decompressor::new(bytes, 8192)
-            .read_to_end(&mut rgb)
-            .ok()?;
-        if rgb.len() != (FRAME_W * FRAME_H * 3) as usize {
-            return None;
-        }
-        let mut px = vec![255u8; (FRAME_W * FRAME_H * 4) as usize];
-        for (src, dst) in rgb
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(px.as_chunks_mut::<4>().0.iter_mut())
-        {
-            dst[..3].copy_from_slice(src);
-        }
-        Some(px)
+        *out = px;
+        return true;
     }
+    // Stream raw RGB row-by-row straight into the RGBA cache buffer: the
+    // old read_to_end materialised a 576 KB RGB Vec next to the 768 KB
+    // output (wasm heap never returns it; desktop peak paid it per decode).
+    const ROW: usize = FRAME_W as usize * 3;
+    let mut dec = brotli_decompressor::Decompressor::new(bytes, 8192);
+    out.clear();
+    out.resize((FRAME_W * FRAME_H * 4) as usize, 255);
+    let mut buf = [0u8; ROW];
+    for row in 0..FRAME_H as usize {
+        if dec.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        let dst_base = row * FRAME_W as usize * 4;
+        for (i, src) in buf.as_chunks::<3>().0.iter().enumerate() {
+            let d = dst_base + i * 4;
+            out[d..d + 3].copy_from_slice(src);
+        }
+    }
+    // Reject trailing bytes: the previous read_to_end accepted exact length.
+    let mut extra = [0u8; 1];
+    matches!(dec.read(&mut extra), Ok(0))
 }
 
 /// Decode PNG bytes to (RGBA8 pixels, width, height) via png+zlib-rs.
@@ -451,26 +457,7 @@ impl AssetPack {
     /// Returns an owned RGBA buffer (1-frame cache clone on hit) because a
     /// replacing cache cannot safely lend references across calls.
     pub fn frame(&self, n: usize) -> Option<Vec<u8>> {
-        if n == 0 {
-            return None;
-        }
-        if let Some(f) = self.frames.get(n - 1) {
-            return Some(f.clone());
-        }
-        let png = self.frame_pngs.get(n - 1)?;
-        {
-            let cache = self.frame_cache.borrow();
-            if let Some((cn, px)) = &*cache {
-                if *cn == n {
-                    return Some(px.clone());
-                }
-            }
-        }
-        let px = decode_frame_blob(png)?;
-        debug_assert_eq!(px.len(), (FRAME_W * FRAME_H * 4) as usize);
-        let out = px.clone();
-        *self.frame_cache.borrow_mut() = Some((n, px));
-        Some(out)
+        self.frame_with(n, |px| px.to_vec())
     }
     /// Decode frame `n` (1-based) into `out` (resized to FRAME_W*FRAME_H*4),
     /// avoiding the owned Vec clone of `frame()`. Returns false on miss.
@@ -485,6 +472,8 @@ impl AssetPack {
     /// Borrow the decoded frame bytes (1-based) for the duration of `f`,
     /// decoding into the one-frame cache if needed. Avoids the buffer copy
     /// of `frame()`/`frame_into()` for callers that only read the pixels.
+    /// The cache buffer is reused in place across frame switches, so a
+    /// screen change never holds two 768 KB frames (or a 576 KB RGB temp).
     pub fn frame_with<R>(&self, n: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         if n == 0 {
             return None;
@@ -492,6 +481,7 @@ impl AssetPack {
         if let Some(bytes) = self.frames.get(n - 1) {
             return Some(f(bytes));
         }
+        let png = self.frame_pngs.get(n - 1)?;
         {
             let cache = self.frame_cache.borrow();
             if let Some((cn, px)) = &*cache {
@@ -500,10 +490,16 @@ impl AssetPack {
                 }
             }
         }
-        let png = self.frame_pngs.get(n - 1)?;
-        let px = decode_frame_blob(png)?;
-        debug_assert_eq!(px.len(), (FRAME_W * FRAME_H * 4) as usize);
-        *self.frame_cache.borrow_mut() = Some((n, px));
+        {
+            let mut cache = self.frame_cache.borrow_mut();
+            let slot = cache.get_or_insert_with(|| (n, Vec::new()));
+            if !decode_frame_blob_into(png, &mut slot.1) {
+                *cache = None;
+                return None;
+            }
+            slot.0 = n;
+            debug_assert_eq!(slot.1.len(), (FRAME_W * FRAME_H * 4) as usize);
+        }
         let cache = self.frame_cache.borrow();
         let Some((_, px)) = &*cache else {
             return None;
@@ -715,9 +711,12 @@ impl AssetPack {
         }
         // Round-3: manifest+fonts ship as one brotli blob (packmeta.br).
         // Round-6: frames ship as per-frame brotli11(raw RGB 640x300)
-        // blobs inside one outer brotli stream (frames.br 181,989 B vs
-        // 301,495 B for concatenated PNGs: PNG IDAT zlib streams cannot
-        // share a dictionary across frames; raw RGB can). Layout:
+        // chunks (301,495 B for concatenated PNGs -> ~182 KB; PNG IDAT
+        // zlib streams cannot share a dictionary across frames; raw RGB
+        // can). The container is uncompressed: an outer brotli stream only
+        // saved ~4 KB but cost an 8.64 MB inflate buffer at load (permanent
+        // wasm-heap growth) and a 4 MB decoder ring. Each chunk uses
+        // lgwin=18 (256 KB decode ring). Layout:
         // packmeta = [u32 x5 lens][manifest][arial][bold][full][bold_sub];
         // frames = [u32 x15 unique lens][per-frame brotli RGB...] for
         // frames 1..14,16; 15==12 and 17==16 (byte-identical, verified).
@@ -737,7 +736,7 @@ impl AssetPack {
             off += len;
         }
         debug_assert_eq!(off, meta.len());
-        let frames_raw = inflate(include_bytes!("../../../assets/pack/frames.br"));
+        let frames_raw: &[u8] = include_bytes!("../../../assets/pack/frames.bin");
         let mut uniq: Vec<&[u8]> = Vec::with_capacity(15);
         let mut lens_off = 0usize;
         let mut data_off = 15 * 4;
@@ -872,5 +871,47 @@ mod tests {
         assert!(same(p.rect_by_id(id, 0), p.rect("hunter", 0)));
         assert!(same(p.rect_by_id(id, 999), p.rect("hunter", 999))); // clamp parity
         assert!(p.rect_by_id(u16::MAX, 0).is_none());
+    }
+
+    #[test]
+    fn embedded_frames_match_source_pngs() {
+        // FNV-1a 64 of RGBA (alpha forced 255), computed from the source
+        // frame_*.png files. Pins the brotli-RGB decode and exercises the
+        // reused one-frame cache across all 17 timeline frames.
+        let p = AssetPack::embedded();
+        let want: [u64; 17] = [
+            0x961747af6982a6d0,
+            0x2ee5e012f91a0941,
+            0x5c521bd65b231521,
+            0x8dcb3634e23e44d5,
+            0x3cebeedfad904d2b,
+            0xb3154f813c55fd55,
+            0xa1e881b5c45a55b6,
+            0x1fd90adccc0c6022,
+            0xd3e2b3f1c3890d35,
+            0x8bed7b39552d42dc,
+            0xbe3a6fb752403f40,
+            0x38318e60a4c3fb25,
+            0x8c4081f91aca49c3,
+            0x5b2b6b8ff8da0e8b,
+            0x38318e60a4c3fb25,
+            0x9497e260b948fd0a,
+            0x9497e260b948fd0a,
+        ];
+        for (i, &w) in want.iter().enumerate() {
+            let n = i + 1;
+            let got = p
+                .frame_with(n, |px| {
+                    assert_eq!(px.len(), (FRAME_W * FRAME_H * 4) as usize);
+                    let mut h = 0xcbf29ce484222325u64;
+                    for &b in px {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    h
+                })
+                .unwrap();
+            assert_eq!(got, w, "frame {n}");
+        }
     }
 }
