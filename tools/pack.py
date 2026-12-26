@@ -449,10 +449,11 @@ print(f"atlas {W}x{atlas_h} rects={sum(len(v) for v in rects.values())} sprites=
 # Round 6: frames.bin stores per-frame brotli11(raw RGB) chunks instead of
 # the PNG bytes: concatenated PNG IDAT zlib streams cannot share a
 # dictionary across frames, raw RGB can (301,495 -> ~182 KB). The container
-# is NOT wrapped in an outer brotli stream: inflating that at load cost an
-# 8.64 MB temporary buffer (and a 4 MB decoder ring) to save ~4 KB on disk,
-# which is permanent wasm-heap growth on low-RAM clients. Each chunk uses
-# lgwin=18 so its decode ring is 256 KB instead of 1-4 MB (~+250 B total).
+# is NOT wrapped in an outer brotli stream: inflating that at load
+# materialised an 8.64 MB temporary buffer to save ~4 KB on disk, which is
+# permanent wasm-heap growth on low-RAM clients. Each chunk uses lgwin=18
+# so its decode ring is capped at 256 KB (~+250 B total) instead of the
+# multi-MB window a default-window stream can require.
 # The on-disk frame_*.png files are unchanged (disk packs still read them);
 # hs-assets dispatches PNG vs brotli-RGB by signature.
 import struct as _st, zlib as _zl, subprocess as _sp

@@ -714,9 +714,9 @@ impl AssetPack {
         // chunks (301,495 B for concatenated PNGs -> ~182 KB; PNG IDAT
         // zlib streams cannot share a dictionary across frames; raw RGB
         // can). The container is uncompressed: an outer brotli stream only
-        // saved ~4 KB but cost an 8.64 MB inflate buffer at load (permanent
-        // wasm-heap growth) and a 4 MB decoder ring. Each chunk uses
-        // lgwin=18 (256 KB decode ring). Layout:
+        // saved ~4 KB but materialised an 8.64 MB inflate buffer at load
+        // (permanent wasm-heap growth) plus a multi-MB decoder ring. Each
+        // chunk uses lgwin=18 (256 KB decode-ring cap). Layout:
         // packmeta = [u32 x5 lens][manifest][arial][bold][full][bold_sub];
         // frames = [u32 x15 unique lens][per-frame brotli RGB...] for
         // frames 1..14,16; 15==12 and 17==16 (byte-identical, verified).
