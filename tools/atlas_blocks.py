@@ -187,7 +187,10 @@ def read_rgba(blob: bytes, w: int, h: int) -> array.array:
 def load_pack_blob(path: Path = OUT / "atlas.pal.z"):
     data = path.read_bytes()
     raw = zlib.decompress(data) if data.startswith(b"\x78") else _brotli_decompress(data)
-    man = json.load(open(OUT / "manifest.json"))
+    man_path = path.parent / "manifest.json"
+    if not man_path.exists():
+        man_path = OUT / "manifest.json"
+    man = json.load(open(man_path))
     return raw, man["w"], man["h"]
 
 

@@ -815,6 +815,11 @@ mod tests {
             (p.atlas_w.div_ceil(8) * p.atlas_h.div_ceil(8)) as usize
         );
         assert_eq!(p.atlas_block_w, p.atlas_w.div_ceil(8));
+        // Out-of-range coordinates resolve to transparent black (no row wrap
+        // or tile overrun) - the contract every sampler relies on.
+        assert_eq!(p.texel(p.atlas_w, 0), [0, 0, 0, 0]);
+        assert_eq!(p.texel(0, p.atlas_h), [0, 0, 0, 0]);
+        assert_eq!(p.texel(u32::MAX, u32::MAX), [0, 0, 0, 0]);
         assert_eq!(p.frame_count_total(), 17); // cont686: frames decode lazily
         assert_eq!(
             p.frame(2).map(|f| f.len()),
