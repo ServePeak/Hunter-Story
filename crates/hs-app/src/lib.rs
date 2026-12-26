@@ -2774,7 +2774,7 @@ impl App {
         true
     }
 
-    fn draw(&mut self, cmds: Option<&[hs_render::DrawCmd]>) {
+    fn draw(&mut self, cmds: Option<Vec<hs_render::DrawCmd>>) {
         // Never acquire from a surface whose last configure failed:
         // wgpu's fatal-panic path (sink missing) aborts the process.
         // Retry configure at the last known size and skip this frame;
@@ -2812,35 +2812,60 @@ impl App {
                 .as_ref()
                 .map(|d| d.limits().max_texture_dimension_2d)
                 .unwrap_or(0);
+            let had_hi = self.hi_tex.is_some() && self.hi_size == (tw, th);
             if !cmds.is_empty()
                 && tw <= max_dim
                 && th <= max_dim
-                && self
-                    .native_vec
-                    .replay(&self.renderer, &self.pack, cmds, tw, th, &self.fb.pixels)
+                && self.native_vec.replay_owned(
+                    &self.renderer,
+                    &self.pack,
+                    cmds,
+                    tw,
+                    th,
+                    &self.fb.pixels,
+                )
                 && self.ensure_hi_texture(tw, th)
             {
                 if let (Some(tex), Some(queue)) = (self.hi_tex.as_ref(), self.queue.as_ref()) {
+                    // Retained replay reports only changed disjoint sub-rects;
+                    // a recreated texture must be fully populated.
+                    let full = [(0, 0, tw, th)];
+                    let rects: &[(u32, u32, u32, u32)] = if had_hi {
+                        self.native_vec.dirty_rects()
+                    } else {
+                        &full
+                    };
                     let px = self.native_vec.pixels();
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        px,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(tw * 4),
-                            rows_per_image: Some(th),
-                        },
-                        wgpu::Extent3d {
-                            width: tw,
-                            height: th,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+                    let stride = tw as usize * 4;
+                    for &(dx, dy, dw, dh) in rects {
+                        if dw == 0 || dh == 0 {
+                            continue;
+                        }
+                        let start = dy as usize * stride + dx as usize * 4;
+                        let end = (dy + dh - 1) as usize * stride + (dx + dw) as usize * 4;
+                        if end > px.len() {
+                            continue;
+                        }
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d { x: dx, y: dy, z: 0 },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &px[start..end],
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(tw * 4),
+                                rows_per_image: Some(dh),
+                            },
+                            wgpu::Extent3d {
+                                width: dw,
+                                height: dh,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
                     use_hi = true;
                 }
             }
@@ -3341,7 +3366,7 @@ impl ApplicationHandler for App {
                             });
                         }
                     }
-                    self.draw(vector_cmds.as_deref());
+                    self.draw(vector_cmds);
                 } else if self.prof.on {
                     self.prof.skipped += 1;
                 }
