@@ -2774,7 +2774,12 @@ impl App {
         true
     }
 
-    fn draw(&mut self, cmds: Option<Vec<hs_render::DrawCmd>>) {
+    fn draw(
+        &mut self,
+        cmds: Option<Vec<hs_render::DrawCmd>>,
+        cpu_valid: bool,
+        ui_state: Option<hs_render::RenderState>,
+    ) {
         // Never acquire from a surface whose last configure failed:
         // wgpu's fatal-panic path (sink missing) aborts the process.
         // Retry configure at the last known size and skip this frame;
@@ -2786,6 +2791,22 @@ impl App {
         // at frame cadence until one succeeds (transient at launch /
         // during rotation settle). Game state untouched throughout.
         if !self.surface_ok {
+            // Record-only pass left the CPU framebuffer stale; restore the
+            // rasterized frame before the retry path can upload it.
+            if !cpu_valid {
+                if let Some(state) = ui_state {
+                    self.renderer.restore_state(state);
+                    self.renderer.render_into(
+                        &self.sim,
+                        &self.pack,
+                        self.panel,
+                        self.page,
+                        &mut self.fb,
+                        &mut self.zones,
+                    );
+                    self.full_upload = true;
+                }
+            }
             if self.surface.is_some() {
                 let (w, h) = self.win_size;
                 self.configure_surface(w as u32, h as u32);
@@ -2797,6 +2818,26 @@ impl App {
                 w.request_redraw();
             }
             return;
+        }
+        // Record-only pass produced no CPU pixels. If the command stream is
+        // skipped (no GPU config) or replay later fails, re-render the frame
+        // rasterized from the pre-pass RenderState so the fallback CPU upload
+        // is the exact frame rather than stale pixels.
+        let mut cpu_valid = cpu_valid;
+        if !cpu_valid && cmds.is_none() {
+            if let Some(state) = ui_state {
+                self.renderer.restore_state(state);
+                self.renderer.render_into(
+                    &self.sim,
+                    &self.pack,
+                    self.panel,
+                    self.page,
+                    &mut self.fb,
+                    &mut self.zones,
+                );
+                self.full_upload = true;
+                cpu_valid = true;
+            }
         }
         // New quality: replay the recorded command stream at the physical
         // display resolution. Any replay/allocation failure falls through to
@@ -2868,6 +2909,20 @@ impl App {
                     }
                     use_hi = true;
                 }
+            }
+        }
+        if !use_hi && !cpu_valid {
+            if let Some(state) = ui_state {
+                self.renderer.restore_state(state);
+                self.renderer.render_into(
+                    &self.sim,
+                    &self.pack,
+                    self.panel,
+                    self.page,
+                    &mut self.fb,
+                    &mut self.zones,
+                );
+                self.full_upload = true;
             }
         }
         // Scoped acquire: the error path must be able to drop_gpu()
@@ -3311,7 +3366,22 @@ impl ApplicationHandler for App {
                         None
                     };
                     let record_vector = self.sim.is_vector_quality();
-                    if record_vector {
+                    // New quality without the debug overlay: first pass records
+                    // the vector command stream with CPU pixel writes skipped.
+                    // Effect frames (baked button faces, tinted/transformed
+                    // sprites) and any replay fallback re-render the same frame
+                    // rasterized from the pre-pass RenderState, so the CPU
+                    // framebuffer stays authoritative without paying raster
+                    // cost on ordinary effect-free vector frames.
+                    let record_only = record_vector && !self.prof.overlay;
+                    let ui_state = if record_only {
+                        Some(self.renderer.snapshot_state())
+                    } else {
+                        None
+                    };
+                    if record_only {
+                        self.fb.start_recording_only();
+                    } else if record_vector {
                         self.fb.start_recording();
                     }
                     self.renderer.render_into(
@@ -3322,19 +3392,28 @@ impl ApplicationHandler for App {
                         &mut self.fb,
                         &mut self.zones,
                     ); // cont686 H13: reuse zone buffer
-                    let popup_flipped = self.sim.note_popup_hover(
-                        match hs_render::hit_test(
-                            &self.zones,
-                            self.mouse.0 as f32,
-                            self.mouse.1 as f32,
-                        ) {
-                            Some(UiAction::SpendSkill(n, _)) => Some(n),
-                            _ => None,
-                        },
-                    );
-                    if popup_flipped {
-                        self.scene_dirty = true;
-                    } // one settling render (latch flipped after render)
+                    let mut ro_cmds = None;
+                    let mut cpu_valid = !record_only;
+                    if record_only {
+                        ro_cmds = self.fb.take_commands();
+                        let needs_raster = ro_cmds.as_ref().is_none_or(|cmds| {
+                            cmds.is_empty() || cmds.iter().any(|c| c.raster_effect_rect().is_some())
+                        });
+                        if needs_raster {
+                            if let Some(state) = ui_state {
+                                self.renderer.restore_state(state);
+                            }
+                            self.renderer.render_into(
+                                &self.sim,
+                                &self.pack,
+                                self.panel,
+                                self.page,
+                                &mut self.fb,
+                                &mut self.zones,
+                            );
+                            cpu_valid = true;
+                        }
+                    }
                     if let Some(t) = t0 {
                         self.prof.render_ms += t.elapsed().as_secs_f64() * 1000.0;
                         self.prof.renders += 1;
@@ -3347,7 +3426,9 @@ impl ApplicationHandler for App {
                         self.renderer
                             .draw_text(&mut self.fb, 4, 4, 10.0, [255, 80, 80], &txt);
                     }
-                    let vector_cmds = if record_vector {
+                    let vector_cmds = if record_only {
+                        ro_cmds
+                    } else if record_vector {
                         self.fb.take_commands()
                     } else {
                         None
@@ -3366,7 +3447,22 @@ impl ApplicationHandler for App {
                             });
                         }
                     }
-                    self.draw(vector_cmds);
+                    self.draw(vector_cmds, cpu_valid, ui_state);
+                    // SWF rollOver latch is updated after the draw so a draw-time
+                    // raster fallback re-render observes the same sim state.
+                    let popup_flipped = self.sim.note_popup_hover(
+                        match hs_render::hit_test(
+                            &self.zones,
+                            self.mouse.0 as f32,
+                            self.mouse.1 as f32,
+                        ) {
+                            Some(UiAction::SpendSkill(n, _)) => Some(n),
+                            _ => None,
+                        },
+                    );
+                    if popup_flipped {
+                        self.scene_dirty = true;
+                    } // one settling render (latch flipped after render)
                 } else if self.prof.on {
                     self.prof.skipped += 1;
                 }

@@ -205,6 +205,25 @@ pub fn hit_test(zones: &[Zone], x: f32, y: f32) -> Option<UiAction> {
 type GlyphKey = (u8, u16, u32, u32, u32, u32);
 type GlyphEntry = Vec<(i16, i16, f32)>;
 
+/// Mutable per-frame interaction state inside `Renderer` (digit wheel offsets,
+/// press/hover latches, last panel, device-text mode). Snapshotting it lets the
+/// shell run a pixel-skipping record-only pass and, when a raster-effect
+/// command appears, restore and re-render the same frame with rasterization
+/// without the first pass perturbing the second.
+#[derive(Clone, Copy)]
+pub struct RenderState {
+    digit_dy: [i32; 6],
+    digit_press: i32,
+    digit_prev_down: bool,
+    digit_prev_hover: i32,
+    asc_cost_one: bool,
+    asc_prev_down: bool,
+    asc_prev_hover: bool,
+    last_panel: Panel,
+    device_text: bool,
+    device_gamma: f32,
+}
+
 /// CPU renderer: Sim + AssetPack -> Framebuffer + zones.
 /// Owns font programs and the glyph raster cache; stateless per frame
 /// apart from that cache.
@@ -395,6 +414,44 @@ impl Renderer {
             glyph_pix_scratch: std::cell::RefCell::new(Vec::new()),
             ascii_gid,
         }
+    }
+
+    /// Snapshot per-frame interaction state for a potential replay pass.
+    pub fn snapshot_state(&self) -> RenderState {
+        RenderState {
+            digit_dy: [
+                self.digit_dy[0].get(),
+                self.digit_dy[1].get(),
+                self.digit_dy[2].get(),
+                self.digit_dy[3].get(),
+                self.digit_dy[4].get(),
+                self.digit_dy[5].get(),
+            ],
+            digit_press: self.digit_press.get(),
+            digit_prev_down: self.digit_prev_down.get(),
+            digit_prev_hover: self.digit_prev_hover.get(),
+            asc_cost_one: self.asc_cost_one.get(),
+            asc_prev_down: self.asc_prev_down.get(),
+            asc_prev_hover: self.asc_prev_hover.get(),
+            last_panel: self.last_panel.get(),
+            device_text: self.device_text.get(),
+            device_gamma: self.device_gamma.get(),
+        }
+    }
+    /// Restore state captured by `snapshot_state`.
+    pub fn restore_state(&self, s: RenderState) {
+        for (cell, v) in self.digit_dy.iter().zip(s.digit_dy) {
+            cell.set(v);
+        }
+        self.digit_press.set(s.digit_press);
+        self.digit_prev_down.set(s.digit_prev_down);
+        self.digit_prev_hover.set(s.digit_prev_hover);
+        self.asc_cost_one.set(s.asc_cost_one);
+        self.asc_prev_down.set(s.asc_prev_down);
+        self.asc_prev_hover.set(s.asc_prev_hover);
+        self.last_panel.set(s.last_panel);
+        self.device_text.set(s.device_text);
+        self.device_gamma.set(s.device_gamma);
     }
 
     fn font_for_slot(&self, slot: FontSlot) -> &FontArc {
@@ -650,6 +707,9 @@ impl Renderer {
                 },
                 glyphs: mapped,
             });
+            if fb.recording_only() {
+                return;
+            }
         }
         let mut fonts = ScaledFonts {
             regular: None,
@@ -812,6 +872,9 @@ impl Renderer {
                 device_gamma: 0.0,
                 glyphs: mapped,
             });
+            if fb.recording_only() {
+                return;
+            }
         }
         let mut fonts = ScaledFonts {
             regular: None,
@@ -2209,7 +2272,7 @@ impl Renderer {
         let ox = mx as i32; // SWF skillinfo_mc follows mouse unclamped (may draw offscreen; fb clips)
         let oy = my as i32;
         // 1304 f2 bg shape 1256 alphaMultTerm 192 (75% over panel) - direct blended fill over clipped rect
-        {
+        if !fb.recording_only() {
             let x0 = (ox - 4).max(0);
             let y0 = (oy - 4).max(0);
             let x1 = (ox - 4 + pw).min(fb.w as i32);
@@ -10202,6 +10265,205 @@ mod tests {
         assert_eq!(
             red_px, 0,
             "Mission 77 placeholder must render BLACK (EditText 1196), got {red_px} red px"
+        );
+    }
+
+    #[test]
+    fn record_only_matches_full_recording_and_skips_pixels() {
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let panels = [
+            Panel::Intro,
+            Panel::Menu,
+            Panel::Missions,
+            Panel::Shop,
+            Panel::Skills,
+            Panel::Badges,
+            Panel::Options,
+            Panel::Curiosity,
+            Panel::AscendNag,
+            Panel::AscendAlloc,
+            Panel::TotalStats,
+            Panel::SecretBadges,
+            Panel::DeleteConfirm,
+            Panel::Credits,
+            Panel::Transfer,
+            Panel::MoreOptions,
+            Panel::Compare,
+            Panel::SlotPicker,
+        ];
+        let save = hs_core::Save {
+            lastver: 122.0,
+            level: 137.0,
+            hasxbadge: true,
+            ..hs_core::Save::default()
+        };
+        for panel in panels {
+            let mut sim = Sim::new(save.clone());
+            sim.phase = Phase::Menu;
+            sim.intro_page = 1;
+            let mut fb_full = Framebuffer::new();
+            fb_full.start_recording();
+            let mut zones = Vec::new();
+            r.render_into(&sim, &pack, panel, 0, &mut fb_full, &mut zones);
+            let cmds_full = fb_full.take_commands().expect("recording active");
+
+            let mut fb_ro = Framebuffer::new();
+            fb_ro.start_recording_only();
+            r.render_into(&sim, &pack, panel, 0, &mut fb_ro, &mut zones);
+            assert!(
+                fb_ro.recording_only(),
+                "{panel:?}: record-only active during pass"
+            );
+            let cmds_ro = fb_ro.take_commands().expect("recording active");
+            assert!(
+                !fb_ro.recording_only(),
+                "{panel:?}: flag cleared after take"
+            );
+            assert_eq!(
+                cmds_ro.len(),
+                cmds_full.len(),
+                "{panel:?}: command count differs"
+            );
+            for (i, (a, b)) in cmds_ro.iter().zip(cmds_full.iter()).enumerate() {
+                assert_eq!(a, b, "{panel:?}: command {i} differs");
+            }
+            assert!(
+                fb_ro.pixels.iter().all(|&v| v == 0),
+                "{panel:?}: record-only must not write pixels"
+            );
+            assert_eq!(
+                fb_ro.dirty_band(),
+                None,
+                "{panel:?}: record-only must not mark dirty"
+            );
+        }
+    }
+
+    #[test]
+    fn record_only_combat_and_effect_detection() {
+        use crate::vector::DrawCmd;
+        use hs_core::entities::Monster;
+        fn mk_monster(id: u64, link: &'static str, x: f64, y: f64, fx: i32, scale: f64) -> Monster {
+            Monster {
+                id,
+                slot: 0,
+                x,
+                y,
+                hp: 1000.0,
+                hpx: 1000.0,
+                kb: 0.0,
+                xvel: 0.0,
+                xvela: 0.0,
+                xp: 0.0,
+                fx,
+                link,
+                hurt: 0,
+                recoil: 0,
+                kbdist: 0.0,
+                kbdistp: 0.0,
+                kbdx: 0.0,
+                bossres: None,
+                elite: false,
+                alpha: 100.0,
+                scale,
+                anim_frame: 0,
+                snail_frozen: false,
+                dims_w: 0.0,
+                dims_h: 0.0,
+                dims_ox: 0.0,
+                dims_oy: 0.0,
+                mask_idx: None,
+                mask_frames: None,
+            }
+        }
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut sim = Sim::new(hs_core::Save::default());
+        sim.save.quality = hs_core::save::QUAL_NEW;
+        sim.phase = Phase::Combat;
+        sim.save.missionid = "90".into();
+        sim.monsters = vec![
+            mk_monster(1, "truezakum", 520.0, 240.0, 1, 0.5),
+            mk_monster(2, "gm", 180.0, 240.0, 1, 1.0),
+            mk_monster(3, "greensnail", 300.0, 240.0, 2, 1.0),
+        ];
+        let mut fb_full = Framebuffer::new();
+        fb_full.start_recording();
+        let mut zones = Vec::new();
+        r.render_into(&sim, &pack, Panel::Menu, 0, &mut fb_full, &mut zones);
+        let cmds_full = fb_full.take_commands().expect("recording active");
+        // Tinted non-vector monster must produce a cxform raster effect.
+        assert!(
+            cmds_full.iter().any(|c| matches!(
+                c,
+                DrawCmd::Image {
+                    cxform: Some(_),
+                    ..
+                }
+            )),
+            "expected cxform Image for tinted monster"
+        );
+        assert!(
+            cmds_full.iter().any(|c| c.raster_effect_rect().is_some()),
+            "effect frame must be flagged for raster fallback"
+        );
+
+        let mut fb_ro = Framebuffer::new();
+        fb_ro.start_recording_only();
+        r.render_into(&sim, &pack, Panel::Menu, 0, &mut fb_ro, &mut zones);
+        let cmds_ro = fb_ro.take_commands().expect("recording active");
+        assert_eq!(cmds_ro, cmds_full, "combat record-only stream differs");
+        assert!(
+            fb_ro.pixels.iter().all(|&v| v == 0),
+            "record-only wrote pixels"
+        );
+    }
+
+    #[test]
+    fn record_only_skill_popup_and_state_restore() {
+        let pack = AssetPack::load();
+        let sim = Sim::new(hs_core::Save::default());
+        let mut r_mouse = Renderer::new(&pack);
+        r_mouse.mouse = (48.0, 68.0);
+        let mut fb_full = Framebuffer::new();
+        fb_full.start_recording();
+        let mut zones = Vec::new();
+        r_mouse.render_into(&sim, &pack, Panel::Skills, 0, &mut fb_full, &mut zones);
+        let cmds_full = fb_full.take_commands().expect("recording active");
+        let mut fb_ro = Framebuffer::new();
+        fb_ro.start_recording_only();
+        r_mouse.render_into(&sim, &pack, Panel::Skills, 0, &mut fb_ro, &mut zones);
+        let cmds_ro = fb_ro.take_commands().expect("recording active");
+        assert_eq!(cmds_ro, cmds_full, "skill popup record-only stream differs");
+        assert!(
+            fb_ro.pixels.iter().all(|&v| v == 0),
+            "record-only popup wrote pixels"
+        );
+
+        // Snapshot/restore: a record-only pass + restore + raster pass must
+        // produce the exact same pixels as a single raster pass.
+        let mut save = hs_core::Save {
+            lastver: 122.0,
+            level: 137.0,
+            ..hs_core::Save::default()
+        };
+        save.mesos = 123456.0;
+        let sim = Sim::new(save);
+        let r1 = Renderer::new(&pack);
+        let mut fb_ref = Framebuffer::new();
+        r1.render_into(&sim, &pack, Panel::Options, 0, &mut fb_ref, &mut zones);
+        let r2 = Renderer::new(&pack);
+        let state = r2.snapshot_state();
+        let mut fb_replay = Framebuffer::new();
+        fb_replay.start_recording_only();
+        r2.render_into(&sim, &pack, Panel::Options, 0, &mut fb_replay, &mut zones);
+        let _ = fb_replay.take_commands();
+        r2.restore_state(state);
+        r2.render_into(&sim, &pack, Panel::Options, 0, &mut fb_replay, &mut zones);
+        assert_eq!(
+            fb_replay.pixels, fb_ref.pixels,
+            "restore+re-render pixels differ"
         );
     }
 }

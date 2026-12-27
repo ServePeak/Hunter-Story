@@ -23,6 +23,10 @@ pub struct Framebuffer {
     dirty_hi: i32,
     /// Optional 2.0.0 vector command recorder (None = raster-only path).
     cmds: Option<Vec<DrawCmd>>,
+    /// Recorder-only mode: commands are captured while CPU pixel writes are
+    /// skipped (no authoritative 640x300 raster is produced; the shell must
+    /// fall back to a full raster render if it needs the CPU pixels).
+    record_only: bool,
     /// Composite-op suppression nesting depth. `Cell` so a short-lived RAII
     /// guard can restore it through `&self` without a `&mut self` borrow.
     suppress: std::cell::Cell<u32>,
@@ -89,6 +93,7 @@ impl Framebuffer {
             dirty_lo: 0,
             dirty_hi: 0,
             cmds: None,
+            record_only: false,
             suppress: std::cell::Cell::new(0),
         }
     }
@@ -99,15 +104,32 @@ impl Framebuffer {
     /// Begin recording high-level draw commands alongside rasterization.
     pub fn start_recording(&mut self) {
         self.cmds = Some(Vec::new());
+        self.record_only = false;
+        self.suppress.set(0);
+    }
+    /// Begin recording commands only: pixel rasterization is skipped. The
+    /// command stream is identical to `start_recording()`, but `pixels` and
+    /// the dirty band are not updated. Raster-effect commands (ButtonFace /
+    /// DirectWriteRect / non-identity cxform Image) still require the
+    /// authoritative CPU raster; shells check the captured commands and
+    /// re-render with rasterization when any effect is present.
+    pub fn start_recording_only(&mut self) {
+        self.cmds = Some(Vec::new());
+        self.record_only = true;
         self.suppress.set(0);
     }
     /// Whether a vector command recorder is active.
     pub fn recording(&self) -> bool {
         self.cmds.is_some()
     }
+    /// Whether the active recorder is in pixel-skipping record-only mode.
+    pub fn recording_only(&self) -> bool {
+        self.cmds.is_some() && self.record_only
+    }
     /// Stop recording and return the captured commands (None if never started).
     pub fn take_commands(&mut self) -> Option<Vec<DrawCmd>> {
         self.suppress.set(0);
+        self.record_only = false;
         self.cmds.take()
     }
     /// Push a semantic command unless an outer composite op already records
@@ -187,6 +209,9 @@ impl Framebuffer {
     /// Source-over blend of a solid color at alpha `a` (f32 path:
     /// rounds src*a + dst*(1-a) per channel; alpha forced opaque).
     pub fn blend(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
+        if self.record_only {
+            return;
+        }
         if let Some(i) = self.idx(x, y) {
             self.blend_pixel(i, r, g, b, a);
         }
@@ -225,7 +250,7 @@ impl Framebuffer {
     /// (cont686 H9). `a8` is the texel alpha byte (already scaled by sprite alpha
     /// only when sprite alpha == 1.0; callers keep the f32 path otherwise).
     pub fn blend_u8(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a8: u8) {
-        if a8 == 0 {
+        if self.record_only || a8 == 0 {
             return;
         }
         if let Some(i) = self.idx(x, y) {
@@ -257,6 +282,9 @@ impl Framebuffer {
             h,
             color: c,
         });
+        if self.record_only {
+            return;
+        }
         // cont686 H8: clip once, then contiguous row-slice copies (was per-pixel idx()).
         let x0 = x.max(0);
         let y0 = y.max(0);
@@ -279,6 +307,9 @@ impl Framebuffer {
     /// (cont952 B8 glyph full-coverage runs; bytes identical to repeated
     /// blend with a>=1.0, which writes [r,g,b,255] per pixel).
     pub fn fill_run(&mut self, x0: i32, x1: i32, y: i32, c: [u8; 4]) {
+        if self.record_only {
+            return;
+        }
         let x0 = x0.max(0);
         let x1 = x1.min(self.w as i32);
         if x1 <= x0 || y < 0 || y >= self.h as i32 {
@@ -302,6 +333,9 @@ impl Framebuffer {
             h,
             color: c,
         });
+        if self.record_only {
+            return;
+        }
         // cont686 H8: in-place - a pixel is restored iff its CURRENT (pre-fill)
         // brightness sum < 420; check before overwriting, no saved Vec needed.
         let x0 = x.max(0);
@@ -336,6 +370,9 @@ impl Framebuffer {
             r,
             color: c,
         });
+        if self.record_only {
+            return;
+        }
         let _sem = self.sem();
         let x0 = x.floor() as i32;
         let x1 = (x + w).ceil() as i32;
@@ -441,6 +478,9 @@ impl Framebuffer {
             stroke,
             fill,
         });
+        if self.record_only {
+            return;
+        }
         let _sem = self.sem();
         fn cov(px: i32, py: i32, x: f32, y: f32, w: f32, h: f32) -> f32 {
             let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
@@ -518,6 +558,9 @@ impl Framebuffer {
             h,
             color: c,
         });
+        if self.record_only {
+            return;
+        }
         let _sem = self.sem();
         let x0 = (x.floor() as i32).max(0);
         let x1 = ((x + w).ceil() as i32).min(self.w as i32);
@@ -573,6 +616,9 @@ impl Framebuffer {
             sw,
             color: c,
         });
+        if self.record_only {
+            return;
+        }
         let _sem = self.sem();
         fn cov(px: i32, py: i32, x: f32, y: f32, w: f32, h: f32) -> f32 {
             let ox = ((px as f32 + 1.0).min(x + w) - (px as f32).max(x)).max(0.0);
@@ -631,6 +677,9 @@ impl Framebuffer {
             r,
             fill,
         });
+        if self.record_only {
+            return;
+        }
         let _sem = self.sem();
         self.pill_sw(x, y, w, h, r, 1.0, fill);
     }
@@ -640,6 +689,9 @@ impl Framebuffer {
     /// stroke thickness without duplicating draw commands).
     #[allow(clippy::too_many_arguments)]
     pub fn pill_sw(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, sw: f32, fill: [u8; 4]) {
+        if self.record_only {
+            return;
+        }
         let _sem = self.sem();
         if (sw - 1.0).abs() <= f32::EPSILON {
             self.fill_rrect(x - 0.5, y - 0.5, w + 1.0, h + 1.0, r + 0.5, [0, 0, 0, 255]);
@@ -708,6 +760,9 @@ impl Framebuffer {
             dh,
             alpha,
         });
+        if self.record_only {
+            return;
+        }
         let _sem = self.sem();
         let x0 = x.floor().max(0.0) as i32;
         let x1 = (x + dw).ceil().min(self.w as f32) as i32;
@@ -949,6 +1004,9 @@ impl Framebuffer {
             affine: None,
             cxform: None,
         });
+        if self.record_only {
+            return;
+        }
         // Exact fractional dest rect (Flash places at fractional coords with
         // analytic coverage). The old round()-snapped origin + stretched fw
         // misplaced edges by up to a pixel at fractional scales (cont575).
@@ -1342,6 +1400,9 @@ impl Framebuffer {
                 Some([mult[0], mult[1], mult[2], add[0], add[1], add[2], amult])
             },
         });
+        if self.record_only {
+            return;
+        }
         // Same exact fractional dest rect as blit_at_aniso (cont575).
         let (dx0, dx1) = if flip {
             (ox - (r.w as f32 - r.ox) * scale, ox + r.ox * scale)
@@ -1570,6 +1631,9 @@ impl Framebuffer {
                 Some([mult[0], mult[1], mult[2], add[0], add[1], add[2], amult])
             },
         });
+        if self.record_only {
+            return;
+        }
         let rad = rot_deg.to_radians();
         let (sin, cos) = rad.sin_cos();
         // rotation is about the registration point (ox,oy): box must cover the farthest
@@ -1675,6 +1739,9 @@ impl Framebuffer {
             affine: Some([a, b, c, d]),
             cxform: None,
         });
+        if self.record_only {
+            return;
+        }
         let corners = [
             (-1.0f32, -1.0f32),
             (r.w as f32 + 1.0, -1.0),
@@ -1739,6 +1806,9 @@ impl Framebuffer {
                 stroke,
                 fill,
             });
+        }
+        if self.record_only {
+            return;
         }
         let _sem = self.sem();
         if points.len() < 2 {
@@ -1875,6 +1945,9 @@ impl Framebuffer {
             stroke,
             fill,
         });
+        if self.record_only {
+            return;
+        }
         let _sem = self.sem();
         if rx <= 0.0 || ry <= 0.0 {
             return;
@@ -2160,6 +2233,9 @@ impl Framebuffer {
                 color,
             });
         }
+        if self.record_only {
+            return;
+        }
         self.rasterize_fill_path(ops, FillPaint::Solid(color));
     }
 
@@ -2173,6 +2249,9 @@ impl Framebuffer {
                 ops: ops.to_vec(),
                 grad: grad.clone(),
             });
+        }
+        if self.record_only {
+            return;
         }
         self.rasterize_fill_path(ops, FillPaint::Grad(grad));
     }
@@ -2190,6 +2269,9 @@ impl Framebuffer {
                 color,
                 round,
             });
+        }
+        if self.record_only {
+            return;
         }
         let _sem = self.sem();
         PATH_SCRATCH.with(|cell| {
@@ -2287,6 +2369,9 @@ impl Framebuffer {
     /// Blit main-timeline frame background `n` (1-based).
     pub fn blit_frame_bg(&mut self, pack: &AssetPack, frame_no: usize) {
         self.rec(DrawCmd::Background { frame: frame_no });
+        if self.record_only {
+            return;
+        }
         let _sem = self.sem();
         // cont789 #7: decode into a thread-local scratch instead of cloning
         // 768KB per panel paint via frame(). Same bytes (frame_into parity).
