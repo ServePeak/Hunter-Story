@@ -368,11 +368,13 @@ fn stage_rect_to_px(
 /// it keeps unchanged commands aligned when one command is inserted or
 /// removed (a death/despawn shifting the tail of the list) so the dirty
 /// rect covers only the actually changed commands.
-fn command_lcs(old: &[DrawCmd], new: &[DrawCmd]) -> Vec<(usize, usize)> {
+fn command_lcs(old: &[DrawCmd], new: &[DrawCmd], dp: &mut Vec<u32>, out: &mut Vec<(usize, usize)>) {
     let n = old.len();
     let m = new.len();
     let stride = m + 1;
-    let mut dp = vec![0u32; (n + 1) * stride];
+    let need = (n + 1) * stride;
+    dp.clear();
+    dp.resize(need, 0);
     for i in (0..n).rev() {
         for j in (0..m).rev() {
             dp[i * stride + j] = if old[i] == new[j] {
@@ -382,7 +384,7 @@ fn command_lcs(old: &[DrawCmd], new: &[DrawCmd]) -> Vec<(usize, usize)> {
             };
         }
     }
-    let mut out = Vec::new();
+    out.clear();
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
         if old[i] == new[j] {
@@ -395,7 +397,6 @@ fn command_lcs(old: &[DrawCmd], new: &[DrawCmd]) -> Vec<(usize, usize)> {
             j += 1;
         }
     }
-    out
 }
 
 fn push_gap_bounds(old: &[DrawCmd], new: &[DrawCmd], out: &mut Vec<[f64; 4]>) -> bool {
@@ -468,35 +469,55 @@ pub fn diff_dirty(
         .count();
     let old_changed = &prev[lcp..prev.len() - lcs];
     let new_changed = &cur[lcp..cur.len() - lcs];
-    let mut bounds: Vec<[f64; 4]> = Vec::new();
-    const LCS_LIMIT: usize = 128;
-    if old_changed.is_empty() && new_changed.is_empty() {
-        // Identical streams (no command changes).
-    } else if old_changed.len() <= LCS_LIMIT && new_changed.len() <= LCS_LIMIT {
-        let matches = command_lcs(old_changed, new_changed);
-        let (mut oi, mut ni) = (0usize, 0usize);
-        for (mo, mn) in matches
-            .iter()
-            .copied()
-            .chain(std::iter::once((old_changed.len(), new_changed.len())))
-        {
-            if !push_gap_bounds(&old_changed[oi..mo], &new_changed[ni..mn], &mut bounds) {
-                return None;
+    // Diff scratch is thread-local and reused across frames: steady-state
+    // incremental replay allocates only the returned dirty rect list on the
+    // rare frames that change anything.
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<DiffScratch> = std::cell::RefCell::new(DiffScratch::default());
+    }
+    #[derive(Default)]
+    struct DiffScratch {
+        bounds: Vec<[f64; 4]>,
+        matches: Vec<(usize, usize)>,
+        dp: Vec<u32>,
+    }
+    SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let DiffScratch {
+            bounds,
+            matches,
+            dp,
+        } = &mut *s;
+        bounds.clear();
+        const LCS_LIMIT: usize = 128;
+        if old_changed.is_empty() && new_changed.is_empty() {
+            // Identical streams (no command changes).
+        } else if old_changed.len() <= LCS_LIMIT && new_changed.len() <= LCS_LIMIT {
+            command_lcs(old_changed, new_changed, dp, matches);
+            let (mut oi, mut ni) = (0usize, 0usize);
+            for (mo, mn) in matches
+                .iter()
+                .copied()
+                .chain(std::iter::once((old_changed.len(), new_changed.len())))
+            {
+                if !push_gap_bounds(&old_changed[oi..mo], &new_changed[ni..mn], bounds) {
+                    return None;
+                }
+                oi = mo + 1;
+                ni = mn + 1;
             }
-            oi = mo + 1;
-            ni = mn + 1;
+        } else if !push_gap_bounds(old_changed, new_changed, bounds) {
+            return None;
         }
-    } else if !push_gap_bounds(old_changed, new_changed, &mut bounds) {
-        return None;
-    }
-    // Raster-effect paste rects are recomposited from CPU pixels every
-    // replay; always include them in the dirty regions.
-    bounds.extend_from_slice(effects);
-    let mut rects: Vec<(u32, u32, u32, u32)> = Vec::new();
-    for b in bounds {
-        if let Some((x0, y0, x1, y1)) = stage_rect_to_px(b, sx, sy, tw, th) {
-            push_merged_rect(&mut rects, (x0, y0, x1 - x0, y1 - y0));
+        // Raster-effect paste rects are recomposited from CPU pixels every
+        // replay; always include them in the dirty regions.
+        bounds.extend_from_slice(effects);
+        let mut rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for b in bounds.iter() {
+            if let Some((x0, y0, x1, y1)) = stage_rect_to_px(*b, sx, sy, tw, th) {
+                push_merged_rect(&mut rects, (x0, y0, x1 - x0, y1 - y0));
+            }
         }
-    }
-    Some(rects)
+        Some(rects)
+    })
 }
