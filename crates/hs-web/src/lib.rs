@@ -1599,7 +1599,7 @@ impl State {
                 fb,
                 ..
             } = &mut *self;
-            let replayed = match cmds.as_deref() {
+            let replayed = match cmds {
                 Some(c) => replay.try_replay(ctx, pack, c, dev_w, dev_h, &fb.pixels),
                 None => false,
             };

@@ -17,10 +17,12 @@ use hs_core::{apply_commas, Phase, Sim, BADGES, MISSIONS, WEAPONS};
 mod framebuffer;
 mod swf_vectors;
 mod vector;
+mod vector_diff;
 #[cfg(feature = "native-vector")]
 mod vector_native;
 pub use framebuffer::Framebuffer;
 pub use vector::{DrawCmd, GlyphCmd, PathGradient, PathOp};
+pub use vector_diff::{cmd_bounds, diff_dirty, opaque_backdrop};
 #[cfg(feature = "native-vector")]
 pub use vector_native::NativeVectorReplayer;
 

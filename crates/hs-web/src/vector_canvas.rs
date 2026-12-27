@@ -15,7 +15,7 @@
 //! falls back, so a replay problem can never produce a blank or wrong frame.
 
 use hs_assets::AssetPack;
-use hs_render::{DrawCmd, PathGradient, PathOp, H, W};
+use hs_render::{cmd_bounds, diff_dirty, opaque_backdrop, DrawCmd, PathGradient, PathOp, H, W};
 use std::collections::HashMap;
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
@@ -36,6 +36,14 @@ pub struct VectorReplayer {
     /// 640x300 CPU-frame staging canvas for the raster fallback path.
     raster: Option<HtmlCanvasElement>,
     raster_ctx: Option<CanvasRenderingContext2d>,
+    /// Retained replay state for dirty-rect incremental replay (mirrors
+    /// hs-render's `NativeVectorReplayer`): the previous command stream, its
+    /// device size, whether it painted an opaque backdrop, and whether the
+    /// canvas content still matches `prev_cmds`.
+    prev_cmds: Vec<DrawCmd>,
+    prev_size: (f64, f64),
+    prev_opaque: bool,
+    retained_valid: bool,
 }
 
 impl VectorReplayer {
@@ -177,7 +185,7 @@ impl VectorReplayer {
         &mut self,
         main: &CanvasRenderingContext2d,
         pack: &AssetPack,
-        cmds: &[DrawCmd],
+        cmds: Vec<DrawCmd>,
         dev_w: f64,
         dev_h: f64,
         pixels: &[u8],
@@ -195,8 +203,34 @@ impl VectorReplayer {
         // Do it before touching main so an upload failure leaves main
         // untouched and the caller's full fallback() reset/cover is clean.
         if !effects.is_empty() && !self.upload_raster(pixels) {
+            self.retained_valid = false;
             return false;
         }
+
+        let opaque = opaque_backdrop(&cmds);
+        let incremental = self.retained_valid
+            && self.prev_opaque
+            && opaque
+            && !self.prev_cmds.is_empty()
+            && self.prev_size == (dev_w, dev_h);
+        let sx = dev_w / W as f64;
+        let sy = dev_h / H as f64;
+        let mut dirty: Vec<(u32, u32, u32, u32)> = Vec::new();
+        if incremental {
+            match diff_dirty(
+                &self.prev_cmds,
+                &cmds,
+                &effects,
+                sx as f32,
+                sy as f32,
+                dev_w as u32,
+                dev_h as u32,
+            ) {
+                Some(r) => dirty = r,
+                None => self.retained_valid = false,
+            }
+        }
+        let use_dirty = incremental && !dirty.is_empty();
 
         // Start every replay from a clean, identity-transformed backing so an
         // aborted prior frame cannot leak alpha/CTM state.
@@ -204,20 +238,65 @@ impl VectorReplayer {
         let _ = main.set_global_composite_operation("source-over");
         main.set_image_smoothing_enabled(true);
         let _ = main.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-        main.clear_rect(0.0, 0.0, dev_w, dev_h);
-        let sx = dev_w / W as f64;
-        let sy = dev_h / H as f64;
+        if use_dirty {
+            for &(x, y, w, h) in &dirty {
+                main.clear_rect(x as f64, y as f64, w as f64, h as f64);
+            }
+        } else {
+            main.clear_rect(0.0, 0.0, dev_w, dev_h);
+        }
         let _ = main.set_transform(sx, 0.0, 0.0, sy, 0.0, 0.0);
 
-        for cmd in cmds {
-            // Effect commands are not vector-drawn; their CPU result is
-            // pasted as localized raster after the vector frame.
-            if cmd.raster_effect_rect().is_some() {
-                continue;
+        if use_dirty {
+            // Replay only commands intersecting a dirty region, clipped to it
+            // so a command cannot repaint outside the cleared rectangles.
+            // Dirty rects already carry a 4px stage margin; expand the skip
+            // test by 1px so boundary-touching commands are not culled.
+            for cmd in &cmds {
+                if cmd.raster_effect_rect().is_some() {
+                    continue;
+                }
+                let Some(b) = cmd_bounds(cmd) else {
+                    self.retained_valid = false;
+                    return false;
+                };
+                let touched = dirty.iter().any(|&(x, y, w, h)| {
+                    let dx0 = x as f64 / sx - 1.0;
+                    let dy0 = y as f64 / sy - 1.0;
+                    let dx1 = (x + w) as f64 / sx + 1.0;
+                    let dy1 = (y + h) as f64 / sy + 1.0;
+                    b[0] + b[2] > dx0 && dx1 > b[0] && b[1] + b[3] > dy0 && dy1 > b[1]
+                });
+                if !touched {
+                    continue;
+                }
+                let ok = dirty.iter().all(|&(x, y, w, h)| {
+                    main.save();
+                    main.begin_path();
+                    main.rect(x as f64 / sx, y as f64 / sy, w as f64 / sx, h as f64 / sy);
+                    main.clip();
+                    let drawn = self.draw_cmd(main, pack, cmd);
+                    main.restore();
+                    drawn
+                });
+                if !ok {
+                    // Mid-frame resource failure: fallback() resets and covers.
+                    self.retained_valid = false;
+                    return false;
+                }
             }
-            if !self.draw_cmd(main, pack, cmd) {
-                // Mid-frame resource failure: fallback() resets and covers.
-                return false;
+        } else {
+            for cmd in &cmds {
+                // Effect commands are not vector-drawn; their CPU result is
+                // pasted as localized raster after the vector frame.
+                if cmd.raster_effect_rect().is_some() {
+                    continue;
+                }
+                if !self.draw_cmd(main, pack, cmd) {
+                    // Mid-frame resource failure: fallback() resets and covers.
+                    self.retained_valid = false;
+                    return false;
+                }
             }
         }
 
@@ -244,6 +323,11 @@ impl VectorReplayer {
                 }
             }
         }
+
+        self.prev_cmds = cmds;
+        self.prev_size = (dev_w, dev_h);
+        self.prev_opaque = opaque;
+        self.retained_valid = true;
         true
     }
 
@@ -278,6 +362,11 @@ impl VectorReplayer {
         dev_w: f64,
         dev_h: f64,
     ) {
+        // The whole canvas is about to be overwritten; the retained dirty
+        // state no longer describes its content.
+        self.retained_valid = false;
+        self.prev_cmds.clear();
+        self.prev_opaque = false;
         let uploaded = self.upload_raster(pixels);
 
         main.set_global_alpha(1.0);
