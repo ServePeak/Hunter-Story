@@ -114,6 +114,49 @@ fn main() {
                 );
             }
         }
-        _ => eprintln!("unknown scenario {scenario} (gauge|panels)"),
+        "web-record" => {
+            // Mirrors the hs-web rAF render block: old path records alongside
+            // full CPU raster; new path records-only and rasterizes only when
+            // the stream is empty or carries a raster effect.
+            for (pname, panel) in [
+                ("Menu", Panel::Menu),
+                ("Skills", Panel::Skills),
+                ("Options", Panel::Options),
+                ("Badges", Panel::Badges),
+                ("Intro", Panel::Intro),
+            ] {
+                let r2 = Renderer::new(&pack);
+                let mut fb2 = Framebuffer::new();
+                let mut zones_a = Vec::new();
+                let mut zones_b = Vec::new();
+                paired(
+                    &format!("web {pname}"),
+                    "old(record+raster)",
+                    "new(record-only)",
+                    20,
+                    4,
+                    || {
+                        fb.start_recording();
+                        r.render_into(&sim, &pack, panel, 0, &mut fb, &mut zones_a);
+                        std::hint::black_box(fb.take_commands());
+                    },
+                    || {
+                        let state = r2.snapshot_state();
+                        fb2.start_recording_only();
+                        r2.render_into(&sim, &pack, panel, 0, &mut fb2, &mut zones_b);
+                        let cmds = fb2.take_commands();
+                        let needs_raster = cmds.as_ref().is_none_or(|c| {
+                            c.is_empty() || c.iter().any(|cmd| cmd.raster_effect_rect().is_some())
+                        });
+                        if needs_raster {
+                            r2.restore_state(state);
+                            r2.render_into(&sim, &pack, panel, 0, &mut fb2, &mut zones_b);
+                        }
+                        std::hint::black_box(cmds);
+                    },
+                );
+            }
+        }
+        _ => eprintln!("unknown scenario {scenario} (gauge|panels|web-record)"),
     }
 }

@@ -13,7 +13,9 @@ use hs_core::cloud::{
     DriveSlotFiles, CLOUD_SLOT_COUNT, DRIVE_SCOPE, SIGN_IN_CANCELLED,
 };
 use hs_core::{CloudSlotBank, Phase, Save, Sim, SlotBank, SlotChoice, SlotFlow};
-use hs_render::{hit_test, DrawCmd, Framebuffer, Panel, Renderer, UiAction, Zone, H, W};
+use hs_render::{
+    hit_test, DrawCmd, Framebuffer, Panel, RenderState, Renderer, UiAction, Zone, H, W,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
@@ -1578,12 +1580,31 @@ impl State {
         store_save(&mut self.sim);
         self.dirty = false;
     }
-    fn blit(&mut self, cmds: Option<Vec<DrawCmd>>) {
+    /// Present the frame. `cmds` is the vector command stream (None for the
+    /// all-raster quality). A record-only pass leaves the CPU framebuffer
+    /// stale (`cpu_valid == false`); when the frame must be presented via the
+    /// bit-exact raster path (no vector stream, or a replay failure), restore
+    /// the pre-pass RenderState and re-render rasterized first so the upload
+    /// is the exact frame rather than stale pixels.
+    fn blit(&mut self, cmds: Option<Vec<DrawCmd>>, cpu_valid: bool, ui_state: Option<RenderState>) {
         // 2.0.0: replay the recorded vector stream to the device-resolution
         // canvas; unsupported effects or a replay failure fall back to the
         // bit-exact CPU frame. The visible ctx is never raw putImageData (its
         // backing is physical px); the raster path stages through a 640x300
         // offscreen canvas and drawImage-scales it.
+        if cmds.is_none() && !cpu_valid {
+            if let Some(state) = ui_state {
+                self.renderer.restore_state(state);
+                self.renderer.render_into(
+                    &self.sim,
+                    &self.pack,
+                    self.panel,
+                    self.page,
+                    &mut self.fb,
+                    &mut self.zones,
+                );
+            }
+        }
         let t0 = if self.prof.on {
             Some(perf_now_ms())
         } else {
@@ -2059,7 +2080,15 @@ pub fn start() {
                     s.scene_dirty = false;
                     let t0 = if s.prof.on { Some(perf_now_ms()) } else { None };
                     let (panel, page) = (s.panel, s.page);
-                    let cmds = {
+                    let record_only = s.sim.is_vector_quality();
+                    let ui_state = if record_only {
+                        Some(s.renderer.snapshot_state())
+                    } else {
+                        None
+                    };
+                    let mut cmds = None;
+                    let mut cpu_valid = !record_only;
+                    {
                         let State {
                             renderer,
                             sim,
@@ -2068,17 +2097,25 @@ pub fn start() {
                             zones,
                             ..
                         } = &mut *s;
-                        let use_vector = sim.is_vector_quality();
-                        if use_vector {
-                            fb.start_recording();
+                        if record_only {
+                            fb.start_recording_only();
                         }
                         renderer.render_into(sim, pack, panel, page, fb, zones);
-                        if use_vector {
-                            fb.take_commands()
-                        } else {
-                            None
+                        if record_only {
+                            cmds = fb.take_commands();
+                            let needs_raster = cmds.as_ref().is_none_or(|c| {
+                                c.is_empty()
+                                    || c.iter().any(|cmd| cmd.raster_effect_rect().is_some())
+                            });
+                            if needs_raster {
+                                if let Some(state) = ui_state {
+                                    renderer.restore_state(state);
+                                }
+                                renderer.render_into(sim, pack, panel, page, fb, zones);
+                                cpu_valid = true;
+                            }
                         }
-                    }; // cont686 H13
+                    } // cont686 H13
                     let hov = match hit_test(&s.zones, s.mouse.0 as f32, s.mouse.1 as f32) {
                         Some(UiAction::SpendSkill(n, _)) => Some(n),
                         _ => None,
@@ -2103,7 +2140,7 @@ pub fn start() {
                             );
                         }
                     }
-                    s.blit(cmds);
+                    s.blit(cmds, cpu_valid, ui_state);
                 } else if s.prof.on {
                     s.prof.skipped += 1;
                 }
@@ -2126,7 +2163,15 @@ pub fn start() {
         {
             let mut s = state.borrow_mut();
             let (panel, page) = (s.panel, s.page);
-            let cmds = {
+            let record_only = s.sim.is_vector_quality();
+            let ui_state = if record_only {
+                Some(s.renderer.snapshot_state())
+            } else {
+                None
+            };
+            let mut cmds = None;
+            let mut cpu_valid = !record_only;
+            {
                 let State {
                     renderer,
                     sim,
@@ -2135,18 +2180,25 @@ pub fn start() {
                     zones,
                     ..
                 } = &mut *s;
-                let use_vector = sim.is_vector_quality();
-                if use_vector {
-                    fb.start_recording();
+                if record_only {
+                    fb.start_recording_only();
                 }
                 renderer.render_into(sim, pack, panel, page, fb, zones);
-                if use_vector {
-                    fb.take_commands()
-                } else {
-                    None
+                if record_only {
+                    cmds = fb.take_commands();
+                    let needs_raster = cmds.as_ref().is_none_or(|c| {
+                        c.is_empty() || c.iter().any(|cmd| cmd.raster_effect_rect().is_some())
+                    });
+                    if needs_raster {
+                        if let Some(state) = ui_state {
+                            renderer.restore_state(state);
+                        }
+                        renderer.render_into(sim, pack, panel, page, fb, zones);
+                        cpu_valid = true;
+                    }
                 }
-            }; // cont686 H13
-            s.blit(cmds);
+            } // cont686 H13
+            s.blit(cmds, cpu_valid, ui_state);
         }
         let _ = web_sys::window()
             .unwrap()
