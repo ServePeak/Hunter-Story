@@ -9,12 +9,13 @@
 //! replayed as resolution-independent geometry.
 //!
 //! Raster image effects the backend cannot reproduce faithfully (baked
-//! button-face recolors, non-identity SWF color matrices, and direct CPU
-//! pixel patches) are composited from the authoritative CPU framebuffer as
-//! localized source-over patches, mirroring `hs-web`'s `VectorReplayer`.
+//! button-face recolors and direct CPU pixel patches) are composited from
+//! the authoritative CPU framebuffer as localized source-over patches,
+//! mirroring `hs-web`'s `VectorReplayer`. Non-identity SWF color-matrix
+//! images (`cxform`, e.g. tinted monsters) replay directly as tinted sprites.
 
 use crate::vector_diff::{cmd_bounds, diff_dirty, glyph_bounds, opaque_backdrop};
-use crate::{DrawCmd, GlyphCmd, PathGradient, PathOp, Renderer, H, W};
+use crate::{apply_image_cxform, DrawCmd, GlyphCmd, PathGradient, PathOp, Renderer, H, W};
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use hs_assets::AssetPack;
 use std::collections::HashMap;
@@ -30,6 +31,8 @@ const GLYPH_CACHE_LIMIT: usize = 4096;
 struct Caches {
     /// Isolated per-sprite pixmaps keyed by atlas rect `(sx, sy, sw, sh)`.
     sprites: HashMap<(u32, u32, u32, u32), Pixmap>,
+    /// Tinted sprite pixmaps keyed by atlas rect + SWF cxform matrix.
+    tinted_sprites: HashMap<(u32, u32, u32, u32, [i32; 7]), Pixmap>,
     /// Cached embedded static bitmaps keyed by raw slice pointer.
     static_images: HashMap<usize, Pixmap>,
     /// Cached glyph outlines in pixel units relative to (caret_x, baseline_y).
@@ -48,6 +51,9 @@ pub struct NativeVectorReplayer {
     valid: bool,
     /// Previous command stream and raster state for retained-mode redraws.
     prev_cmds: Vec<DrawCmd>,
+    /// Superseded previous stream handed back to the framebuffer pool on the
+    /// next rendered frame.
+    recycled: Option<Vec<DrawCmd>>,
     prev_size: (u32, u32),
     prev_opaque: bool,
     /// Disjoint sub-rects of the target changed by the last successful
@@ -61,6 +67,17 @@ pub struct NativeVectorReplayer {
 impl NativeVectorReplayer {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Take the superseded previous command stream's buffers, if any, for
+    /// [`crate::Framebuffer::recycle_commands`].
+    pub fn take_recycled_commands(&mut self) -> Option<Vec<DrawCmd>> {
+        self.recycled.take()
+    }
+    fn install_prev(&mut self, cmds: Vec<DrawCmd>) {
+        let old = std::mem::replace(&mut self.prev_cmds, cmds);
+        if self.recycled.is_none() {
+            self.recycled = Some(old);
+        }
     }
 
     /// Replay `cmds` into a `target_w x target_h` high-resolution RGBA target.
@@ -134,7 +151,7 @@ impl NativeVectorReplayer {
                 target_h,
             ) {
                 if rects.is_empty() {
-                    self.prev_cmds = cmds;
+                    self.install_prev(cmds);
                     self.prev_size = (target_w, target_h);
                     self.prev_opaque = opaque;
                     self.valid = true;
@@ -173,7 +190,7 @@ impl NativeVectorReplayer {
                         }
                     };
                     if ok {
-                        self.prev_cmds = cmds;
+                        self.install_prev(cmds);
                         self.prev_size = (target_w, target_h);
                         self.prev_opaque = opaque;
                         self.valid = true;
@@ -218,11 +235,14 @@ impl NativeVectorReplayer {
             ok
         };
         if !ok {
-            self.prev_cmds.clear();
+            let old = std::mem::take(&mut self.prev_cmds);
+            if self.recycled.is_none() {
+                self.recycled = Some(old);
+            }
             self.prev_opaque = false;
             return false;
         }
-        self.prev_cmds = cmds;
+        self.install_prev(cmds);
         self.prev_size = (target_w, target_h);
         self.prev_opaque = opaque;
         self.valid = true;
@@ -446,19 +466,37 @@ fn draw_cmd(
             alpha,
             rotation_deg,
             affine,
-            ..
+            cxform,
         } => {
             let key = (*sx as u32, *sy as u32, *sw as u32, *sh as u32);
-            if let std::collections::hash_map::Entry::Vacant(e) = caches.sprites.entry(key) {
-                match build_sprite(pack, key.0, key.1, key.2, key.3) {
-                    Some(pm) => {
-                        e.insert(pm);
+            let sprite = if let Some(cx) = cxform {
+                let k = (key.0, key.1, key.2, key.3, *cx);
+                if let std::collections::hash_map::Entry::Vacant(e) = caches.tinted_sprites.entry(k)
+                {
+                    match build_tinted_sprite(pack, key.0, key.1, key.2, key.3, *cx) {
+                        Some(pm) => {
+                            e.insert(pm);
+                        }
+                        None => return false,
                     }
-                    None => return false,
                 }
-            }
-            let Some(sprite) = caches.sprites.get(&key) else {
-                return false;
+                let Some(sprite) = caches.tinted_sprites.get(&k) else {
+                    return false;
+                };
+                sprite
+            } else {
+                if let std::collections::hash_map::Entry::Vacant(e) = caches.sprites.entry(key) {
+                    match build_sprite(pack, key.0, key.1, key.2, key.3) {
+                        Some(pm) => {
+                            e.insert(pm);
+                        }
+                        None => return false,
+                    }
+                }
+                let Some(sprite) = caches.sprites.get(&key) else {
+                    return false;
+                };
+                sprite
             };
             let alpha = (*alpha).clamp(0.0, 1.0);
             if alpha <= 0.0 {
@@ -1010,6 +1048,31 @@ fn build_sprite(pack: &AssetPack, sx: u32, sy: u32, sw: u32, sh: u32) -> Option<
     Some(pm)
 }
 
+fn build_tinted_sprite(
+    pack: &AssetPack,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+    cxform: [i32; 7],
+) -> Option<Pixmap> {
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    if sx.saturating_add(sw) > pack.atlas_w || sy.saturating_add(sh) > pack.atlas_h {
+        return None;
+    }
+    let mut pm = Pixmap::new(sw, sh)?;
+    let dst = pm.pixels_mut();
+    for y in 0..sh {
+        for x in 0..sw {
+            let c = apply_image_cxform(pack.texel(sx + x, sy + y), cxform);
+            dst[(y * sw + x) as usize] = ColorU8::from_rgba(c[0], c[1], c[2], c[3]).premultiply();
+        }
+    }
+    Some(pm)
+}
+
 fn build_static_image(w: u32, h: u32, rgba: &'static [u8]) -> Option<Pixmap> {
     if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
         return None;
@@ -1025,8 +1088,8 @@ fn build_static_image(w: u32, h: u32, rgba: &'static [u8]) -> Option<Pixmap> {
     Some(pm)
 }
 
-/// Composite localized authoritative CPU-raster regions (baked button faces,
-/// color-matrix sprites, direct-write patches) over the vector target.
+/// Composite localized authoritative CPU-raster regions (baked button faces
+/// and direct-write patches) over the vector target.
 fn paste_effects(
     target: &mut Pixmap,
     pixels: &[u8],
@@ -1474,5 +1537,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn native_replay_tinted_monster_is_tinted_not_raster_fallback() {
+        use hs_core::entities::Monster;
+        let pack = AssetPack::load();
+        let renderer = Renderer::new(&pack);
+        let mk = |fx: i32| Monster {
+            id: 1,
+            slot: 0,
+            x: 300.0,
+            y: 240.0,
+            hp: 1000.0,
+            hpx: 1000.0,
+            kb: 0.0,
+            xvel: 0.0,
+            xvela: 0.0,
+            xp: 0.0,
+            fx,
+            link: "greensnail",
+            hurt: 0,
+            recoil: 0,
+            kbdist: 0.0,
+            kbdistp: 0.0,
+            kbdx: 0.0,
+            bossres: None,
+            elite: false,
+            alpha: 100.0,
+            scale: 1.0,
+            anim_frame: 0,
+            snail_frozen: false,
+            dims_w: 0.0,
+            dims_h: 0.0,
+            dims_ox: 0.0,
+            dims_oy: 0.0,
+            mask_idx: None,
+            mask_frames: None,
+        };
+        let run = |fx: i32| -> (Vec<DrawCmd>, Vec<u8>) {
+            let mut sim = Sim::new(Save::default());
+            sim.save.quality = hs_core::QUAL_NEW;
+            sim.start_mission("1");
+            sim.monsters = vec![mk(fx)];
+            let mut fb = Framebuffer::new();
+            let mut zones = Vec::new();
+            fb.start_recording_only();
+            renderer.render_into(&sim, &pack, Panel::Menu, 0, &mut fb, &mut zones);
+            let cmds = fb.take_commands().expect("recording active");
+            assert!(
+                cmds.iter().all(|c| c.raster_effect_rect().is_none()),
+                "tinted monster must not trigger the raster fallback"
+            );
+            let mut replayer = NativeVectorReplayer::new();
+            assert!(replayer.replay(&renderer, &pack, &cmds, 1280, 600, &[]));
+            (cmds, replayer.pixels().to_vec())
+        };
+        let (plain_cmds, plain) = run(1);
+        let (tint_cmds, tint) = run(2);
+        assert!(!plain_cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::Image {
+                cxform: Some(_),
+                ..
+            }
+        )));
+        assert!(tint_cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::Image {
+                cxform: Some(_),
+                ..
+            }
+        )));
+        let changed = diff_pixels(&plain, &tint);
+        assert!(
+            changed > 500,
+            "tinted replay must differ from untinted, changed={changed}"
+        );
     }
 }

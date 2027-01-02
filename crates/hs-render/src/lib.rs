@@ -21,7 +21,7 @@ mod vector_diff;
 #[cfg(feature = "native-vector")]
 mod vector_native;
 pub use framebuffer::Framebuffer;
-pub use vector::{DrawCmd, GlyphCmd, PathGradient, PathOp};
+pub use vector::{apply_image_cxform, DrawCmd, GlyphCmd, PathGradient, PathOp};
 pub use vector_diff::{cmd_bounds, diff_dirty, opaque_backdrop};
 #[cfg(feature = "native-vector")]
 pub use vector_native::NativeVectorReplayer;
@@ -36,7 +36,7 @@ pub const H: u32 = FRAME_H;
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
     OpenPanel(Panel),
-    StartMission(String),
+    StartMission(&'static str),
     StartAscendance,
     AscendNagNext,
     AscendNagPrev,
@@ -202,6 +202,11 @@ pub fn hit_test(zones: &[Zone], x: f32, y: f32) -> Option<UiAction> {
     None
 }
 
+// Position-relative glyph coverage cache key: (font slot, gid, pscale.x
+// bits, device-gamma bits, caret fractional-x bits, baseline fractional-y
+// bits). ab_glyph rasterizes the outline at canonical fractional coordinates
+// and integer-pixel placement is a pure translation (bit-identical), so the
+// entry stores coverage relative to the glyph's integer trunc origin.
 type GlyphKey = (u8, u16, u32, u32, u32, u32);
 type GlyphEntry = Vec<(i16, i16, f32)>;
 
@@ -253,10 +258,10 @@ pub struct Renderer {
     asc_prev_down: std::cell::Cell<bool>,
     asc_prev_hover: std::cell::Cell<bool>,
     last_panel: std::cell::Cell<Panel>,
-    // cont686 H2: exact-phase glyph coverage cache. Key = (font slot, gid,
-    // size bits, caret_x bits, baseline_y bits): fractional positions are part
-    // of the key, so a hit replays bit-identical coverage (no binning).
-    // Value = (bounds.min.x, bounds.min.y, [(gx, gy, cov)]).
+    // cont686 H2: exact-phase glyph coverage cache keyed by fractional pen
+    // position only. Integer origin is applied at replay time (translation is
+    // bit-identical), so repeated glyphs across positions share one entry.
+    // Value = (relative px, relative py, cov).
     glyph_cache: std::cell::RefCell<std::collections::HashMap<GlyphKey, GlyphEntry>>,
     // cont686 Phase 3: reusable measurement/drawing scratch. The layout is
     // detached before drawing so this borrow never overlaps framebuffer writes
@@ -311,6 +316,43 @@ struct ScaledFonts<'a> {
 /// Coverage gamma applied to Flash device-font (DefineEditText) fields by
 /// default. Smaller glyphs can override this via `Renderer::device_gamma`.
 const DEFAULT_DEVICE_GAMMA: f32 = 0.7;
+
+/// Small stack-formatted string for short per-frame labels (page numbers,
+/// requirement hints) so hot render paths avoid heap `format!` churn.
+struct StackStr {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl StackStr {
+    fn new(args: std::fmt::Arguments<'_>) -> Self {
+        use std::fmt::Write as _;
+        let mut s = Self {
+            buf: [0u8; 96],
+            len: 0,
+        };
+        let _ = s.write_fmt(args);
+        s
+    }
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for StackStr {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
 
 // cont686 Phase 3: TextLayout scaffolding removed; layout_line returns
 // (placements, width) directly and ScaledFonts is constructed per call.
@@ -684,16 +726,14 @@ impl Renderer {
         glyphs: &[PlacedGlyph],
     ) {
         if fb.recording() {
-            let mapped: Vec<GlyphCmd> = glyphs
-                .iter()
-                .map(|p| GlyphCmd {
-                    slot: p.slot.index() as u8,
-                    gid: p.gid.0,
-                    ch: p.ch as u32,
-                    x: p.caret_x,
-                    y: p.baseline_y,
-                })
-                .collect();
+            let mut mapped = fb.take_glyph_buf();
+            mapped.extend(glyphs.iter().map(|p| GlyphCmd {
+                slot: p.slot.index() as u8,
+                gid: p.gid.0,
+                ch: p.ch as u32,
+                x: p.caret_x,
+                y: p.baseline_y,
+            }));
             fb.emit(DrawCmd::GlyphRun {
                 size,
                 color,
@@ -726,13 +766,20 @@ impl Renderer {
             } else {
                 0
             };
+            // Fractional pen phase is the only position component that
+            // affects ab_glyph coverage; the integer trunc origin is a pure
+            // pixel translation applied on replay.
+            let ix = placed.caret_x.trunc() as i32;
+            let iy = placed.baseline_y.trunc() as i32;
+            let fx = placed.caret_x.fract();
+            let fy = placed.baseline_y.fract();
             let key = (
                 placed.slot.index() as u8,
                 ogid.0,
                 pscale.x.to_bits(),
-                placed.caret_x.to_bits(),
-                placed.baseline_y.to_bits(),
                 gamma_bits,
+                fx.to_bits(),
+                fy.to_bits(),
             );
             // Replay in-place under the cache borrow: fb.blend never touches
             // the glyph cache, so holding the shared borrow is safe and avoids
@@ -743,14 +790,14 @@ impl Renderer {
                     // cont952 B8: full-coverage runs (cov*alpha>=1.0,
                     // consecutive rounded x on one row) fill directly -
                     // blend's opaque path writes the same [r,g,b,255].
-                    // Sub-threshold pixels (finite a, a*255<0.5) provably
-                    // round back to dst (|a*(src-dst)|<0.5), so skipping
-                    // is bit-identical; all other pixels take blend.
+                    // Tiny non-zero coverage still writes alpha 255 through
+                    // blend, so cache hits must blend it too (skip only the
+                    // a<=0 early return).
                     let ink = [color[0], color[1], color[2], 255u8];
                     let (mut run_y, mut run_x0, mut run_x1) = (i32::MIN, 0i32, 0i32);
                     for (gx, gy, cov) in pix.iter() {
-                        let px = *gx as i32;
-                        let py = *gy as i32;
+                        let px = ix + *gx as i32;
+                        let py = iy + *gy as i32;
                         let a = *cov * alpha;
                         if a >= 1.0 && py == run_y && px == run_x1 {
                             run_x1 = px + 1;
@@ -762,7 +809,7 @@ impl Renderer {
                             run_x0 = 0;
                             run_x1 = 0;
                         }
-                        if a.is_finite() && a * 255.0 < 0.5 {
+                        if a <= 0.0 {
                             continue;
                         }
                         if a >= 1.0 {
@@ -781,10 +828,7 @@ impl Renderer {
             if hit.is_some() {
                 continue;
             }
-            let glyph = ogid.with_scale_and_position(
-                pscale,
-                ab_glyph::point(placed.caret_x, placed.baseline_y),
-            );
+            let glyph = ogid.with_scale_and_position(pscale, ab_glyph::point(fx, fy));
             if let Some(outlined) = oscaled.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 // cont808 NEW-100a: draw into scratch, then move it into the
@@ -795,7 +839,7 @@ impl Renderer {
                     let px = (bounds.min.x + gx as f32).round() as i32;
                     let py = (bounds.min.y + gy as f32).round() as i32;
                     let eff = self.boost(cov);
-                    fb.blend(px, py, color[0], color[1], color[2], eff * alpha);
+                    fb.blend(ix + px, iy + py, color[0], color[1], color[2], eff * alpha);
                     pix.push((px as i16, py as i16, eff));
                 });
                 let mut cache = self.glyph_cache.borrow_mut();
@@ -853,16 +897,14 @@ impl Renderer {
         let baseline_y = py + scaled.ascent();
         let (mut glyphs, _width) = self.layout_line(slot, size, px, baseline_y, s);
         if fb.recording() {
-            let mapped: Vec<GlyphCmd> = glyphs
-                .iter()
-                .map(|p| GlyphCmd {
-                    slot: p.slot.index() as u8,
-                    gid: p.gid.0,
-                    ch: p.ch as u32,
-                    x: p.caret_x,
-                    y: p.baseline_y,
-                })
-                .collect();
+            let mut mapped = fb.take_glyph_buf();
+            mapped.extend(glyphs.iter().map(|p| GlyphCmd {
+                slot: p.slot.index() as u8,
+                gid: p.gid.0,
+                ch: p.ch as u32,
+                x: p.caret_x,
+                y: p.baseline_y,
+            }));
             fb.emit(DrawCmd::GlyphRun {
                 size,
                 color,
@@ -1641,11 +1683,12 @@ impl Renderer {
             if mid > howmany {
                 break;
             }
-            // cont686 H7: MISSIONS is indexed by slot; its static key doubles
-            // as the HashMap<String,_> lookup key without allocating.
+            // cont686 H7: MISSIONS is indexed by slot; compare its static
+            // key against the stacked decimal mid without allocating.
+            let mid_text = StackStr::new(format_args!("{}", mid));
             let m = match MISSIONS.get((mid - 1) as usize) {
-                Some(m) if m.key == mid.to_string() => m,
-                _ => match MISSIONS.iter().find(|m| m.key == mid.to_string()) {
+                Some(m) if m.key == mid_text.as_str() => m,
+                _ => match MISSIONS.iter().find(|m| m.key == mid_text.as_str()) {
                     Some(m) => m,
                     None => continue,
                 },
@@ -1679,7 +1722,7 @@ impl Renderer {
                     row_y as f32 + 2.35,
                     30.0,
                     28.0,
-                    UiAction::StartMission(m.key.to_string()),
+                    UiAction::StartMission(m.key),
                     m.name,
                 ); // btn1194 in 1197 f1 only; f2 removes d4 (cont651)
             }
@@ -1755,13 +1798,14 @@ impl Renderer {
                 ); // 1196 fresh EditText (default BLACK), align2 textw396.9
             } else if mid < 80 {
                 let need = (m.req_gp - s.totalgp).max(0.0) as i64;
+                let need_text = StackStr::new(format_args!("{} Grade Points required.", need));
                 self.draw_field(
                     fb,
                     212.0,
                     row_y as f32 + 5.25,
                     14.0,
                     BLACK,
-                    &format!("{} Grade Points required.", need),
+                    need_text.as_str(),
                     1,
                     397,
                     Some(WHITE),
@@ -1781,13 +1825,14 @@ impl Renderer {
             }
         }
         // page_txt 1203 rel1224 (135.95,287.4) => abs (371.05,233.4); prev 1201 (85.4,285.35)=>abs (320.5,231.35) 35x29; next 1202 flipped at (530.4,231.4)
+        let page_text = StackStr::new(format_args!("Page {}", off / 5 + 1));
         self.draw_field(
             fb,
             371.0,
             233.0,
             23.0,
             BLACK,
-            &format!("Page {}", off / 5 + 1),
+            page_text.as_str(),
             1,
             110,
             None,
@@ -2011,45 +2056,32 @@ impl Renderer {
         } else {
             0.0
         };
-        // (dex_txt formatted into the row scratch below; placeholder freed after)
-        let dex_txt_owned: String = {
-            let mut t = String::with_capacity(32);
-            if s.dexbonus > 0.0 {
-                use std::fmt::Write as _;
-                let _ = write!(
-                    t,
-                    "{} ({}+{})",
-                    as_i(s.dex),
-                    as_i(s.level * 5.0),
-                    as_i(s.dexbonus * 5.0)
-                );
-            } else {
-                use std::fmt::Write as _;
-                let _ = write!(t, "{}", as_i(s.dex));
-            }
-            t
+        let dex_txt = if s.dexbonus > 0.0 {
+            StackStr::new(format_args!(
+                "{} ({}+{})",
+                as_i(s.dex),
+                as_i(s.level * 5.0),
+                as_i(s.dexbonus * 5.0)
+            ))
+        } else {
+            StackStr::new(format_args!("{}", as_i(s.dex)))
         };
-        let dex_txt: &str = &dex_txt_owned;
         // abs y = 13 + relY: lvl 8, exp 29, atk 50, mp 70, mpr 89.7, spd 110.2, dex 130.2, fam 150.2; asc: xpb 188.2 meb 207.7 skb 227 spb 248.2
         // widths = SWF textw (bounds-4): 1344:107 1345:123(exp) 1346-1351:107 1359-1362:107 (cont367)
-        // cont789 #4: rows formatted into one reused scratch (fmt::Write) -
-        // same bytes as the 12 format!()s, one allocation per stats render.
+        // cont789 #4: rows formatted into one reused stack scratch
+        // (fmt::Write) - same bytes as the 12 format!()s, zero allocations.
         use std::fmt::Write as _;
-        let mut scratch = String::with_capacity(64);
-        let mut rows: [(&str, i32, i32, u8, i32); 12] = Default::default();
-        // (built below via closure writes into scratch; rows borrow it only
-        // transiently per draw - draw immediately per row instead)
-        let _ = &mut rows;
+        let mut scratch = StackStr::new(format_args!(""));
         let mut draw_row = |txt: &str, x: i32, y: i32, bw: i32| {
             self.draw_field_b(fb, x as f32, y as f32 - 1.0, 11.0, BLACK, txt, 2, bw, None);
             // 1344-1362 font1205 bold
         };
         scratch.clear();
         write!(scratch, "{}", as_i(s.level)).unwrap();
-        draw_row(&scratch, 96, 21, 107);
+        draw_row(scratch.as_str(), 96, 21, 107);
         scratch.clear();
         write!(scratch, "{} ({}%)", as_i(s.exptotal), exppct).unwrap();
-        draw_row(&scratch, 80, 42, 123);
+        draw_row(scratch.as_str(), 80, 42, 123);
         scratch.clear();
         write!(
             scratch,
@@ -2058,33 +2090,33 @@ impl Renderer {
             as_i(sim.max_damage())
         )
         .unwrap();
-        draw_row(&scratch, 96, 63, 107);
+        draw_row(scratch.as_str(), 96, 63, 107);
         scratch.clear();
         write!(scratch, "{}", s.mp.round() as i64).unwrap();
-        draw_row(&scratch, 96, 83, 107);
+        draw_row(scratch.as_str(), 96, 83, 107);
         scratch.clear();
         write!(scratch, "{} MP/s", fmt_num(mpr)).unwrap();
-        draw_row(&scratch, 96, 103, 107);
+        draw_row(scratch.as_str(), 96, 103, 107);
         scratch.clear();
         write!(scratch, "{}s to 100% pow", fmt_num(spd)).unwrap();
-        draw_row(&scratch, 96, 123, 107);
-        draw_row(dex_txt, 96, 143, 107);
+        draw_row(scratch.as_str(), 96, 123, 107);
+        draw_row(dex_txt.as_str(), 96, 143, 107);
         scratch.clear();
         write!(scratch, "{}", as_i(s.ascents)).unwrap();
-        draw_row(&scratch, 96, 163, 107);
+        draw_row(scratch.as_str(), 96, 163, 107);
         if asc {
             scratch.clear();
             write!(scratch, "{}%", as_i(100.0 + s.expbonus * 7.0)).unwrap();
-            draw_row(&scratch, 96, 201, 107);
+            draw_row(scratch.as_str(), 96, 201, 107);
             scratch.clear();
             write!(scratch, "{}%", as_i(100.0 + s.mesobonus * 15.0)).unwrap();
-            draw_row(&scratch, 96, 221, 107);
+            draw_row(scratch.as_str(), 96, 221, 107);
             scratch.clear();
             write!(scratch, "+{} max sk. lvl.", as_i(s.skillmax)).unwrap();
-            draw_row(&scratch, 96, 240, 107);
+            draw_row(scratch.as_str(), 96, 240, 107);
             scratch.clear();
             write!(scratch, "+{} SP", as_i(s.spbonus * 3.0)).unwrap();
-            draw_row(&scratch, 96, 261, 107);
+            draw_row(scratch.as_str(), 96, 261, 107);
         }
         // label texts (static DefineText, white on maroon/blue): lvl/exp/atk/mp/mpr/spd/dex/fam at rel x~10
         // labels on maroon col (rel1363 x~10 => abs x36): rows at relY 10.1/30/50/70/90/110/130/150
@@ -2615,13 +2647,14 @@ impl Renderer {
         // page_txt rel1496 (148.95,289.4) => abs (345.45,250.05); prev 1468 (98.4,287.35)=>abs (294.9,248) 35x29;
         // next 1469 flipped (308.3,287.4)=>abs (504.8,248.05); back 1482 (-6.4,287.4)=>abs (190.1,248.05) 90x33;
         // curiosity 1488 in 1489 rel1496 (328.8,287.4)=>abs (525.3,248.05) -> frame8 (level>=30 gate in 1489 load)
+        let page_text = StackStr::new(format_args!("Page {}", off / 5 + 1));
         self.draw_field(
             fb,
             345.45,
             248.0,
             23.0,
             BLACK,
-            &format!("Page {}", off / 5 + 1),
+            page_text.as_str(),
             1,
             110,
             Some(WHITE),
@@ -6281,7 +6314,7 @@ pub fn apply_action(
             }
         }
         UiAction::StartMission(k) => {
-            sim.start_mission(&k);
+            sim.start_mission(k);
         }
         UiAction::StartAscendance => {
             sim.start_ascendance();
@@ -8658,7 +8691,7 @@ mod tests {
             .any(|c| matches!(c, DrawCmd::GlyphRun { .. })));
 
         // Combat: no baked Background, emits StrokeFillRect for the green ground bar
-        // and FillPath for the 3 hand-drawn combat markers (no cxform raster paste).
+        // and FillPath for the 3 hand-drawn combat markers (no Image blits).
         let mut sim_c = hs_core::Sim::new(hs_core::Save::default());
         sim_c.start_mission("1");
         let mut fb_c = Framebuffer::new();
@@ -8697,7 +8730,7 @@ mod tests {
                     ..
                 }
             )),
-            "Phase::Combat markers must not emit cxform raster images"
+            "Phase::Combat markers must not emit cxform Image blits"
         );
     }
     #[test]
@@ -8751,7 +8784,7 @@ mod tests {
                         ..
                     }
                 )),
-                "combo_frame {cf} must not emit raster cxform burst image"
+                "combo_frame {cf} must not emit cxform burst Image"
             );
         }
 
@@ -10393,7 +10426,7 @@ mod tests {
         let mut zones = Vec::new();
         r.render_into(&sim, &pack, Panel::Menu, 0, &mut fb_full, &mut zones);
         let cmds_full = fb_full.take_commands().expect("recording active");
-        // Tinted non-vector monster must produce a cxform raster effect.
+        // Tinted non-vector monster must emit a vector cxform Image command.
         assert!(
             cmds_full.iter().any(|c| matches!(
                 c,
@@ -10405,8 +10438,8 @@ mod tests {
             "expected cxform Image for tinted monster"
         );
         assert!(
-            cmds_full.iter().any(|c| c.raster_effect_rect().is_some()),
-            "effect frame must be flagged for raster fallback"
+            cmds_full.iter().all(|c| c.raster_effect_rect().is_none()),
+            "tinted monster frames must replay without CPU-raster fallback"
         );
 
         let mut fb_ro = Framebuffer::new();
@@ -10465,5 +10498,56 @@ mod tests {
             fb_replay.pixels, fb_ref.pixels,
             "restore+re-render pixels differ"
         );
+    }
+
+    #[test]
+    fn glyph_cache_reuses_entries_across_integer_translation() {
+        let pack = AssetPack::load();
+        let r = Renderer::new(&pack);
+        let mut a = Framebuffer::new();
+        r.draw_layout_line_baseline(
+            &mut a,
+            FontSlot::Regular,
+            10.5,
+            30.5,
+            16.0,
+            [0, 0, 0],
+            "M",
+            1.0,
+        );
+        let first = r.glyph_cache_len();
+        assert_eq!(first, 1, "expected one cached glyph entry");
+        let mut b = Framebuffer::new();
+        r.draw_layout_line_baseline(
+            &mut b,
+            FontSlot::Regular,
+            110.5,
+            130.5,
+            16.0,
+            [0, 0, 0],
+            "M",
+            1.0,
+        );
+        assert_eq!(
+            r.glyph_cache_len(),
+            first,
+            "integer-shifted text must reuse relative-origin glyph entries"
+        );
+        let mut ink = 0usize;
+        for y in 0..50u32 {
+            for x in 0..40u32 {
+                let ia = ((y * 640 + x) * 4) as usize;
+                let ib = (((y + 100) * 640 + (x + 100)) * 4) as usize;
+                if a.pixels[ia..ia + 4] != [0, 0, 0, 0] {
+                    ink += 1;
+                }
+                assert_eq!(
+                    &a.pixels[ia..ia + 4],
+                    &b.pixels[ib..ib + 4],
+                    "translated glyph pixel ({x},{y})"
+                );
+            }
+        }
+        assert!(ink > 30, "expected rendered ink, got {ink}");
     }
 }

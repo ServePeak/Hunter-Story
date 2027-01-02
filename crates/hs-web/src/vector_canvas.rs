@@ -9,13 +9,16 @@
 //! raster by owner decision.
 //!
 //! Safety: a frame containing an effect Canvas2D cannot reproduce faithfully
-//! (the baked button-face recolor, or a non-identity SWF color matrix) is not
-//! replayed. The caller then uploads the bit-exact CPU frame and scales it,
-//! i.e. today's raster presentation. Any resource/upload failure likewise
-//! falls back, so a replay problem can never produce a blank or wrong frame.
-
+//! (the baked button-face recolor or direct CPU pixel patches) composites
+//! those regions from the bit-exact CPU framebuffer. Non-identity SWF color
+//! matrices replay directly as tinted sprite canvases. Any resource/upload
+//! failure falls back, so a replay problem can never produce a blank or wrong
+//! frame.
 use hs_assets::AssetPack;
-use hs_render::{cmd_bounds, diff_dirty, opaque_backdrop, DrawCmd, PathGradient, PathOp, H, W};
+use hs_render::{
+    apply_image_cxform, cmd_bounds, diff_dirty, opaque_backdrop, DrawCmd, PathGradient, PathOp, H,
+    W,
+};
 use std::collections::HashMap;
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
@@ -27,6 +30,8 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 pub struct VectorReplayer {
     /// Isolated per-sprite RGBA canvases keyed by atlas `(sx, sy, sw, sh)`.
     sprites: HashMap<(u32, u32, u32, u32), HtmlCanvasElement>,
+    /// Tinted sprite canvases keyed by atlas rect + SWF cxform matrix.
+    tinted_sprites: HashMap<(u32, u32, u32, u32, [i32; 7]), HtmlCanvasElement>,
     /// Cached static embedded bitmaps keyed by raw slice pointer.
     static_images: HashMap<usize, HtmlCanvasElement>,
     /// Last decoded timeline background frame (640x300), reused across frames.
@@ -41,6 +46,9 @@ pub struct VectorReplayer {
     /// device size, whether it painted an opaque backdrop, and whether the
     /// canvas content still matches `prev_cmds`.
     prev_cmds: Vec<DrawCmd>,
+    /// Superseded previous stream handed back to the framebuffer pool on the
+    /// next rendered frame.
+    recycled: Option<Vec<DrawCmd>>,
     prev_size: (f64, f64),
     prev_opaque: bool,
     retained_valid: bool,
@@ -49,6 +57,18 @@ pub struct VectorReplayer {
 impl VectorReplayer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Take the superseded previous command stream's buffers, if any, for
+    /// [`hs_render::Framebuffer::recycle_commands`].
+    pub fn take_recycled_commands(&mut self) -> Option<Vec<DrawCmd>> {
+        self.recycled.take()
+    }
+    fn install_prev(&mut self, cmds: Vec<DrawCmd>) {
+        let old = std::mem::replace(&mut self.prev_cmds, cmds);
+        if self.recycled.is_none() {
+            self.recycled = Some(old);
+        }
     }
 
     fn make_canvas(w: u32, h: u32) -> Option<(HtmlCanvasElement, CanvasRenderingContext2d)> {
@@ -90,6 +110,7 @@ impl VectorReplayer {
         sy: u32,
         sw: u32,
         sh: u32,
+        cxform: Option<[i32; 7]>,
     ) -> Option<HtmlCanvasElement> {
         if sw == 0 || sh == 0 {
             return None;
@@ -100,7 +121,11 @@ impl VectorReplayer {
             return None;
         }
         let key = (sx, sy, sw, sh);
-        if let Some(c) = self.sprites.get(&key) {
+        if let Some(cx) = cxform {
+            if let Some(c) = self.tinted_sprites.get(&(sx, sy, sw, sh, cx)) {
+                return Some(c.clone());
+            }
+        } else if let Some(c) = self.sprites.get(&key) {
             return Some(c.clone());
         }
         let mut rgba: Vec<u8> = Vec::with_capacity((sw as usize) * (sh as usize) * 4);
@@ -140,11 +165,22 @@ impl VectorReplayer {
         } else {
             return None;
         }
+        if let Some(cx) = cxform {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                let out = apply_image_cxform(*px, cx);
+                *px = out;
+            }
+        }
         let (canvas, ctx) = Self::make_canvas(sw, sh)?;
         let img = ImageData::new_with_u8_clamped_array_and_sh(wasm_bindgen::Clamped(&rgba), sw, sh)
             .ok()?;
         ctx.put_image_data(&img, 0.0, 0.0).ok()?;
-        self.sprites.insert(key, canvas.clone());
+        if let Some(cx) = cxform {
+            self.tinted_sprites
+                .insert((sx, sy, sw, sh, cx), canvas.clone());
+        } else {
+            self.sprites.insert(key, canvas.clone());
+        }
         Some(canvas)
     }
 
@@ -176,8 +212,9 @@ impl VectorReplayer {
 
     /// Returns true if the frame was presented to `main` at device scale:
     /// either fully vector-replayed, or vector-replayed with localized
-    /// bit-exact CPU-raster pastes for the unsupported image effects. False
-    /// means the caller must present the whole bit-exact CPU frame via
+    /// bit-exact CPU-raster pastes for the remaining raster effects
+    /// (button faces, direct-write rects). False means the caller must
+    /// present the whole bit-exact CPU frame via
     /// [`Self::fallback`] (a resource/upload failure before `main` is
     /// touched). `dev_w/dev_h` are the canvas backing-store size; `pixels` is
     /// the fully composited 640x300 CPU frame for the localized raster composite.
@@ -190,8 +227,8 @@ impl VectorReplayer {
         dev_h: f64,
         pixels: &[u8],
     ) -> bool {
-        // Raster image effects on bitmap art (the baked button-face recolor,
-        // a non-identity SWF color matrix) have no vector/Canvas2D form.
+        // Raster image effects on bitmap art (the baked button-face recolor
+        // and direct CPU pixel patches) have no vector/Canvas2D form.
         // Record their stage regions; instead of dropping the WHOLE frame to
         // CPU raster, replay the vector frame and composite just those regions
         // bit-exact from the authoritative CPU framebuffer below.
@@ -324,7 +361,7 @@ impl VectorReplayer {
             }
         }
 
-        self.prev_cmds = cmds;
+        self.install_prev(cmds);
         self.prev_size = (dev_w, dev_h);
         self.prev_opaque = opaque;
         self.retained_valid = true;
@@ -365,7 +402,11 @@ impl VectorReplayer {
         // The whole canvas is about to be overwritten; the retained dirty
         // state no longer describes its content.
         self.retained_valid = false;
-        self.prev_cmds.clear();
+        if self.recycled.is_none() {
+            self.recycled = Some(std::mem::take(&mut self.prev_cmds));
+        } else {
+            self.prev_cmds.clear();
+        }
         self.prev_opaque = false;
         let uploaded = self.upload_raster(pixels);
 
@@ -443,11 +484,11 @@ impl VectorReplayer {
                 alpha,
                 rotation_deg,
                 affine,
-                ..
+                cxform,
             } => {
-                let Some(sprite) =
-                    self.get_sprite(pack, *sx as u32, *sy as u32, *sw as u32, *sh as u32)
-                else {
+                let Some(sprite) = self.get_sprite(
+                    pack, *sx as u32, *sy as u32, *sw as u32, *sh as u32, *cxform,
+                ) else {
                     return false;
                 };
                 let (sw, sh) = (*sw as f64, *sh as f64);
@@ -782,11 +823,10 @@ impl VectorReplayer {
                 true
             }
 
-            // Effect commands (ButtonFace, cxform Image, DirectWriteRect) are
-            // skipped before draw_cmd by try_replay's loop and composited by
-            // the localized CPU paste; these arms are retained for
-            // exhaustiveness and as a safe whole-frame abort if one reaches
-            // the match directly.
+            // Effect commands (ButtonFace, DirectWriteRect) are skipped before
+            // draw_cmd by try_replay's loop and composited by the localized
+            // CPU paste; these arms are retained for exhaustiveness and as a
+            // safe whole-frame abort if one reaches the match directly.
             DrawCmd::ButtonFace { .. } | DrawCmd::DirectWriteRect { .. } => false,
         }
     }

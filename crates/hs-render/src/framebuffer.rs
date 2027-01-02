@@ -3,12 +3,25 @@
 
 use hs_assets::{AssetPack, Rect, FRAME_H, FRAME_W};
 
-use crate::vector::{DrawCmd, PathGradient, PathOp};
+use crate::vector::{DrawCmd, GlyphCmd, PathGradient, PathOp};
 
 /// Framebuffer width in pixels (stage width).
 pub const W: u32 = FRAME_W;
 /// Framebuffer height in pixels (stage height).
 pub const H: u32 = FRAME_H;
+
+/// Reusable command/nested-vector buffers (record-only steady state stops
+/// allocating once the pool has one buffer per concurrent draw command).
+#[derive(Default)]
+struct CmdPool {
+    cmds: Option<Vec<DrawCmd>>,
+    ops: Vec<Vec<PathOp>>,
+    glyphs: Vec<Vec<GlyphCmd>>,
+    points: Vec<Vec<[f32; 2]>>,
+    stops: Vec<Vec<(f32, [u8; 4])>>,
+}
+
+const POOL_MAX: usize = 64;
 
 /// 640x300 RGBA8 software framebuffer with dirty-row tracking
 /// for partial uploads (cont686).
@@ -23,6 +36,9 @@ pub struct Framebuffer {
     dirty_hi: i32,
     /// Optional 2.0.0 vector command recorder (None = raster-only path).
     cmds: Option<Vec<DrawCmd>>,
+    /// Reusable buffers popped by recorder emissions and refilled by
+    /// [`Self::recycle_commands`].
+    pool: CmdPool,
     /// Recorder-only mode: commands are captured while CPU pixel writes are
     /// skipped (no authoritative 640x300 raster is produced; the shell must
     /// fall back to a full raster render if it needs the CPU pixels).
@@ -93,6 +109,7 @@ impl Framebuffer {
             dirty_lo: 0,
             dirty_hi: 0,
             cmds: None,
+            pool: CmdPool::default(),
             record_only: false,
             suppress: std::cell::Cell::new(0),
         }
@@ -101,22 +118,132 @@ impl Framebuffer {
     pub fn new() -> Self {
         Self::new_sized(W, H)
     }
+    fn begin_record(&mut self, only: bool) {
+        if let Some(old) = self.cmds.take() {
+            self.recycle_commands(old);
+        }
+        let mut cmds = self.pool.cmds.take().unwrap_or_default();
+        cmds.clear();
+        self.cmds = Some(cmds);
+        self.record_only = only;
+        self.suppress.set(0);
+    }
     /// Begin recording high-level draw commands alongside rasterization.
     pub fn start_recording(&mut self) {
-        self.cmds = Some(Vec::new());
-        self.record_only = false;
-        self.suppress.set(0);
+        self.begin_record(false);
     }
     /// Begin recording commands only: pixel rasterization is skipped. The
     /// command stream is identical to `start_recording()`, but `pixels` and
     /// the dirty band are not updated. Raster-effect commands (ButtonFace /
-    /// DirectWriteRect / non-identity cxform Image) still require the
-    /// authoritative CPU raster; shells check the captured commands and
-    /// re-render with rasterization when any effect is present.
+    /// DirectWriteRect) still require the authoritative CPU raster; shells
+    /// check the captured commands and re-render with rasterization when any
+    /// effect is present.
     pub fn start_recording_only(&mut self) {
-        self.cmds = Some(Vec::new());
-        self.record_only = true;
-        self.suppress.set(0);
+        self.begin_record(true);
+    }
+    /// Return a command stream's nested vector buffers to the pool for reuse
+    /// by later recorded frames. Call once the shell is done diffing/replaying
+    /// the stream (the superseded `prev_cmds` of the previous frame).
+    pub fn recycle_commands(&mut self, mut cmds: Vec<DrawCmd>) {
+        while let Some(cmd) = cmds.pop() {
+            self.recycle_cmd(cmd);
+        }
+        if self.pool.cmds.is_none() {
+            self.pool.cmds = Some(cmds);
+        }
+    }
+    fn recycle_cmd(&mut self, cmd: DrawCmd) {
+        match cmd {
+            DrawCmd::FillPath { mut ops, .. } | DrawCmd::StrokePath { mut ops, .. } => {
+                ops.clear();
+                if self.pool.ops.len() < POOL_MAX {
+                    self.pool.ops.push(ops);
+                }
+            }
+            DrawCmd::FillPathGrad { mut ops, grad } => {
+                ops.clear();
+                if self.pool.ops.len() < POOL_MAX {
+                    self.pool.ops.push(ops);
+                }
+                let mut stops = match grad {
+                    PathGradient::Linear { stops, .. } | PathGradient::Radial { stops, .. } => {
+                        stops
+                    }
+                };
+                stops.clear();
+                if self.pool.stops.len() < POOL_MAX {
+                    self.pool.stops.push(stops);
+                }
+            }
+            DrawCmd::GlyphRun { mut glyphs, .. } => {
+                glyphs.clear();
+                if self.pool.glyphs.len() < POOL_MAX {
+                    self.pool.glyphs.push(glyphs);
+                }
+            }
+            DrawCmd::FillStrokePoly { mut points, .. } => {
+                points.clear();
+                if self.pool.points.len() < POOL_MAX {
+                    self.pool.points.push(points);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// Take a pooled Vec for a recorded command's path/poly/glyph payload.
+    fn take_ops_buf(&mut self, src: &[PathOp]) -> Vec<PathOp> {
+        let mut v = self.pool.ops.pop().unwrap_or_default();
+        v.clear();
+        v.extend_from_slice(src);
+        v
+    }
+    fn take_points_buf(&mut self, src: &[[f32; 2]]) -> Vec<[f32; 2]> {
+        let mut v = self.pool.points.pop().unwrap_or_default();
+        v.clear();
+        v.extend_from_slice(src);
+        v
+    }
+    fn take_grad(&mut self, grad: &PathGradient) -> PathGradient {
+        let mut stops = self.pool.stops.pop().unwrap_or_default();
+        stops.clear();
+        match grad {
+            PathGradient::Linear {
+                x0,
+                y0,
+                x1,
+                y1,
+                stops: src,
+            } => {
+                stops.extend_from_slice(src);
+                PathGradient::Linear {
+                    x0: *x0,
+                    y0: *y0,
+                    x1: *x1,
+                    y1: *y1,
+                    stops,
+                }
+            }
+            PathGradient::Radial {
+                cx,
+                cy,
+                r,
+                stops: src,
+            } => {
+                stops.extend_from_slice(src);
+                PathGradient::Radial {
+                    cx: *cx,
+                    cy: *cy,
+                    r: *r,
+                    stops,
+                }
+            }
+        }
+    }
+    /// Take a pooled glyph-run buffer for [`crate::Renderer`] text emission.
+    pub fn take_glyph_buf(&mut self) -> Vec<GlyphCmd> {
+        let mut v = self.pool.glyphs.pop().unwrap_or_default();
+        v.clear();
+        v
     }
     /// Whether a vector command recorder is active.
     pub fn recording(&self) -> bool {
@@ -138,8 +265,10 @@ impl Framebuffer {
         if self.suppress.get() == 0 {
             if let Some(c) = self.cmds.as_mut() {
                 c.push(cmd);
+                return;
             }
         }
+        self.recycle_cmd(cmd);
     }
     /// True when a command would actually be retained (recording and not
     /// suppressed by an outer composite op).
@@ -1800,8 +1929,9 @@ impl Framebuffer {
         fill: [u8; 4],
     ) {
         if self.should_record() {
+            let points = self.take_points_buf(points);
             self.rec(DrawCmd::FillStrokePoly {
-                points: points.to_vec(),
+                points,
                 sw,
                 stroke,
                 fill,
@@ -2228,10 +2358,8 @@ impl Framebuffer {
             return;
         }
         if self.should_record() {
-            self.rec(DrawCmd::FillPath {
-                ops: ops.to_vec(),
-                color,
-            });
+            let ops = self.take_ops_buf(ops);
+            self.rec(DrawCmd::FillPath { ops, color });
         }
         if self.record_only {
             return;
@@ -2245,10 +2373,9 @@ impl Framebuffer {
             return;
         }
         if self.should_record() {
-            self.rec(DrawCmd::FillPathGrad {
-                ops: ops.to_vec(),
-                grad: grad.clone(),
-            });
+            let ops = self.take_ops_buf(ops);
+            let grad = self.take_grad(grad);
+            self.rec(DrawCmd::FillPathGrad { ops, grad });
         }
         if self.record_only {
             return;
@@ -2263,8 +2390,9 @@ impl Framebuffer {
             return;
         }
         if self.should_record() {
+            let ops = self.take_ops_buf(ops);
             self.rec(DrawCmd::StrokePath {
-                ops: ops.to_vec(),
+                ops,
                 width,
                 color,
                 round,

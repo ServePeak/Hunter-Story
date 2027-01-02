@@ -2095,8 +2095,12 @@ pub fn start() {
                             pack,
                             fb,
                             zones,
+                            replay,
                             ..
                         } = &mut *s;
+                        if let Some(old) = replay.take_recycled_commands() {
+                            fb.recycle_commands(old);
+                        }
                         if record_only {
                             fb.start_recording_only();
                         }
@@ -2178,8 +2182,12 @@ pub fn start() {
                     pack,
                     fb,
                     zones,
+                    replay,
                     ..
                 } = &mut *s;
+                if let Some(old) = replay.take_recycled_commands() {
+                    fb.recycle_commands(old);
+                }
                 if record_only {
                     fb.start_recording_only();
                 }

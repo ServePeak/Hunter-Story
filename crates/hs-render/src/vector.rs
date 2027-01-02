@@ -124,6 +124,25 @@ impl PathGradient {
     }
 }
 
+/// Apply a SWF `CXFORMWITHALPHA` `[mult_r, mult_g, mult_b, add_r, add_g,
+/// add_b, amult]` to a straight-alpha RGBA texel for bitmap replay:
+/// `out = clamp(src * mult / 256 + add)` per RGB channel and
+/// `out_a = clamp(src_a * amult / 256)`. Matches the CPU raster
+/// `blit_cxform_scaled` color transform so vector replay can tint sprites
+/// directly instead of falling back to the CPU framebuffer.
+pub fn apply_image_cxform(src: [u8; 4], cxform: [i32; 7]) -> [u8; 4] {
+    let f = |c: u8, m: i32, ad: i32| -> u8 { (((c as i32) * m) / 256 + ad).clamp(0, 255) as u8 };
+    let a = (src[3] as f32 * (cxform[6] as f32 / 256.0))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    [
+        f(src[0], cxform[0], cxform[3]),
+        f(src[1], cxform[1], cxform[4]),
+        f(src[2], cxform[2], cxform[5]),
+        a,
+    ]
+}
+
 /// A high-level, vectorizable draw command. All geometry/colors are in the
 /// fixed 640x300 stage space; each presentation backend applies its own
 /// device-pixel/zoom transform, so the stream is resolution independent.
@@ -317,14 +336,15 @@ impl DrawCmd {
     /// Stage-space axis-aligned bounds `[x, y, w, h]` (640x300 space) of a
     /// command that is a raster image effect on bitmap art and therefore
     /// cannot be replayed from vector primitives: the baked button-face
-    /// ink-preserving recolor, or a non-identity SWF color-matrix image
-    /// (`cxform`, including rotated/affine placements).
+    /// ink-preserving recolor, or a direct CPU pixel patch. Non-identity SWF
+    /// color-matrix images (`cxform`) are replayed directly by backends as
+    /// tinted image draws, so they are not raster effects.
     ///
     /// Backends composite the authoritative CPU framebuffer over exactly
     /// this region (a localized bit-exact raster paste) instead of dropping
     /// the whole frame to raster. Returns `None` for ordinary vector and
-    /// identity-transform image commands, which replay directly. The rect is
-    /// unclipped stage geometry; callers clamp it to the surface.
+    /// image commands, which replay directly. The rect is unclipped stage
+    /// geometry; callers clamp it to the surface.
     pub fn raster_effect_rect(&self) -> Option<[f64; 4]> {
         match self {
             DrawCmd::ButtonFace { x, y, w, h, .. } => {
@@ -332,67 +352,6 @@ impl DrawCmd {
             }
             DrawCmd::DirectWriteRect { x, y, w, h } => {
                 Some([*x as f64, *y as f64, *w as f64, *h as f64])
-            }
-            DrawCmd::Image {
-                cxform: Some(_),
-                sw,
-                sh,
-                rx,
-                ry,
-                ox,
-                oy,
-                scale_x,
-                scale_y,
-                flip,
-                rotation_deg,
-                affine,
-                ..
-            } => {
-                let (sw, sh) = (*sw as f64, *sh as f64);
-                let (rx, ry, ox, oy) = (*rx as f64, *ry as f64, *ox as f64, *oy as f64);
-                // Dest-local image rect is (0,0)-(sw,sh); registration
-                // (rx,ry) is subtracted before the placement matrix, then the
-                // stage origin (ox,oy) added -- matching the web Canvas2D
-                // replay transform order and the CPU dest rect math.
-                let mut min_x = f64::INFINITY;
-                let mut min_y = f64::INFINITY;
-                let mut max_x = f64::NEG_INFINITY;
-                let mut max_y = f64::NEG_INFINITY;
-                for (u, v) in [(0.0_f64, 0.0_f64), (sw, 0.0), (0.0, sh), (sw, sh)] {
-                    let qx = u - rx;
-                    let qy = v - ry;
-                    let (lx, ly) = if let Some(a) = affine {
-                        // Row-major [a,b,c,d]: x'=a*qx+b*qy, y'=c*qx+d*qy.
-                        (
-                            a[0] as f64 * qx + a[1] as f64 * qy,
-                            a[2] as f64 * qx + a[3] as f64 * qy,
-                        )
-                    } else if let Some(rot) = rotation_deg {
-                        let th = (*rot as f64).to_radians();
-                        let (c, s) = (th.cos(), th.sin());
-                        // Screen-y-down rotate: [cos -sin; sin cos], CW positive.
-                        (c * qx - s * qy, s * qx + c * qy)
-                    } else {
-                        let kx = if *flip {
-                            -(*scale_x as f64)
-                        } else {
-                            *scale_x as f64
-                        };
-                        (kx * qx, *scale_y as f64 * qy)
-                    };
-                    let px = ox + lx;
-                    let py = oy + ly;
-                    min_x = min_x.min(px);
-                    max_x = max_x.max(px);
-                    min_y = min_y.min(py);
-                    max_y = max_y.max(py);
-                }
-                Some([
-                    min_x,
-                    min_y,
-                    (max_x - min_x).max(0.0),
-                    (max_y - min_y).max(0.0),
-                ])
             }
             _ => None,
         }
@@ -469,92 +428,45 @@ mod raster_effect_rect_tests {
     }
 
     #[test]
-    fn axis_aligned_cxform_aabb_matches_cpu_dest_rect() {
-        // sw40 sh30 reg(10,5) origin(100,20) scale1 no flip:
-        // x 100-10=90 .. 100+(40-10)=130 ; y 20-5=15 .. 20+(30-5)=45.
-        let c = img(
-            Some(XF),
-            None,
-            None,
-            false,
-            100.0,
-            20.0,
-            10.0,
-            5.0,
-            40.0,
-            30.0,
-        );
-        let r = c.raster_effect_rect().expect("effect rect");
-        assert!((r[0] - 90.0).abs() < 1e-4, "x {:?}", r);
-        assert!((r[1] - 15.0).abs() < 1e-4, "y {:?}", r);
-        assert!((r[2] - 40.0).abs() < 1e-4, "w {:?}", r);
-        assert!((r[3] - 30.0).abs() < 1e-4, "h {:?}", r);
+    fn cxform_images_are_replayed_not_raster_effects() {
+        // Tinted sprites replay as tinted image draws in both vector
+        // backends; they must not trigger the CPU-raster fallback anymore.
+        let cases = [
+            img(
+                Some(XF),
+                None,
+                Some([1.0, 0.0, 0.0, 1.0]),
+                false,
+                100.0,
+                20.0,
+                10.0,
+                5.0,
+                40.0,
+                30.0,
+            ),
+        ];
+        for c in cases {
+            assert_eq!(c.raster_effect_rect(), None);
+        }
     }
 
     #[test]
-    fn flip_mirrors_aabb_about_origin() {
-        // flip kx=-1: x corners 100-(u-10): u0->110, u40->70 => 70..110.
-        let c = img(
-            Some(XF),
-            None,
-            None,
-            true,
-            100.0,
-            20.0,
-            10.0,
-            5.0,
-            40.0,
-            30.0,
+    fn image_cxform_applies_flash_color_matrix() {
+        // Tint used for spawn fx 2: mult 128/128/128, add 0/128/0, amult 256.
+        let src = [200, 100, 50, 255];
+        assert_eq!(
+            apply_image_cxform(src, [128, 128, 128, 0, 128, 0, 256]),
+            [100, 178, 25, 255]
         );
-        let r = c.raster_effect_rect().expect("effect rect");
-        assert!((r[0] - 70.0).abs() < 1e-4, "x {:?}", r);
-        assert!((r[2] - 40.0).abs() < 1e-4, "w {:?}", r);
-        assert!((r[1] - 15.0).abs() < 1e-4, "y {:?}", r);
-        assert!((r[3] - 30.0).abs() < 1e-4, "h {:?}", r);
-    }
-
-    #[test]
-    fn rotated_90_aabb() {
-        // 40x30 reg(0,0) origin 0, rot90: corners map to
-        // (0,0),(0,40),(-30,0),(-30,40) => x -30..0 w30, y 0..40 h40.
-        let c = img(
-            Some(XF),
-            Some(90.0),
-            None,
-            false,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            40.0,
-            30.0,
+        // amult scales alpha; additive channels clamp at 255.
+        assert_eq!(
+            apply_image_cxform([10, 20, 30, 255], [256, 512, 0, 300, -40, 0, 128]),
+            [255, 0, 0, 128]
         );
-        let r = c.raster_effect_rect().expect("effect rect");
-        assert!((r[0] + 30.0).abs() < 1e-3, "x {:?}", r);
-        assert!((r[1] - 0.0).abs() < 1e-3, "y {:?}", r);
-        assert!((r[2] - 30.0).abs() < 1e-3, "w {:?}", r);
-        assert!((r[3] - 40.0).abs() < 1e-3, "h {:?}", r);
-    }
-
-    #[test]
-    fn identity_affine_matches_axis_aligned() {
-        let c = img(
-            Some(XF),
-            None,
-            Some([1.0, 0.0, 0.0, 1.0]),
-            false,
-            100.0,
-            20.0,
-            10.0,
-            5.0,
-            40.0,
-            30.0,
+        assert_eq!(
+            apply_image_cxform([10, 20, 30, 100], [256, 256, 256, 0, 0, 0, 256]),
+            [10, 20, 30, 100]
         );
-        let r = c.raster_effect_rect().expect("effect rect");
-        assert!((r[0] - 90.0).abs() < 1e-4, "x {:?}", r);
-        assert!((r[1] - 15.0).abs() < 1e-4, "y {:?}", r);
-        assert!((r[2] - 40.0).abs() < 1e-4, "w {:?}", r);
-        assert!((r[3] - 30.0).abs() < 1e-4, "h {:?}", r);
     }
 
     #[test]

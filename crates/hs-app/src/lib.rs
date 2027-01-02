@@ -3368,17 +3368,22 @@ impl ApplicationHandler for App {
                     let record_vector = self.sim.is_vector_quality();
                     // New quality without the debug overlay: first pass records
                     // the vector command stream with CPU pixel writes skipped.
-                    // Effect frames (baked button faces, tinted/transformed
-                    // sprites) and any replay fallback re-render the same frame
-                    // rasterized from the pre-pass RenderState, so the CPU
-                    // framebuffer stays authoritative without paying raster
-                    // cost on ordinary effect-free vector frames.
+                    // Effect frames (baked button faces / direct CPU pixel
+                    // patches) and any replay fallback re-render the same
+                    // frame rasterized from the pre-pass RenderState, so the
+                    // CPU framebuffer stays authoritative without paying
+                    // raster cost on ordinary effect-free vector frames.
                     let record_only = record_vector && !self.prof.overlay;
                     let ui_state = if record_only {
                         Some(self.renderer.snapshot_state())
                     } else {
                         None
                     };
+                    if record_vector {
+                        if let Some(old) = self.native_vec.take_recycled_commands() {
+                            self.fb.recycle_commands(old);
+                        }
+                    }
                     if record_only {
                         self.fb.start_recording_only();
                     } else if record_vector {
